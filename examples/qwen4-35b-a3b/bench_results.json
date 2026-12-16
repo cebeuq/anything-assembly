@@ -1,0 +1,406 @@
+{
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 3090 (SM 8.6, 82 SMs, 24 GB GDDR6X)",
+    "measured_dram_sol_gbs": 832.53,
+    "b1_weight_bytes_mb": 2342.0,
+    "b1_dram_sol_ms": 2.813,
+    "b1_dram_sol_tps": 355.5
+  },
+  "microbench": {
+    "verify_ms": {
+      "1": 4.936,
+      "2": 5.34,
+      "4": 6.027,
+      "6": 6.584,
+      "8": 7.096,
+      "16": 9.191,
+      "32": 15.405,
+      "64": 25.761,
+      "128": 46.447
+    },
+    "dflash_draft_ms": {
+      "64": 1.457,
+      "256": 1.425,
+      "512": 1.472,
+      "1024": 1.605,
+      "2040": 1.862
+    }
+  },
+  "base_b1": {
+    "mean_decode_tps": 243.7,
+    "mean_ms_per_tok": 4.104,
+    "dram_sol_pct": 68.5,
+    "prefill_2048_tps": 3212.0,
+    "prefill_2048_ms": 637.7,
+    "runs": [
+      {
+        "prompt": "prose",
+        "tokens": 256,
+        "decode_ms": 1044.45,
+        "decode_tps": 244.1,
+        "ms_per_tok": 4.096
+      },
+      {
+        "prompt": "code",
+        "tokens": 256,
+        "decode_ms": 1044.78,
+        "decode_tps": 244.1,
+        "ms_per_tok": 4.097
+      },
+      {
+        "prompt": "json",
+        "tokens": 256,
+        "decode_ms": 1050.19,
+        "decode_tps": 242.8,
+        "ms_per_tok": 4.118
+      }
+    ]
+  },
+  "qa_eval": {
+    "base": {
+      "passed": 65,
+      "total": 65,
+      "tps": 322.2,
+      "al": 1.33
+    },
+    "mtp": {
+      "passed": 65,
+      "total": 65,
+      "tps": 403.0,
+      "al": 3.22
+    },
+    "dflash": {
+      "passed": 65,
+      "total": 65,
+      "tps": 352.8,
+      "al": 3.14
+    }
+  },
+  "al_eval": {
+    "mtp": {
+      "prose": {
+        "tps": 283.2,
+        "al": 1.96,
+        "ms_st": 6.93,
+        "tokens": 1200,
+        "lookup_steps": 0
+      },
+      "math": {
+        "tps": 461.8,
+        "al": 4.87,
+        "ms_st": 10.54,
+        "tokens": 866,
+        "lookup_steps": 12
+      },
+      "code": {
+        "tps": 443.6,
+        "al": 4.47,
+        "ms_st": 10.07,
+        "tokens": 800,
+        "lookup_steps": 15
+      }
+    },
+    "dflash": {
+      "prose": {
+        "tps": 202.0,
+        "al": 1.96,
+        "ms_st": 9.72,
+        "tokens": 1200,
+        "lookup_steps": 0
+      },
+      "math": {
+        "tps": 532.5,
+        "al": 5.62,
+        "ms_st": 10.56,
+        "tokens": 815,
+        "lookup_steps": 11
+      },
+      "code": {
+        "tps": 462.2,
+        "al": 4.76,
+        "ms_st": 10.3,
+        "tokens": 800,
+        "lookup_steps": 10
+      }
+    }
+  },
+  "board": {
+    "non_thinking": {
+      "mtp": {
+        "prose": {
+          "best_tps": 312.2,
+          "mean_tps": 312.1,
+          "al": 2.21,
+          "ms_st": 7.07,
+          "tokens": 256,
+          "steps": 116,
+          "lookup_steps": 0,
+          "sample_prefix": "# Understanding Transformer Attention: The Mechanism Behind Modern AI\n\nThe transformer architecture, introduced in the landmark 2017 paper \""
+        },
+        "code": {
+          "best_tps": 416.8,
+          "mean_tps": 415.3,
+          "al": 3.56,
+          "ms_st": 8.53,
+          "tokens": 256,
+          "steps": 72,
+          "lookup_steps": 0,
+          "sample_prefix": "Here's a clean, well-commented Python implementation of the **quicksort** algorithm. \n\nQuicksort is a highly efficient, **in-place**, **comp"
+        },
+        "json": {
+          "best_tps": 435.3,
+          "mean_tps": 433.1,
+          "al": 5.12,
+          "ms_st": 11.76,
+          "tokens": 256,
+          "steps": 50,
+          "lookup_steps": 14,
+          "sample_prefix": "[\n  {\n    \"host\": \"web-prod-01\",\n    \"region\": \"us-east-1\",\n    \"cpu_pct\": 42.7,\n    \"mem_gb\": 1"
+        },
+        "edit": {
+          "best_tps": 792.7,
+          "mean_tps": 772.5,
+          "al": 13.25,
+          "ms_st": 16.71,
+          "tokens": 212,
+          "steps": 16,
+          "lookup_steps": 10,
+          "sample_prefix": "```python\nclass MonitorSoak:\n    def __init__(self, timeout_s: float = 30.0):\n        self.timeout_s = timeout_s\n        self.failed_request"
+        }
+      },
+      "dflash": {
+        "prose": {
+          "best_tps": 254.6,
+          "mean_tps": 247.9,
+          "al": 2.51,
+          "ms_st": 9.86,
+          "tokens": 256,
+          "steps": 102,
+          "lookup_steps": 0,
+          "sample_prefix": "# Understanding Transformer Attention: The Mechanism Behind Modern AI\n\nThe transformer architecture, introduced in the landmark 2017 paper \""
+        },
+        "code": {
+          "best_tps": 398.2,
+          "mean_tps": 374.7,
+          "al": 4.0,
+          "ms_st": 10.05,
+          "tokens": 256,
+          "steps": 64,
+          "lookup_steps": 1,
+          "sample_prefix": "Here is a clear, well-commented Python implementation of the **Quicksort** algorithm. \n\nThis implementation uses the classic **Lomuto partit"
+        },
+        "json": {
+          "best_tps": 478.3,
+          "mean_tps": 468.9,
+          "al": 5.33,
+          "ms_st": 11.15,
+          "tokens": 256,
+          "steps": 48,
+          "lookup_steps": 10,
+          "sample_prefix": "[\n  {\n    \"host\": \"web-prod-01\",\n    \"region\": \"us-east-1\",\n    \"cpu_pct\": 42.7,\n    \"mem_gb\": 1"
+        },
+        "edit": {
+          "best_tps": 867.4,
+          "mean_tps": 844.7,
+          "al": 15.14,
+          "ms_st": 17.46,
+          "tokens": 212,
+          "steps": 14,
+          "lookup_steps": 8,
+          "sample_prefix": "```python\nclass MonitorSoak:\n    def __init__(self, timeout_s: float = 30.0):\n        self.timeout_s = timeout_s\n        self.failed_request"
+        }
+      }
+    },
+    "thinking": {
+      "mtp": {
+        "prose": {
+          "best_tps": 342.9,
+          "mean_tps": 342.0,
+          "al": 2.81,
+          "ms_st": 8.2,
+          "tokens": 256,
+          "steps": 91,
+          "lookup_steps": 1,
+          "sample_prefix": "Here's a thinking process that leads to the essay on transformer attention:\n\n1.  **Analyze the Request:**\n    *   **Topic:** Transformer Att"
+        },
+        "code": {
+          "best_tps": 360.6,
+          "mean_tps": 353.1,
+          "al": 2.98,
+          "ms_st": 8.25,
+          "tokens": 256,
+          "steps": 86,
+          "lookup_steps": 0,
+          "sample_prefix": "Here's a thinking process that leads to the suggested QuickSort implementation:\n\n1.  **Understand the Goal:** The user wants a Python implem"
+        },
+        "json": {
+          "best_tps": 402.5,
+          "mean_tps": 401.8,
+          "al": 3.61,
+          "ms_st": 8.96,
+          "tokens": 256,
+          "steps": 71,
+          "lookup_steps": 5,
+          "sample_prefix": "Thinking Process:\n1.  **Analyze the Request:**\n    *   **Format:** JSON array.\n    *   **Quantity:** 20 records.\n    *   **Content:** Realis"
+        },
+        "edit": {
+          "best_tps": 720.4,
+          "mean_tps": 685.3,
+          "al": 7.11,
+          "ms_st": 9.87,
+          "tokens": 256,
+          "steps": 36,
+          "lookup_steps": 5,
+          "sample_prefix": "Thinking Process:\nThe user wants to rename the attribute `failures` to `failed_requests` everywhere it is used, including dictionary keys. W"
+        }
+      },
+      "dflash": {
+        "prose": {
+          "best_tps": 333.2,
+          "mean_tps": 324.3,
+          "al": 3.37,
+          "ms_st": 10.11,
+          "tokens": 256,
+          "steps": 76,
+          "lookup_steps": 2,
+          "sample_prefix": "Here's a thinking process that leads to the essay on transformer attention:\n\n1.  **Analyze the Request:**\n    *   **Topic:** Transformer Att"
+        },
+        "code": {
+          "best_tps": 314.2,
+          "mean_tps": 305.6,
+          "al": 3.16,
+          "ms_st": 10.06,
+          "tokens": 256,
+          "steps": 81,
+          "lookup_steps": 0,
+          "sample_prefix": "Here's a thinking process that leads to the suggested QuickSort implementation:\n\n1.  **Understand the Goal:** The user wants a Python implem"
+        },
+        "json": {
+          "best_tps": 368.3,
+          "mean_tps": 364.1,
+          "al": 3.82,
+          "ms_st": 10.37,
+          "tokens": 256,
+          "steps": 67,
+          "lookup_steps": 4,
+          "sample_prefix": "Thinking Process:\n1.  **Analyze the Request:**\n    *   **Format:** Valid JSON array.\n    *   **Quantity:** Exactly 20 records.\n    *   **Con"
+        },
+        "edit": {
+          "best_tps": 541.7,
+          "mean_tps": 534.7,
+          "al": 6.24,
+          "ms_st": 11.53,
+          "tokens": 256,
+          "steps": 41,
+          "lookup_steps": 8,
+          "sample_prefix": "Thinking Process:\nThe user wants to rename the attribute `failures` to `failed_requests` everywhere it is used, including dictionary keys. W"
+        }
+      }
+    }
+  },
+  "copy_bench": {
+    "rename:text:output_text": {
+      "best_tps": 1607.2,
+      "mean_tps": 1605.7,
+      "al": 53.36,
+      "ms_st": 33.2,
+      "tokens": 3095,
+      "steps": 58,
+      "lookup_steps": 40,
+      "lines_matched": 215,
+      "lines_total": 220,
+      "prefill_ms": 1123.7
+    },
+    "insert": {
+      "best_tps": 2235.0,
+      "mean_tps": 2234.5,
+      "al": 99.45,
+      "ms_st": 44.5,
+      "tokens": 3083,
+      "steps": 31,
+      "lookup_steps": 28,
+      "lines_matched": 217,
+      "lines_total": 221,
+      "prefill_ms": 1127.5
+    },
+    "repeat": {
+      "best_tps": 2309.7,
+      "mean_tps": 2309.5,
+      "al": 114.0,
+      "ms_st": 49.36,
+      "tokens": 3078,
+      "steps": 27,
+      "lookup_steps": 26,
+      "lines_matched": 216,
+      "lines_total": 220,
+      "prefill_ms": 1119.6
+    },
+    "json:40": {
+      "best_tps": 799.2,
+      "mean_tps": 798.9,
+      "al": 19.99,
+      "ms_st": 25.02,
+      "tokens": 2839,
+      "steps": 142,
+      "lookup_steps": 141,
+      "lines_matched": 446,
+      "lines_total": 446,
+      "prefill_ms": 995.7
+    }
+  },
+  "humaneval_164": {
+    "passed": 146,
+    "total": 164,
+    "pct": 89.02,
+    "mean_of_rates_tps": 910.3,
+    "peak_rate_tps": 1340.2,
+    "pooled_decode_tps": 904.5,
+    "al": 13.42,
+    "ms_per_step": 14.84,
+    "total_tokens": 31856
+  },
+  "gsm8k_200": {
+    "right": 195,
+    "total": 200,
+    "pct": 97.5,
+    "mean_of_rates_tps": 573.5,
+    "peak_rate_tps": 731.8,
+    "pooled_decode_tps": 563.1,
+    "al": 5.71,
+    "ms_per_step": 10.14,
+    "total_tokens": 20243
+  },
+  "greedy_parity": [
+    {
+      "prompt": "arith_12x13",
+      "len": 4,
+      "mtp_match": 4,
+      "dflash_match": 4
+    },
+    {
+      "prompt": "board_edit",
+      "len": 212,
+      "mtp_match": 212,
+      "dflash_match": 212
+    },
+    {
+      "prompt": "board_json",
+      "len": 256,
+      "mtp_match": 219,
+      "dflash_match": 219
+    }
+  ],
+  "telemetry": {
+    "n_samples": 325,
+    "n_active": 325,
+    "power_cap_w": 350.0,
+    "mean_active_power_w": 343.6,
+    "peak_power_w": 350.2,
+    "mean_active_sm_mhz": 1755.0,
+    "peak_sm_mhz": 1905.0,
+    "mem_mhz": 9501.0,
+    "peak_temp_c": 76.2,
+    "peak_vram_mib": 21950.0
+  },
+  "total_wall_s": 198.9
+}

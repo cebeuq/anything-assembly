@@ -1,0 +1,41 @@
+services:
+  worker:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.worker-sm86
+      args:
+        CUDA_ARCH: "${AASM_CUDA_ARCH:-sm_86}"
+    image: "${AASM_WORKER_IMAGE:-anything-assembly-worker:0.2.0}"
+    container_name: "${AASM_WORKER_CONTAINER:-anything-assembly-worker}"
+    restart: "no"
+    environment:
+      AASM_BIND_HOST: "${AASM_BIND_HOST:-0.0.0.0}"
+      AASM_PORT: "${AASM_PORT:-7420}"
+      AASM_RUN_BIN: "${AASM_RUN_BIN:-/opt/aasm/aasm_run}"
+      AASM_PROBES_CUBIN: "${AASM_PROBES_CUBIN:-/opt/aasm/probes_sm_86.cubin}"
+      NVIDIA_VISIBLE_DEVICES: "${AASM_GPU_DEVICES:-all}"
+    ports:
+      - "${AASM_HOST_BIND:-127.0.0.1}:${AASM_PORT:-7420}:7420"
+    tmpfs:
+      - /work/cache:size=2G
+      - /tmp:size=2G
+    shm_size: "${AASM_SHM_SIZE:-1g}"
+    logging:
+      driver: local
+      options:
+        max-size: "20m"
+        max-file: "3"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"AASM_PORT\", \"7420\")}/health', timeout=2)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          memory: "${AASM_MEMORY_LIMIT:-16G}"
+        reservations:
+          devices:
+            - driver: nvidia
+              count: "${AASM_GPU_COUNT:-all}"
+              capabilities: [gpu]

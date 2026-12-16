@@ -1,0 +1,44 @@
+FROM nvidia/cuda:12.8.1-devel-ubuntu24.04
+
+ARG CUDA_ARCH=sm_89
+
+LABEL org.opencontainers.image.title="anything-assembly-worker" \
+      org.opencontainers.image.description="Multi-architecture (SM80/SM86/SM89/SM90a/SM100a/SM120) isolated GPU build, profiling, Nsight Compute, and trusted referee worker for anything-assembly (aasm)"
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/opt/CuAssembler:/opt/aasm/src:/opt/aasm \
+    AASM_CUDA_ARCH=${CUDA_ARCH} \
+    AASM_BIND_HOST=0.0.0.0 \
+    AASM_PORT=7420 \
+    AASM_RUN_BIN=/opt/aasm/aasm_run \
+    AASM_LIB_PATH=/opt/aasm/libaasm.so
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3 \
+        python3-pip \
+        git \
+        gcc \
+        make \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && python3 -m pip install --break-system-packages --no-cache-dir \
+        numpy \
+        pyelftools \
+        sympy
+
+RUN git clone --depth 1 https://github.com/cloudcores/CuAssembler.git /opt/CuAssembler
+
+WORKDIR /opt/aasm
+COPY runner/ /opt/aasm/runner/
+COPY src/ /opt/aasm/src/
+
+# Build zero-CUDA-link libaasm.so and aasm_run (dlopen("libcuda.so.1"), only libc.so.6 linked)
+RUN make -C /opt/aasm/runner CC=gcc all \
+    && cp /opt/aasm/runner/aasm_run /opt/aasm/aasm_run \
+    && cp /opt/aasm/runner/libaasm.so /opt/aasm/libaasm.so
+
+EXPOSE 7420
+CMD ["sh", "-c", "python3 -m anything_assembly.worker.worker_server --host ${AASM_BIND_HOST:-0.0.0.0} --port ${AASM_PORT:-7420}"]

@@ -1,0 +1,48 @@
+FROM nvidia/cuda:12.6.3-devel-ubuntu24.04
+
+ARG CUDA_ARCH=sm_86
+
+LABEL org.opencontainers.image.title="anything-assembly-worker" \
+      org.opencontainers.image.description="Isolated GPU build, profiling, and trusted referee worker for anything-assembly (aasm)"
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/opt/CuAssembler:/opt/aasm \
+    AASM_CUDA_ARCH=${CUDA_ARCH} \
+    AASM_BIND_HOST=0.0.0.0 \
+    AASM_PORT=7420 \
+    AASM_RUN_BIN=/opt/aasm/aasm_run \
+    AASM_PROBES_CUBIN=/opt/aasm/probes_${CUDA_ARCH}.cubin
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3 \
+        python3-pip \
+        git \
+        gcc \
+        ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && python3 -m pip install --break-system-packages --no-cache-dir \
+        numpy \
+        pyelftools \
+        sympy
+
+RUN git clone --depth 1 https://github.com/cloudcores/CuAssembler.git /opt/CuAssembler
+
+WORKDIR /opt/aasm
+COPY runner/aasm_run.c /opt/aasm/runner/aasm_run.c
+COPY runner/probes.ptx /opt/aasm/runner/probes.ptx
+COPY src/anything_assembly/worker/ /opt/aasm/worker/
+
+# Link against CUDA driver stubs (runtime uses host libcuda.so.1 injected by NVIDIA Container Toolkit)
+RUN gcc -O2 -Wall -Wextra /opt/aasm/runner/aasm_run.c \
+        -I/usr/local/cuda/include \
+        -L/usr/local/cuda/lib64/stubs \
+        -Wl,-rpath-link,/usr/local/cuda/lib64/stubs \
+        -lcuda -lm \
+        -o /opt/aasm/aasm_run \
+    && ptxas -arch=${CUDA_ARCH} -O3 -v /opt/aasm/runner/probes.ptx -o /opt/aasm/probes_${CUDA_ARCH}.cubin
+
+EXPOSE 7420
+CMD ["sh", "-c", "python3 /opt/aasm/worker/worker_server.py --host ${AASM_BIND_HOST:-0.0.0.0} --port ${AASM_PORT:-7420}"]

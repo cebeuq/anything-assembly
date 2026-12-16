@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test-and-package:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package and test/build tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]" build
+
+      - name: Build native C engine (libaasm.so & aasm_run) and audit ELF deps
+        run: |
+          make -C runner CC=gcc clean all
+          ldd runner/libaasm.so runner/aasm_run
+          ! ldd runner/libaasm.so | grep -E "libcuda|libcudart|libtorch|libpython"
+          ! ldd runner/aasm_run | grep -E "libcuda|libcudart|libtorch|libpython"
+          make -C runner clean
+
+      - name: Run unittest discovery (stdlib zero-dep gate)
+        run: python -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Run pytest test suite
+        run: pytest tests -v
+
+      - name: Build sdist and wheel
+        run: python -m build
+
+      - name: Verify built wheel and installed CLI entrypoints
+        shell: bash
+        run: |
+          set -euo pipefail
+          WHEEL=$(ls dist/*.whl | head -n 1)
+          echo "Testing wheel: ${WHEEL}"
+          python -m venv /tmp/aasm-wheel-venv
+          /tmp/aasm-wheel-venv/bin/pip install --no-deps "${WHEEL}"
+          export HOME=/tmp/aasm-ci-home
+          mkdir -p "${HOME}"
+          pushd /tmp >/dev/null
+          /tmp/aasm-wheel-venv/bin/aasm --help
+          /tmp/aasm-wheel-venv/bin/aasm-worker --help
+          /tmp/aasm-wheel-venv/bin/anything-assembly --help
+          /tmp/aasm-wheel-venv/bin/aasm worker check --json
+          /tmp/aasm-wheel-venv/bin/aasm primitives --verify
+          /tmp/aasm-wheel-venv/bin/aasm setup --dry-run --json
+          /tmp/aasm-wheel-venv/bin/aasm setup --apply --client claude --install-skill --home /tmp/aasm-ci-home --skill-dir /tmp/aasm-ci-skills --json
+          test -f /tmp/aasm-ci-home/.claude.json
+          test -f /tmp/aasm-ci-skills/anything-assembly/SKILL.md
+          /tmp/aasm-wheel-venv/bin/aasm ingest qwen3.5-0.8b --json
+          /tmp/aasm-wheel-venv/bin/aasm guidance --list --json
+          /tmp/aasm-wheel-venv/bin/aasm guidance ladder >/dev/null
+          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n' \
+            | /tmp/aasm-wheel-venv/bin/anything-assembly-mcp
+          popd >/dev/null

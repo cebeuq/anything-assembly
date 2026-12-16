@@ -1,0 +1,36 @@
+services:
+  bench:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.bench-sm86
+      args:
+        CUDA_ARCH: "${AASM_CUDA_ARCH:-sm_86}"
+    image: "${AASM_BENCH_IMAGE:-anything-assembly-bench:0.2.0}"
+    container_name: "${AASM_BENCH_CONTAINER:-anything-assembly-bench}"
+    restart: "no"
+    environment:
+      HF_HOME: /work/hf_cache
+      AASM_RUN_BIN: "${AASM_RUN_BIN:-/opt/aasm/aasm_run}"
+      AASM_PROBES_CUBIN: "${AASM_PROBES_CUBIN:-/opt/aasm/probes_sm_86.cubin}"
+      NVIDIA_VISIBLE_DEVICES: "${AASM_GPU_DEVICES:-all}"
+    tmpfs:
+      - /work/cache:size=4G
+      - /tmp:size=2G
+    shm_size: "${AASM_SHM_SIZE:-4g}"
+    volumes:
+      - ../benchmarks:/opt/aasm/benchmarks:ro
+      - "${AASM_HF_CACHE_DIR:-../hf_cache}:/work/hf_cache"
+    logging:
+      driver: local
+      options:
+        max-size: "20m"
+        max-file: "3"
+    deploy:
+      resources:
+        limits:
+          memory: "${AASM_MEMORY_LIMIT:-32G}"
+        reservations:
+          devices:
+            - driver: nvidia
+              count: "${AASM_GPU_COUNT:-all}"
+              capabilities: [gpu]

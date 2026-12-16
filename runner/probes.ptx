@@ -1,0 +1,292 @@
+.version 8.0
+.target sm_86
+.address_size 64
+
+// 1. Empty kernel for launch latency measurement
+.visible .entry probe_empty() {
+    ret;
+}
+
+// 2. GPU health canary kernel
+.visible .entry probe_canary(
+    .param .u64 out_ptr
+) {
+    .reg .u64 %rd<2>;
+    .reg .u32 %r<2>;
+    ld.param.u64 %rd0, [out_ptr];
+    mov.u32 %r0, 0x1337C0DE;
+    st.global.u32 [%rd0], %r0;
+    ret;
+}
+
+// 3. Vectorized 128-bit STREAM copy kernel (16B read + 16B write = 32B/elem)
+.visible .entry probe_bw_copy(
+    .param .u64 dst_ptr,
+    .param .u64 src_ptr,
+    .param .u64 n_vec4
+) {
+    .reg .pred %p<2>;
+    .reg .u32 %r<8>;
+    .reg .u64 %rd<10>;
+
+    ld.param.u64 %rd0, [dst_ptr];
+    ld.param.u64 %rd1, [src_ptr];
+    ld.param.u64 %rd2, [n_vec4];
+
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %ntid.x;
+    mov.u32 %r2, %tid.x;
+    mad.lo.u32 %r3, %r0, %r1, %r2;
+    cvt.u64.u32 %rd3, %r3;
+
+    mov.u32 %r4, %nctaid.x;
+    mul.lo.u32 %r5, %r4, %r1;
+    cvt.u64.u32 %rd4, %r5;
+
+LOOP_BW:
+    setp.ge.u64 %p0, %rd3, %rd2;
+    @%p0 bra DONE_BW;
+
+    shl.b64 %rd5, %rd3, 4;
+    add.u64 %rd6, %rd1, %rd5;
+    add.u64 %rd7, %rd0, %rd5;
+    ld.global.cs.v4.u32 {%r0, %r1, %r2, %r3}, [%rd6];
+    st.global.cs.v4.u32 [%rd7], {%r0, %r1, %r2, %r3};
+
+    add.u64 %rd3, %rd3, %rd4;
+    bra LOOP_BW;
+DONE_BW:
+    ret;
+}
+
+// 4. L2 displacement flush kernel (writes 16B per element across >8x L2)
+.visible .entry probe_l2_flush(
+    .param .u64 buf_ptr,
+    .param .u64 n_vec4,
+    .param .u32 seed
+) {
+    .reg .pred %p<2>;
+    .reg .u32 %r<8>;
+    .reg .u64 %rd<8>;
+
+    ld.param.u64 %rd0, [buf_ptr];
+    ld.param.u64 %rd1, [n_vec4];
+    ld.param.u32 %r6, [seed];
+
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %ntid.x;
+    mov.u32 %r2, %tid.x;
+    mad.lo.u32 %r3, %r0, %r1, %r2;
+    cvt.u64.u32 %rd2, %r3;
+
+    mov.u32 %r4, %nctaid.x;
+    mul.lo.u32 %r5, %r4, %r1;
+    cvt.u64.u32 %rd3, %r5;
+
+LOOP_FLUSH:
+    setp.ge.u64 %p0, %rd2, %rd1;
+    @%p0 bra DONE_FLUSH;
+
+    shl.b64 %rd4, %rd2, 4;
+    add.u64 %rd5, %rd0, %rd4;
+    st.global.v4.u32 [%rd5], {%r6, %r6, %r6, %r6};
+
+    add.u64 %rd2, %rd2, %rd3;
+    bra LOOP_FLUSH;
+DONE_FLUSH:
+    ret;
+}
+
+// 5. FP32 SIMT peak throughput microbenchmark (64 FMAs = 128 FLOPs per iter per thread)
+.visible .entry probe_fma_fp32(
+    .param .u64 sink_ptr,
+    .param .u32 iters
+) {
+    .reg .pred %p<2>;
+    .reg .u32 %r<4>;
+    .reg .f32 %f<12>;
+    .reg .u64 %rd<2>;
+
+    ld.param.u64 %rd0, [sink_ptr];
+    ld.param.u32 %r0, [iters];
+    mov.u32 %r1, 0;
+    mov.u32 %r2, %tid.x;
+    cvt.rn.f32.u32 %f10, %r2;
+    mov.f32 %f11, 0f3F800001;
+    mov.f32 %f0, %f10; mov.f32 %f1, %f10; mov.f32 %f2, %f10; mov.f32 %f3, %f10;
+    mov.f32 %f4, %f10; mov.f32 %f5, %f10; mov.f32 %f6, %f10; mov.f32 %f7, %f10;
+
+LOOP_FMA:
+    setp.ge.u32 %p0, %r1, %r0;
+    @%p0 bra DONE_FMA;
+
+    // 8 independent accumulators x 8 unrolled = 64 FMAs (128 FLOPs)
+    fma.rn.f32 %f0, %f0, %f11, %f10; fma.rn.f32 %f1, %f1, %f11, %f10;
+    fma.rn.f32 %f2, %f2, %f11, %f10; fma.rn.f32 %f3, %f3, %f11, %f10;
+    fma.rn.f32 %f4, %f4, %f11, %f10; fma.rn.f32 %f5, %f5, %f11, %f10;
+    fma.rn.f32 %f6, %f6, %f11, %f10; fma.rn.f32 %f7, %f7, %f11, %f10;
+
+    fma.rn.f32 %f0, %f0, %f11, %f10; fma.rn.f32 %f1, %f1, %f11, %f10;
+    fma.rn.f32 %f2, %f2, %f11, %f10; fma.rn.f32 %f3, %f3, %f11, %f10;
+    fma.rn.f32 %f4, %f4, %f11, %f10; fma.rn.f32 %f5, %f5, %f11, %f10;
+    fma.rn.f32 %f6, %f6, %f11, %f10; fma.rn.f32 %f7, %f7, %f11, %f10;
+
+    fma.rn.f32 %f0, %f0, %f11, %f10; fma.rn.f32 %f1, %f1, %f11, %f10;
+    fma.rn.f32 %f2, %f2, %f11, %f10; fma.rn.f32 %f3, %f3, %f11, %f10;
+    fma.rn.f32 %f4, %f4, %f11, %f10; fma.rn.f32 %f5, %f5, %f11, %f10;
+    fma.rn.f32 %f6, %f6, %f11, %f10; fma.rn.f32 %f7, %f7, %f11, %f10;
+
+    fma.rn.f32 %f0, %f0, %f11, %f10; fma.rn.f32 %f1, %f1, %f11, %f10;
+    fma.rn.f32 %f2, %f2, %f11, %f10; fma.rn.f32 %f3, %f3, %f11, %f10;
+    fma.rn.f32 %f4, %f4, %f11, %f10; fma.rn.f32 %f5, %f5, %f11, %f10;
+    fma.rn.f32 %f6, %f6, %f11, %f10; fma.rn.f32 %f7, %f7, %f11, %f10;
+
+    fma.rn.f32 %f0, %f0, %f11, %f10; fma.rn.f32 %f1, %f1, %f11, %f10;
+    fma.rn.f32 %f2, %f2, %f11, %f10; fma.rn.f32 %f3, %f3, %f11, %f10;
+    fma.rn.f32 %f4, %f4, %f11, %f10; fma.rn.f32 %f5, %f5, %f11, %f10;
+    fma.rn.f32 %f6, %f6, %f11, %f10; fma.rn.f32 %f7, %f7, %f11, %f10;
+
+    fma.rn.f32 %f0, %f0, %f11, %f10; fma.rn.f32 %f1, %f1, %f11, %f10;
+    fma.rn.f32 %f2, %f2, %f11, %f10; fma.rn.f32 %f3, %f3, %f11, %f10;
+    fma.rn.f32 %f4, %f4, %f11, %f10; fma.rn.f32 %f5, %f5, %f11, %f10;
+    fma.rn.f32 %f6, %f6, %f11, %f10; fma.rn.f32 %f7, %f7, %f11, %f10;
+
+    fma.rn.f32 %f0, %f0, %f11, %f10; fma.rn.f32 %f1, %f1, %f11, %f10;
+    fma.rn.f32 %f2, %f2, %f11, %f10; fma.rn.f32 %f3, %f3, %f11, %f10;
+    fma.rn.f32 %f4, %f4, %f11, %f10; fma.rn.f32 %f5, %f5, %f11, %f10;
+    fma.rn.f32 %f6, %f6, %f11, %f10; fma.rn.f32 %f7, %f7, %f11, %f10;
+
+    fma.rn.f32 %f0, %f0, %f11, %f10; fma.rn.f32 %f1, %f1, %f11, %f10;
+    fma.rn.f32 %f2, %f2, %f11, %f10; fma.rn.f32 %f3, %f3, %f11, %f10;
+    fma.rn.f32 %f4, %f4, %f11, %f10; fma.rn.f32 %f5, %f5, %f11, %f10;
+    fma.rn.f32 %f6, %f6, %f11, %f10; fma.rn.f32 %f7, %f7, %f11, %f10;
+
+    add.u32 %r1, %r1, 1;
+    bra LOOP_FMA;
+
+DONE_FMA:
+    add.f32 %f0, %f0, %f1; add.f32 %f2, %f2, %f3;
+    add.f32 %f4, %f4, %f5; add.f32 %f6, %f6, %f7;
+    add.f32 %f0, %f0, %f2; add.f32 %f4, %f4, %f6;
+    add.f32 %f0, %f0, %f4;
+    mov.u32 %r3, %ctaid.x;
+    or.b32 %r3, %r3, %r2;
+    setp.eq.u32 %p1, %r3, 0;
+    @%p1 st.global.f32 [%rd0], %f0;
+    ret;
+}
+
+// 6. SM86 Tensor Core FP16->FP32-acc peak microbenchmark
+// 4 independent MMA accumulators x 4 unrolled = 16 mma.m16n8k16 per iter per warp = 65536 FLOPs/iter/warp
+.visible .entry probe_mma_f16_f32(
+    .param .u64 sink_ptr,
+    .param .u32 iters
+) {
+    .reg .pred %p<2>;
+    .reg .u32 %r<4>;
+    .reg .b32 %a<4>, %b<2>;
+    .reg .f32 %c<16>;
+    .reg .u64 %rd<2>;
+
+    ld.param.u64 %rd0, [sink_ptr];
+    ld.param.u32 %r0, [iters];
+    mov.u32 %r1, 0;
+    mov.b32 %a0, 0x3C003C00; mov.b32 %a1, 0x3C003C00;
+    mov.b32 %a2, 0x3C003C00; mov.b32 %a3, 0x3C003C00;
+    mov.b32 %b0, 0x38003800; mov.b32 %b1, 0x38003800;
+
+    mov.f32 %c0, 0f00000000; mov.f32 %c1, 0f00000000; mov.f32 %c2, 0f00000000; mov.f32 %c3, 0f00000000;
+    mov.f32 %c4, 0f00000000; mov.f32 %c5, 0f00000000; mov.f32 %c6, 0f00000000; mov.f32 %c7, 0f00000000;
+    mov.f32 %c8, 0f00000000; mov.f32 %c9, 0f00000000; mov.f32 %c10, 0f00000000; mov.f32 %c11, 0f00000000;
+    mov.f32 %c12, 0f00000000; mov.f32 %c13, 0f00000000; mov.f32 %c14, 0f00000000; mov.f32 %c15, 0f00000000;
+
+LOOP_MMA32:
+    setp.ge.u32 %p0, %r1, %r0;
+    @%p0 bra DONE_MMA32;
+
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c0,%c1,%c2,%c3},   {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c0,%c1,%c2,%c3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c4,%c5,%c6,%c7},   {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c4,%c5,%c6,%c7};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c8,%c9,%c10,%c11}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c8,%c9,%c10,%c11};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c12,%c13,%c14,%c15}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c12,%c13,%c14,%c15};
+
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c0,%c1,%c2,%c3},   {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c0,%c1,%c2,%c3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c4,%c5,%c6,%c7},   {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c4,%c5,%c6,%c7};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c8,%c9,%c10,%c11}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c8,%c9,%c10,%c11};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c12,%c13,%c14,%c15}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c12,%c13,%c14,%c15};
+
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c0,%c1,%c2,%c3},   {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c0,%c1,%c2,%c3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c4,%c5,%c6,%c7},   {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c4,%c5,%c6,%c7};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c8,%c9,%c10,%c11}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c8,%c9,%c10,%c11};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c12,%c13,%c14,%c15}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c12,%c13,%c14,%c15};
+
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c0,%c1,%c2,%c3},   {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c0,%c1,%c2,%c3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c4,%c5,%c6,%c7},   {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c4,%c5,%c6,%c7};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c8,%c9,%c10,%c11}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c8,%c9,%c10,%c11};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c12,%c13,%c14,%c15}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c12,%c13,%c14,%c15};
+
+    add.u32 %r1, %r1, 1;
+    bra LOOP_MMA32;
+
+DONE_MMA32:
+    add.f32 %c0, %c0, %c4; add.f32 %c8, %c8, %c12; add.f32 %c0, %c0, %c8;
+    mov.u32 %r2, %tid.x; mov.u32 %r3, %ctaid.x; or.b32 %r2, %r2, %r3;
+    setp.eq.u32 %p1, %r2, 0;
+    @%p1 st.global.f32 [%rd0], %c0;
+    ret;
+}
+
+// 7. SM86 Tensor Core FP16->FP16-acc peak microbenchmark (2x GeForce consumer rate)
+// 4 independent accumulators x 4 unrolled = 16 mma.m16n8k16 per iter per warp = 65536 FLOPs/iter/warp
+.visible .entry probe_mma_f16_f16(
+    .param .u64 sink_ptr,
+    .param .u32 iters
+) {
+    .reg .pred %p<2>;
+    .reg .u32 %r<4>;
+    .reg .b32 %a<4>, %b<2>, %d<8>;
+    .reg .u64 %rd<2>;
+
+    ld.param.u64 %rd0, [sink_ptr];
+    ld.param.u32 %r0, [iters];
+    mov.u32 %r1, 0;
+    mov.b32 %a0, 0x3C003C00; mov.b32 %a1, 0x3C003C00;
+    mov.b32 %a2, 0x3C003C00; mov.b32 %a3, 0x3C003C00;
+    mov.b32 %b0, 0x38003800; mov.b32 %b1, 0x38003800;
+
+    mov.b32 %d0, 0; mov.b32 %d1, 0; mov.b32 %d2, 0; mov.b32 %d3, 0;
+    mov.b32 %d4, 0; mov.b32 %d5, 0; mov.b32 %d6, 0; mov.b32 %d7, 0;
+
+LOOP_MMA16:
+    setp.ge.u32 %p0, %r1, %r0;
+    @%p0 bra DONE_MMA16;
+
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%d0,%d1}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%d0,%d1};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%d2,%d3}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%d2,%d3};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%d4,%d5}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%d4,%d5};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%d6,%d7}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%d6,%d7};
+
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%d0,%d1}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%d0,%d1};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%d2,%d3}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%d2,%d3};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%d4,%d5}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%d4,%d5};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%d6,%d7}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%d6,%d7};
+
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%d0,%d1}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%d0,%d1};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%d2,%d3}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%d2,%d3};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%d4,%d5}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%d4,%d5};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%d6,%d7}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%d6,%d7};
+
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%d0,%d1}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%d0,%d1};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%d2,%d3}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%d2,%d3};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%d4,%d5}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%d4,%d5};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%d6,%d7}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%d6,%d7};
+
+    add.u32 %r1, %r1, 1;
+    bra LOOP_MMA16;
+
+DONE_MMA16:
+    xor.b32 %d0, %d0, %d2; xor.b32 %d4, %d4, %d6; xor.b32 %d0, %d0, %d4;
+    mov.u32 %r2, %tid.x; mov.u32 %r3, %ctaid.x; or.b32 %r2, %r2, %r3;
+    setp.eq.u32 %p1, %r2, 0;
+    @%p1 st.global.u32 [%rd0], %d0;
+    ret;
+}

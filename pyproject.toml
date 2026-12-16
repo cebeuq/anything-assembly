@@ -1,0 +1,67 @@
+[project]
+name = "anything-assembly"
+version = "0.5.0"
+description = "Trusted GPU referee, drop-in .aasm-pack PyTorch runtime, and multi-architecture PTX/SASS assembly toolkit for AI agents."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+keywords = ["gpu", "ptx", "sass", "cuda", "mcp", "llm", "assembly"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Compilers",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/cebeuq/anything-assembly"
+Repository = "https://github.com/cebeuq/anything-assembly"
+Issues = "https://github.com/cebeuq/anything-assembly/issues"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+anything-assembly = "anything_assembly.cli:main"
+aasm = "anything_assembly.cli:main"
+aasm-worker = "anything_assembly.bare_metal:main"
+anything-assembly-mcp = "anything_assembly.mcp_server:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/anything_assembly"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"skills/anything-assembly/SKILL.md" = "anything_assembly/skills/anything-assembly/SKILL.md"
+"runner/aasm_abi.h" = "anything_assembly/runner/aasm_abi.h"
+"runner/cuda_min.h" = "anything_assembly/runner/cuda_min.h"
+"runner/aasm_exec_internal.h" = "anything_assembly/runner/aasm_exec_internal.h"
+"runner/libaasm.c" = "anything_assembly/runner/libaasm.c"
+"runner/aasm_run.c" = "anything_assembly/runner/aasm_run.c"
+"runner/probes.ptx" = "anything_assembly/runner/probes.ptx"
+"runner/Makefile" = "anything_assembly/runner/Makefile"
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src/anything_assembly",
+    "/runner",
+    "/skills/anything-assembly/SKILL.md",
+    "/docs",
+    "/README.md",
+    "/LICENSE",
+    "/pyproject.toml",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
