@@ -1,45 +1,81 @@
-# HyperQwen `aasm` Race — Bare-Metal SM86 PTX Engine for Qwen4-35B-A3B
+# Qwen4-35B-A3B on RTX 3090 (`aasm` SM 8.6 PTX Engine)
 
-From-scratch NVIDIA RTX 3090 (SM 8.6) inference engine for **`Qwen4-35B-A3B`** written directly in PTX/SASS using `anything-assembly` (`aasm`), with zero PyTorch/vLLM/cuBLAS in the inference hot path.
+Standalone NVIDIA RTX 3090 (SM 8.6) inference engine for **`Qwen4-35B-A3B`** written directly in SM 8.6 PTX using `anything-assembly` (`aasm`), with zero PyTorch, vLLM, Triton, or cuBLAS in the inference hot path.
 
-See [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md) and [bench_results.json](bench_results.json) for full head-to-head results vs `syv-ai/HyperQwen`.
+See [BENCHMARK_REPORT.md](BENCHMARK_REPORT.md) and [bench_results.json](bench_results.json) for full head-to-head results against `syv-ai/HyperQwen`, telemetry, and LocalMaxxing 3090 comparisons.
 
-## Key Results (RTX 3090, `B=1` Single-Stream)
+## Key Results (1× RTX 3090, Exact 270 W Stock Cap)
 
-- **Base `B=1` (no drafter)**: **243.7–245.9 tok/s** (`4.10–4.07 ms/tok`, **68.5–69.2% DRAM SOL**) vs HyperQwen `194 tok/s` (**+26.8%**)
-- **`al_eval` (400 tok)**: **283.2** prose (+25.3%), **532.5** math (+21.6%), **462.2** code (+10.6%)
-- **`HumanEval-164`**: **910.3 tok/s** mean / **904.5 tok/s** pooled (`AL=13.42`, `146/164` pass@1) vs HyperQwen `880.7` mean / `691.5` pooled
-- **`GSM8K-200`**: **573.5 tok/s** mean (`AL=5.71`, `195/200 = 97.5%`) vs HyperQwen `545.4 tok/s`
-- **`copy_bench` (220-line file edits)**: **2,309.7 tok/s** (`repeat`), **2,235.0 tok/s** (`insert`), **1,607.2 tok/s** (`rename`)
-- **Verification**: `qa_eval` **65/65** across all 3 modes; `compute-sanitizer --tool memcheck` **0 errors** across all 91 custom PTX kernels.
+Measured with `enforced.power.limit = 270.0 W` (no overclock, no `gpu-unlock`, stock `9,501 MHz` GDDR6X), `AASM_GDN_FP32=1`, and zero-atomic deterministic reductions:
+
+- **Prefill (real prompts, 4K aliased chunk):** `2,048` **`8,017.7 tok/s`** (`255.44 ms`, **+37.0%** vs HyperQwen `5,854`), `4,096` **`7,893.3 tok/s`** (`518.92 ms`), `8,192` **`7,486.7 tok/s`** (`1,094.21 ms`, **+31.9%** vs `5,677`, **+19.0%** vs `6,290` @ 4K chunk)
+- **Base `B=1` (no drafter):** **`225.6 tok/s`** (`4.433 ms/tok`, `60.5%` DRAM SOL) vs HyperQwen `194 tok/s` (**+16.3%**)
+- **`al_eval`:** **`240.9`** prose (**+6.6%**), **`570.8`** math (**+30.3%**), **`481.1`** code (**+15.1%**)
+- **`board.py` (256 new tok):** **7 / 8** wins against HyperQwen's standard `MODE=mtp` / `MODE=dflash` modes
+- **`GSM8K-200`:** **`595.8 tok/s`** mean of problem rates / `566.5` pooled (`194/200 = 97.0%`, **+9.2%** vs HyperQwen `545.4`)
+- **`HumanEval-164`:** **`766.8 tok/s`** mean / `783.1` pooled (**`152/164 = 92.68%`**, tying HyperQwen's accuracy; `-12.9%` vs `880.7` mean)
+- **`copy_bench` (220-line file edits):** **`2,268.1 tok/s`** (`insert`, exact), **`2,214.3 tok/s`** (`repeat`, exact), **`1,537.1 tok/s`** (`rename`, 219/220 lines), **`895.1 tok/s`** (`json:40`, exact)
+- **LocalMaxxing 3090 (7-iter odd-median, cache-bust nonces):** **`358.4 tok/s`** (`robotics`, `o=1024`, lookup on; `353.9` lookup off), **`350.9 tok/s`** (`logtally`, `o=1024`; `354.6` with `AASM_DF_W4=2`), **`626.5 tok/s`** (`robotics`, `o=320`)
+- **Verification:** **186 / 186** custom kernels with **0 register spills** (`80,352` SASS instructions); `compute-sanitizer --tool memcheck` **0 errors**; `qa_eval` **65 / 65** across all 3 modes (`0` differing answers); `repeat_check` **7 / 7** prompts (`12/12` runs bit-identical across all modes and 16-step full-head paths); FP16 vs FP32 NLL **`+0.000535`** (`2,048` window, `264,971` tok) and **`+0.000708`** (`8,192` window, `265,069` tok).
 
 ## File Layout
 
-- `pack_weights.py` — Packs `Qwen4-35B-A3B` (NVFP4/W4/W8 + 4+4 LM head + MTP) and `RadixArk/Qwen4-35B-A3B-Dflash2` into a single SM86 lane-direct 21.37 GB GPU arena.
-- `gen_ptx_sm86.py` → `kernels_core_sm86.ptx` — 23 `B=1` core GEMV/MoE/HC/LM-head kernels (0 spills).
-- `gen_ptx_ops_sm86.py` → `kernels_ops_sm86.ptx` — 22 `B=1` GDN, QSA, PLE, router, and exact 4+4 rescore kernels (0 spills).
-- `gen_ptx_batch_sm86.py` → `kernels_batch_sm86.ptx` — 32 `m16n8k16` Tensor-Core batched verify (`MAX_M=128`) and MTP kernels.
-- `gen_ptx_dflash_sm86.py` → `kernels_dflash_sm86.ptx` — 14 bare-metal DFlash2, Tensor-Core FlashAttention-2 (`qsa_flash_mma`), and coalesced router (`router_gemv_bf16_v2`) kernels (0 spills).
-- `qwen4_spec_engine.cpp` — Unified CUDA Driver API engine (`mode=0` Base, `mode=1` MTP + Lookup, `mode=3` DFlash2 + Lookup).
-- `qwen4_engine.cpp` / `run_b1.py` — Standalone `B=1` CUDA-graphed runner.
-- `run_full_bench.py`, `run_qa_eval.py`, `test_spec.py`, `ref_qwen4.py` — Full HyperQwen benchmark harness, QA accuracy suite, parity tests, and PyTorch reference validator.
+### Core engine and tooling
+- `build.py` — Parallel builder: runs all 5 PTX generators, assembles `sm_86` `.cubin`s with optional `--check-zero-spills`, profiles with `aasm sass-profile`, and compiles `libqwen4_spec.so`.
+- `pack_weights.py` — Packs `Qwen4-35B-A3B` (NVFP4/W4/W8 + 4+4 LM head + MTP) and `RadixArk/Qwen4-35B-A3B-Dflash2` into a single SM 8.6 lane-direct 21.37 GB GPU arena (`1,449` tensors).
+- `qwen4_spec_engine.cpp` — Unified CUDA Driver API engine (`mode=0` Base, `mode=1` MTP + Lookup, `mode=3` DFlash2 Lattice-DDTree + Lookup) plus embedded utility PTX.
+- `qwen4_engine.cpp` / `run_b1.py` — Standalone `B=1` runner and Python bindings (`SpecEngine`, official tokenizer/chat template).
+- `run_full_bench.py`, `run_qa_eval.py`, `test_spec.py`, `ref_qwen4.py` — Full benchmark harness (with telemetry, NLL A/B, and `repeat_check`), QA suite, parity checks, and PyTorch reference validator.
 
-## Build & Reproduce (on RTX 3090 with CUDA 12.8 & `aasm`)
+### PTX generators (5 modules, 186 kernels, 0 spills)
+- `gen_ptx_sm86.py` → `kernels_core_sm86.ptx` — 23 `B=1` core GEMV/MoE/HC/LM-head kernels (max 42 regs).
+- `gen_ptx_ops_sm86.py` → `kernels_ops_sm86.ptx` — 26 `B=1` GDN, QSA, PLE, router, and exact/multi-CTA 4+4 rescore kernels (max 48 regs).
+- `gen_ptx_batch_sm86.py` → `kernels_batch_sm86.ptx` — 75 batched verify (`MAX_M=128`), MTP, and tree-spec kernels (max 82 regs), mixing in:
+  - `gen_ptx_batch_fast.py` — double-buffered W4/W8/MoE MMA verify and compact LM-head refine kernels.
+  - `gen_ptx_tree_spec.py` — Lattice-DDTree builder (with optimal best-first stopping) and tree GDN/QSA/PLE/commit kernels.
+  - `gen_ptx_batch_opt8.py` — ordered zero-float-atomic split-K W8, wave-scaled HC-up, and fast `M=16` LM-head screen.
+  - `gen_ptx_moe_opt8.py` — 40-register L2-streaming (`.cs`) MoE W13/W2 kernels.
+- `gen_ptx_dflash_sm86.py` → `kernels_dflash_sm86.ptx` — 25 DFlash2, `qsa_flash_mma`, and router kernels (max 126 regs), mixing in:
+  - `gen_ptx_dflash_fast.py` — Tensor-Core split-KV `df_gqa_attn` and pointer-graphed context-append/QSA-indexer prep.
+  - `gen_ptx_dflash_opt8.py` — fused 248K `df_lm_screen_m7_topk16`, top-16 merge/rescore, and load-time `W8 -> W4_G32` requantizer.
+- `gen_ptx_prefill_sm86.py` → `kernels_prefill_sm86.ptx` — 37 chunked prefill kernels (`MAX_M_PREFILL=4096`, max 166 regs), mixing in:
+  - `gen_ptx_prefill_gemm.py` — `HMMA.F16` / `HMMA.F32` W4/W8/MoE GEMMs (BF16 slots, 2 CTAs/SM `BM=64`) and HC-up.
+  - `gen_ptx_prefill_gdn.py` — `HMMA` chunked WY GDN intra-chunk and carry-out kernels.
+  - `gen_ptx_prefill_qsa.py` — `HMMA` sparse QSA FA2 (`95,232 B` dsmem) and fast top-512 indexer.
+  - `gen_ptx_prefill_fast.py` — BF16 router GEMM, parallel PLE gate/conv, row power-of-2 shift, and HC-down SiLU.
+
+## Build & Reproduce (RTX 3090, CUDA 12.8+)
 
 ```bash
-# 1. Pack Qwen4-35B-A3B + DFlash2 weights into GPU arena
+# 1. Pack Qwen4-35B-A3B + DFlash2 weights into the GPU arena
 python3 pack_weights.py
 
-# 2. Generate PTX and assemble SM86 cubins
-python3 gen_ptx_sm86.py && ptxas -arch=sm_86 -O3 kernels_core_sm86.ptx -o kernels_core_sm86.cubin
-python3 gen_ptx_ops_sm86.py && ptxas -arch=sm_86 -O3 kernels_ops_sm86.ptx -o kernels_ops_sm86.cubin
-python3 gen_ptx_batch_sm86.py && ptxas -arch=sm_86 -O3 kernels_batch_sm86.ptx -o kernels_batch_sm86.cubin
-python3 gen_ptx_dflash_sm86.py && ptxas -arch=sm_86 -O3 kernels_dflash_sm86.ptx -o kernels_dflash_sm86.cubin
+# 2. Generate PTX, assemble SM 8.6 cubins (failing on any spill), and compile libqwen4_spec.so
+python3 build.py --check-zero-spills
 
-# 3. Compile CUDA Driver API engine
-g++ -O3 -shared -fPIC qwen4_spec_engine.cpp -o libqwen4_spec.so -I/usr/local/cuda/include -lcuda
+# 3. Run unit/parity checks (requires prefill cubin)
+AASM_REQUIRE_PREFILL=1 python3 test_spec.py
 
-# 4. Run full HyperQwen benchmark suite & memcheck
-python3 run_full_bench.py
-compute-sanitizer --tool memcheck --error-exitcode 1 python3 test_spec.py
+# 4. Run full 270 W benchmark suite (requires HyperQwen bench checkout in HYPERQWEN_BENCH_DIR)
+AASM_REQUIRE_PREFILL=1 python3 run_full_bench.py \
+  --require-power-limit 270 --exact-power-limit --soak-ms 350 --max-seq 8712 \
+  --suite-modes dflash,mtp --out bench_270w.json
 ```
+
+### Selected Runtime Environment Variables
+
+| Variable | Default | Purpose |
+|---|---:|---|
+| `AASM_PREFILL_CHUNK` | `4096` | Prefill chunk size (auto-steps down if VRAM is tighter) |
+| `AASM_PREFILL_FP32` | `0` | Set `1` to force FP32-accumulated prefill reference path |
+| `AASM_GDN_FP32` | `1` | Keep GDN recurrent state in FP32 (`0` uses BF16) |
+| `AASM_SPARSE_QSA` | `1` | Enable sparse top-512 QSA indexer past `2,048` tokens |
+| `AASM_BF_MASK` | `0x2FF5F` | Bitmask enabling ablated fast batch-verify kernels |
+| `AASM_TREE_SPEC` | `1` | Enable Lattice-DDTree speculative drafting in `mode=3` |
+| `AASM_TREE_M_MAX` | `12` | Max tree nodes verified per step (`2..16`) |
+| `AASM_TREE_MAX_BR` | `2` | Max branches per tree depth (`0..4`) |
+| `AASM_TREE_C_TOK` | `0.50` | Marginal per-token cost used by optimal tree stopping |
+| `AASM_DF_LM_FUSED` | `1` | Use fused full-vocab top-16 DFlash2 LM-head screen |
+| `AASM_DF_GQA_SPLITS` | `8` | Split-KV partitions for `df_gqa_attn_mma_part` |
+| `AASM_DF_W4` | `0` | Opt-in draft-only `W4_G32` cache (`0..2`; `126.6 MiB` lazy alloc, zero target impact) |
+| `AASM_VERIFY_PF_MIN` | `64` | Route large lookup verifies (`M >= N`) through prefill kernels |

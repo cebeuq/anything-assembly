@@ -44,37 +44,55 @@ output comparisons, and hardware measurements for each GPU.
 
 ## Beating HyperQwen on a single RTX 3090
 
-In three hours, a coding agent used `aasm` to build a Qwen4-35B-A3B inference
-engine from scratch. The engine runs 91 custom PTX kernels on a 24 GB RTX 3090.
-The rental cost $1.71.
+Using `aasm`, we built a standalone Qwen4-35B-A3B inference engine from scratch
+directly over the CUDA Driver API, with no PyTorch, vLLM, Triton, or cuBLAS in
+the hot path. The current build runs **186 custom SM 8.6 PTX kernels** with
+**zero register spills** across five `.cubin` modules. The initial engine took
+three hours on a rented RTX 3090 ($1.71); a second session ($0.85) added the
+prefill engine, tree speculative decoding, zero-atomic determinism, and
+matched-power verification.
 
-With speculative decoding disabled, the engine averaged **243.7 tokens per second**,
-25.6% faster than [HyperQwen](https://github.com/syv-ai/HyperQwen) at 194.
-The two runs used different power limits. Our card ran with a 350 W cap and
-HyperQwen reported 270 W.
+Both engines below are compared at a **270 W power cap** on a single 24 GB RTX
+3090 (stock `9,501 MHz` GDDR6X, no overclock, no `gpu-unlock`, verified across
+26,639 telemetry samples with `enforced.power.limit = 270.0 W` and `266.4 W`
+mean draw).
 
-| Single-stream workload | HyperQwen (tok/s) | aasm (tok/s) | Change |
+| Single-stream workload (270 W RTX 3090) | HyperQwen (tok/s) | aasm (tok/s) | Change |
 |---|---:|---:|---:|
-| Base decoding | 194 | 243.7 | +25.6% |
-| Prose | 226 | 283.2 | +25.3% |
-| Math | 438 | 532.5 | +21.6% |
-| Code | 418 | 462.2 | +10.6% |
-| GSM8K | 545.4 | 573.5 | +5.2% |
-| HumanEval | 880.7 | 910.3 | +3.4% |
-| Prefill, 2,048 tokens | 5,854 | 3,212 | −45.1% |
+| Base decoding (no drafter) | 194 | 225.6 | +16.3% |
+| Prose (`al_eval`) | 226 | 240.9 | +6.6% |
+| Math (`al_eval`) | 438 | 570.8 | +30.3% |
+| Code (`al_eval`) | 418 | 481.1 | +15.1% |
+| GSM8K-200 (mean of problem rates) | 545.4 | 595.8 | +9.2% |
+| HumanEval-164 (mean of problem rates) | 880.7 | 766.8 | −12.9% |
+| Prefill, 2,048 tokens | 5,854 | 8,017.7 | +37.0% |
+| Prefill, 8,192 tokens | 5,677 | 7,486.7 | +31.9% |
 
-For prose, math, and code, the table shows the fastest reported decoding mode
-for each engine. Native MTP worked best for prose. DFlash2, a smaller model that
-drafts several tokens for the main model to check at once, worked best for math
-and code.
+For prose, math, and code, the table shows the fastest standard decoding mode
+for each engine (`MODE=mtp` vs `MODE=dflash` in
+[HyperQwen](https://github.com/syv-ai/HyperQwen)). On 8,192-token prompts, `aasm`
+also leads HyperQwen's 4,096-row chunked setting (`6,290 tok/s`, +19.0%). On
+HumanEval-164, HyperQwen reached a higher mean problem rate (`880.7` vs `766.8`;
+`aasm` pooled `783.1 tok/s`) while both engines tied at **152 / 164** passing.
+On GSM8K-200, `aasm` solved **194 / 200** versus HyperQwen's **196 / 200**
+(DFlash2) and **194 / 200** (MTP). Both engines scored **65 / 65** on `qa_eval`.
+On `copy_bench` (220-line file edits), `aasm` reached **2,268.1 tok/s** on
+`insert` and **2,214.3 tok/s** on `repeat` (both exact) versus HyperQwen's
+reported `1,063–2,125 tok/s` range.
 
-HyperQwen processed the initial prompt faster and scored higher on both accuracy
-tests. It solved 196 of 200 GSM8K problems and passed 152 of 164 HumanEval tasks.
-The `aasm` engine scored 195 and 146, respectively.
+Compared against the public LocalMaxxing RTX 3090 snapshot using 7-iteration
+odd-medians with cache-bust nonces at the same stock 270 W cap (NVFP4 + W8
+weights), `aasm` reaches **358.4 tok/s** (`robotics`, `o=1024`, lookup on;
+`353.9` lookup off), **350.9 tok/s** (`logtally`, `o=1024`; `354.6` with opt-in
+4-bit draft weights), and **626.5 tok/s** (`robotics`, `o=320`). That leads the
+fastest non-overclocked `1× RTX 3090` entries (`298.2` / `296.5 tok/s` at 330 W)
+and the fastest `1× RTX 3090` NVFP4 entry (`308.2` / `318.1 tok/s` at 350 W
+overclocked), while remaining behind `395.0–465.3 tok/s` `IQ4_XS` entries run on
+a 350 W overclocked card (`+2,200 MHz` GDDR6X).
 
 [Browse the engine and PTX generators](examples/qwen4-35b-a3b/) or
 [read the benchmark report](examples/qwen4-35b-a3b/BENCHMARK_REPORT.md)
-for per-prompt results, power measurements, and correctness checks.
+for per-prompt results, power telemetry, NLL parity, and correctness checks.
 
 ## Quick start
 

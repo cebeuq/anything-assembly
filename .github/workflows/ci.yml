@@ -65,7 +65,9 @@ jobs:
           /tmp/aasm-wheel-venv/bin/aasm setup --apply --client claude --install-skill --home /tmp/aasm-ci-home --skill-dir /tmp/aasm-ci-skills --json
           test -f /tmp/aasm-ci-home/.claude.json
           test -f /tmp/aasm-ci-skills/anything-assembly/SKILL.md
+          /tmp/aasm-wheel-venv/bin/aasm ingest --list-presets >/dev/null
           /tmp/aasm-wheel-venv/bin/aasm ingest qwen3.5-0.8b --json
+          /tmp/aasm-wheel-venv/bin/aasm ingest qwen4-35b-a3b --gpu rtx3090 --mode prefill --seq-len 2048 --chunk 4096 --power-limit 270 --json >/dev/null
           /tmp/aasm-wheel-venv/bin/aasm guidance --list --json
           /tmp/aasm-wheel-venv/bin/aasm guidance ladder >/dev/null
           printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n' \
