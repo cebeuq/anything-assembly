@@ -696,6 +696,7 @@ class PTXBuilder:
     #    Grid = (ceil(N/128), ceil(M/64), 1), Block = (256, 1, 1).
     # =========================================================================
     def emit_pf_gemm_w4(self, acc_f16: bool):
+        # CUDA 12.8 uses 114/110 registers uncapped and spills both variants at .maxnreg 128.
         name = "pf_gemm_w4_f16" if acc_f16 else "pf_gemm_w4_f32"
         self.begin_kernel([
             f".visible .entry {name}(",
@@ -703,7 +704,6 @@ class PTXBuilder:
             "    .param .u64 p_Shift, .param .u32 p_M, .param .u32 p_N, .param .u32 p_K",
             ")",
             ".reqntid 256, 1, 1",
-            ".maxnreg 128",
             "{",
         ], smem_bytes=32768)
         self.emit("    ld.param.u64 %rd_W, [p_W]; ld.param.u64 %rd_S, [p_S];")
@@ -812,7 +812,7 @@ class PTXBuilder:
                         self.emit(f"    fma.rn.f32 %f_acc_{mi}_{ni}_0, %f_p0, %f_sc0, %f_acc_{mi}_{ni}_0; fma.rn.f32 %f_acc_{mi}_{ni}_1, %f_p1, %f_sc1, %f_acc_{mi}_{ni}_1;")
                         self.emit(f"    fma.rn.f32 %f_acc_{mi}_{ni}_2, %f_p2, %f_sc0, %f_acc_{mi}_{ni}_2; fma.rn.f32 %f_acc_{mi}_{ni}_3, %f_p3, %f_sc1, %f_acc_{mi}_{ni}_3;")
             else:
-                # Reference FP32 path: compute ni=0 then ni=1 to stay strictly <= 104 regs (0 spills)
+                # Reference FP32 path: process one N tile at a time.
                 for ni in (0, 1):
                     self.emit("    mov.u32 %r_sc0, 0; mov.u32 %r_sc1, 0;")
                     self.emit(f"    @%p_n{ni} ld.global.ca.u16 %r_sc0, [%rd_sp{ni}+{p*2}]; @%p_n{ni} ld.global.ca.u16 %r_sc1, [%rd_sp{ni}+{8+p*2}];")
@@ -1082,11 +1082,19 @@ class PTXBuilder:
                         self.emit(f"    add.rn.f32 %f_acc_{mi}_{br}_0, %f_acc_{mi}_{br}_0, %f_p0; add.rn.f32 %f_acc_{mi}_{br}_1, %f_acc_{mi}_{br}_1, %f_p1;")
                         self.emit(f"    add.rn.f32 %f_acc_{mi}_{br}_2, %f_acc_{mi}_{br}_2, %f_p2; add.rn.f32 %f_acc_{mi}_{br}_3, %f_acc_{mi}_{br}_3, %f_p3;")
 
+    def _emit_moe_x_stage(self, n_m: int):
+        # Keep 32-bit indices into 16-byte vectors live across the MMA loop.
+        # W13 has 256 vectors/token, W2 has 64/route. Advance one shared K base.
+        for i in range(n_m):
+            self.emit(f"    mad.wide.u32 %rd_ga, %r_vec{i}, 16, %rd_X;")
+            emit_cp_async_16(self, f"%r_dst+{i*4096}" if i else "%r_dst", "%rd_ga", f"%r_sz{i}")
+        self.emit("    add.u64 %rd_X, %rd_X, 256;")
+
+    # CUDA 12.8 spills with explicit 96/128 caps on BM32/64. BM16 fits four CTAs at 64.
     def emit_pf_moe_w13(self, bm: int, acc_f16: bool):
         n_m = bm // 16
         stage_bytes = bm * 256
         meta_off = stage_bytes * 2
-        maxreg = 128 if bm == 64 else 96
         name = f"pf_moe_w13_bm{bm}_{'f16' if acc_f16 else 'f32'}"
         self.begin_kernel([
             f".visible .entry {name}(",
@@ -1096,7 +1104,7 @@ class PTXBuilder:
             "    .param .u32 p_MaxTiles",
             ")",
             ".reqntid 256, 1, 1",
-            f".maxnreg {maxreg}",
+            *([".maxnreg 64"] if bm == 16 else []),
             "{",
         ], smem_bytes=0)
         self.emit("    ld.param.u64 %rd_W13, [p_W13]; ld.param.u64 %rd_S13, [p_S13]; ld.param.u64 %rd_T2, [p_T2pair];")
@@ -1131,13 +1139,12 @@ class PTXBuilder:
 
         self.emit("    shr.u32 %r_cr, %r_tid, 4; and.b32 %r_cv, %r_tid, 15; and.b32 %r_cd, %r_cr, 7; xor.b32 %r_cs, %r_cv, %r_cd;")
         self.emit("    shl.b32 %r_co0, %r_cr, 8; shl.b32 %r_cs, %r_cs, 4; or.b32 %r_co0, %r_co0, %r_cs;")
-        self.emit("    shl.b32 %r_vb, %r_cv, 4; cvt.u64.u32 %rd_vb, %r_vb;")
         for i in range(n_m):
             l_gi = self.lbl(f"gi{i}")
-            self.emit(f"    add.u32 %r_ri, %r_cr, {i*16}; setp.lt.u32 %p_v, %r_ri, %r_mlen; selp.u32 %r_sz{i}, 16, 0, %p_v; mov.u64 %rd_ga{i}, %rd_X;")
+            self.emit(f"    add.u32 %r_ri, %r_cr, {i*16}; setp.lt.u32 %p_v, %r_ri, %r_mlen; selp.u32 %r_sz{i}, 16, 0, %p_v; mov.u32 %r_vec{i}, 0;")
             self.emit(f"    @!%p_v bra {l_gi};")
             self.emit(f"    shl.b32 %r_mp, %r_ri, 2; add.u32 %r_mp, %r_sbase, %r_mp; ld.shared.u32 %r_tok, [%r_mp+{meta_off}];")
-            self.emit(f"    mul.wide.u32 %rd_t, %r_tok, 4096; add.u64 %rd_ga{i}, %rd_X, %rd_t; add.u64 %rd_ga{i}, %rd_ga{i}, %rd_vb;")
+            self.emit(f"    mad.lo.u32 %r_vec{i}, %r_tok, 256, %r_cv;")
             self.emit(f"{l_gi}:")
 
         self.emit("    and.b32 %r_lr, %r_lane, 15; shr.u32 %r_lv, %r_lane, 4; and.b32 %r_ld, %r_lane, 7;")
@@ -1151,9 +1158,7 @@ class PTXBuilder:
 
         # Prologue kt=0 -> stage 0
         self.emit("    add.u32 %r_dst, %r_sbase, %r_co0;")
-        for i in range(n_m):
-            emit_cp_async_16(self, f"%r_dst+{i*4096}" if i else "%r_dst", f"%rd_ga{i}", f"%r_sz{i}")
-            self.emit(f"    add.u64 %rd_ga{i}, %rd_ga{i}, 256;")
+        self._emit_moe_x_stage(n_m)
         self.emit("    cp.async.commit_group; mov.u32 %r_srd, 0; mov.u32 %r_kt, 0;")
 
         l_kl = self.lbl("kloop"); l_npf = self.lbl("npf")
@@ -1161,9 +1166,7 @@ class PTXBuilder:
         self.emit("    add.u32 %r_ktn, %r_kt, 1; setp.lt.u32 %p_more, %r_ktn, 16;")
         self.emit(f"    @!%p_more bra {l_npf};")
         self.emit(f"    xor.b32 %r_swr, %r_srd, {stage_bytes}; add.u32 %r_dst, %r_sbase, %r_swr; add.u32 %r_dst, %r_dst, %r_co0;")
-        for i in range(n_m):
-            emit_cp_async_16(self, f"%r_dst+{i*4096}" if i else "%r_dst", f"%rd_ga{i}", f"%r_sz{i}")
-            self.emit(f"    add.u64 %rd_ga{i}, %rd_ga{i}, 256;")
+        self._emit_moe_x_stage(n_m)
         self.emit("    cp.async.commit_group;")
         self.emit(f"{l_npf}: add.u32 %r_srp, %r_sbase, %r_srd;")
         self._emit_nvfp4_2branch_kt128(n_m, acc_f16, 524288, 65536)
@@ -1203,7 +1206,6 @@ class PTXBuilder:
         n_m = bm // 16
         stage_bytes = bm * 256
         meta_off = stage_bytes * 2
-        maxreg = 128 if bm == 64 else 96
         name = f"pf_moe_w2_bm{bm}_{'f16' if acc_f16 else 'f32'}"
         self.begin_kernel([
             f".visible .entry {name}(",
@@ -1213,7 +1215,7 @@ class PTXBuilder:
             "    .param .u64 p_Slots, .param .u32 p_MaxTiles",
             ")",
             ".reqntid 256, 1, 1",
-            f".maxnreg {maxreg}",
+            *([".maxnreg 64"] if bm == 16 else []),
             "{",
         ], smem_bytes=0)
         self.emit("    ld.param.u64 %rd_W2, [p_W2]; ld.param.u64 %rd_S2, [p_S2]; ld.param.u64 %rd_T2, [p_T2];")
@@ -1252,10 +1254,9 @@ class PTXBuilder:
 
         self.emit("    shr.u32 %r_cr, %r_tid, 4; and.b32 %r_cv, %r_tid, 15; and.b32 %r_cd, %r_cr, 7; xor.b32 %r_cs, %r_cv, %r_cd;")
         self.emit("    shl.b32 %r_co0, %r_cr, 8; shl.b32 %r_cs, %r_cs, 4; or.b32 %r_co0, %r_co0, %r_cs;")
-        self.emit("    shl.b32 %r_vb, %r_cv, 4; cvt.u64.u32 %rd_vb, %r_vb;")
         for i in range(n_m):
             self.emit(f"    add.u32 %r_ri, %r_cr, {i*16}; setp.lt.u32 %p_v, %r_ri, %r_mlen; selp.u32 %r_sz{i}, 16, 0, %p_v;")
-            self.emit(f"    add.u32 %r_sr, %r_ms0, %r_ri; mul.wide.u32 %rd_t, %r_sr, 1024; add.u64 %rd_t, %rd_X, %rd_t; add.u64 %rd_t, %rd_t, %rd_vb; selp.u64 %rd_ga{i}, %rd_t, %rd_X, %p_v;")
+            self.emit(f"    add.u32 %r_sr, %r_ms0, %r_ri; mad.lo.u32 %r_vec{i}, %r_sr, 64, %r_cv; selp.u32 %r_vec{i}, %r_vec{i}, 0, %p_v;")
 
         self.emit("    and.b32 %r_lr, %r_lane, 15; shr.u32 %r_lv, %r_lane, 4; and.b32 %r_ld, %r_lane, 7;")
         self.emit("    xor.b32 %r_lv, %r_lv, %r_ld; shl.b32 %r_la, %r_lr, 8; shl.b32 %r_lv, %r_lv, 4; or.b32 %r_ldmb, %r_la, %r_lv;")
@@ -1267,9 +1268,7 @@ class PTXBuilder:
         self.emit("    mov.b32 %r_clo, 0x3E3C3800; mov.b32 %r_chi, 0x46444240; mov.b32 %r_c80, 0x80808080; mov.b32 %r_zero, 0;")
 
         self.emit("    add.u32 %r_dst, %r_sbase, %r_co0;")
-        for i in range(n_m):
-            emit_cp_async_16(self, f"%r_dst+{i*4096}" if i else "%r_dst", f"%rd_ga{i}", f"%r_sz{i}")
-            self.emit(f"    add.u64 %rd_ga{i}, %rd_ga{i}, 256;")
+        self._emit_moe_x_stage(n_m)
         self.emit("    cp.async.commit_group; mov.u32 %r_srd, 0; mov.u32 %r_kt, 0;")
 
         l_kl = self.lbl("kloop"); l_npf = self.lbl("npf")
@@ -1277,9 +1276,7 @@ class PTXBuilder:
         self.emit("    add.u32 %r_ktn, %r_kt, 1; setp.lt.u32 %p_more, %r_ktn, 4;")
         self.emit(f"    @!%p_more bra {l_npf};")
         self.emit(f"    xor.b32 %r_swr, %r_srd, {stage_bytes}; add.u32 %r_dst, %r_sbase, %r_swr; add.u32 %r_dst, %r_dst, %r_co0;")
-        for i in range(n_m):
-            emit_cp_async_16(self, f"%r_dst+{i*4096}" if i else "%r_dst", f"%rd_ga{i}", f"%r_sz{i}")
-            self.emit(f"    add.u64 %rd_ga{i}, %rd_ga{i}, 256;")
+        self._emit_moe_x_stage(n_m)
         self.emit("    cp.async.commit_group;")
         self.emit(f"{l_npf}: add.u32 %r_srp, %r_sbase, %r_srd;")
         self._emit_nvfp4_2branch_kt128(n_m, acc_f16, 2048, 256)

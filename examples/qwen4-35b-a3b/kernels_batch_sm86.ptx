@@ -1663,7 +1663,7 @@ $exit_78:
     .param .u64 p_MoEOut,
     .param .u64 p_ShW, .param .u64 p_ShS, .param .u64 p_ShOut,
     .param .u32 p_M, .param .u32 p_MaxCh
-) .maxnreg 64 {
+) .maxnreg 72 {
     .shared .align 16 .b8 smem[4416];
     .reg .b16 %h_o0, %h_o1, %h_s0a, %h_s0b, %h_s1a, %h_s1b;
     .reg .b32 %r_K, %r_M, %r_a0, %r_a1, %r_a2, %r_a3, %r_ac, %r_ar0, %r_b0, %r_b1, %r_c16384, %r_c256, %r_c6400, %r_c6480, %r_ch, %r_cnt, %r_col, %r_eid, %r_gid, %r_kbase, %r_kc, %r_koff, %r_kt, %r_lane, %r_lr, %r_lx0, %r_lx1, %r_lx2, %r_lx3, %r_lx4, %r_lx5, %r_lx6, %r_lx7, %r_m0, %r_maxch, %r_mb, %r_mc, %r_mg, %r_mr, %r_ms, %r_mskm, %r_msks, %r_msv, %r_mtok, %r_nb, %r_nch, %r_nt, %r_o01, %r_off, %r_oi, %r_s0a, %r_s0b, %r_s1a, %r_s1b, %r_sc01, %r_sco, %r_si, %r_smc, %r_smo, %r_smr, %r_t0, %r_t1, %r_t2, %r_tid, %r_tid4, %r_ts0, %r_ts1, %r_w0, %r_w1, %r_w2, %r_w3, %r_wid, %r_xidx;

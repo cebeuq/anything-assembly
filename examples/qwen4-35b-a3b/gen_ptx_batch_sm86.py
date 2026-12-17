@@ -1024,7 +1024,7 @@ class PTXBuilder:
             "    .param .u64 p_MoEOut,",    # [M, 8, 512] f16
             "    .param .u64 p_ShW, .param .u64 p_ShS, .param .u64 p_ShOut,",
             "    .param .u32 p_M, .param .u32 p_MaxCh",
-            ") .maxnreg 64 {",
+            ") .maxnreg 72 {",
         ], smem_bytes=4416)
 
         self.emit("    ld.param.u64 %rd_W13, [p_W13]; ld.param.u64 %rd_S13, [p_S13];")
@@ -1120,7 +1120,7 @@ class PTXBuilder:
         self.emit("    mov.u32 %r_kt, 0;")
         l_kl = self.lbl("kloop")
         self.emit(f"{l_kl}:")
-        # Gather X[mtok, kt*128 + mc .. +15] using only 4 live regs to keep <=64 regs (32 warps/SM!)
+        # Gather X[mtok, kt*128 + mc .. +15] in two 16-byte loads. CUDA 12.8 spills at 64 registers.
         self.emit("    mov.u32 %r_lx0, 0; mov.u32 %r_lx1, 0; mov.u32 %r_lx2, 0; mov.u32 %r_lx3, 0;")
         l_xsk1 = self.lbl("xsk1"); l_xsk2 = self.lbl("xsk2")
         self.emit("    shl.b32 %r_koff, %r_kt, 7; add.u32 %r_koff, %r_koff, %r_mc;")
