@@ -2,13 +2,14 @@
 """Speed and accuracy of the Qwen4-35B-A3B engine, one request at a time, with HyperQwen's prompts and scoring.
 
     python run_full_bench.py --require-power-limit 270            # everything; void if the card may draw more
+    python run_full_bench.py --require-power-limit 270 --exact-power-limit --phases repeat_check
     python run_full_bench.py --quick --phases base_b1,prefill     # a few minutes; not comparable with a full run
     python run_full_bench.py --phases nll --nll-files a.txt b.txt --win 2048 8192 --ab-fp32
     python run_full_bench.py --rescore bench_results_humaneval_dflash.json      # score saved answers again, no GPU
 
 HYPERQWEN_BENCH_DIR holds HyperQwen's board.py, al_eval.py and suites.py plus HumanEval.jsonl.gz and
-gsm8k_test.parquet (read with pyarrow). HumanEval runs model-written code in a child process with time and memory
-limits, not in a sandbox: run it where that is acceptable.
+gsm8k_test.parquet (read with pyarrow). HumanEval uses process limits only. Run it in a disposable Linux container
+with no secrets, host write access or network.
 
 How a run is counted
   The prefill yields the first token, so n tokens are n-1 decoded ones.
@@ -32,13 +33,16 @@ import math
 import os
 import random
 import re
+import secrets
 import signal
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import traceback
+import uuid
 from pathlib import Path
 
 # Use the repo's own anything_assembly when this file is still inside the repo, else the installed one.
@@ -46,7 +50,8 @@ _parents = Path(__file__).resolve().parents
 if len(_parents) > 2 and (_parents[2] / "src" / "anything_assembly").is_dir():
     sys.path.insert(0, str(_parents[2] / "src"))
 
-from run_b1 import DEFAULT_MAX_SEQ, EOS_IDS, SpecEngine, encode_plain, format_prompt, int32s, load_manifest, load_tokenizer
+from run_b1 import (DEFAULT_MAX_SEQ, EOS_IDS, SPEC_RESERVE, VOCAB_SIZE, SpecEngine, check_room, encode_plain,
+                    format_prompt, int32s, load_manifest, load_tokenizer)
 
 HERE = Path(__file__).resolve().parent
 HQ_DIR = Path(os.environ.get("HYPERQWEN_BENCH_DIR", HERE / "hq_bench"))
@@ -61,6 +66,8 @@ MODES = {
 PREFILL_SIZES = (512, 1024, 2048, 4096, 8192, 16384)
 COPY_TASKS = ("rename:text:output_text", "insert", "repeat", "json:40")
 SOAK_MS = 350
+POWER_TOLERANCE_W = 0.5
+REPEAT_TOKENS = 48
 MAX_UNLOCK_RATIO = 0.75     # FP32 / FP16 accumulation rate of the tensor cores: 0.5 on a stock GeForce card
 NLL_TARGET = 0.002          # nats per token that FP16 accumulation may cost
 TIE = 0.13                  # logits closer than one bf16 step count as a tie (HyperQwen's repeat_check)
@@ -109,9 +116,13 @@ def show(r):
     return f"{r['decode_tps'] or 0:7.1f} tok/s  AL={r['al'] or 0:5.2f}  {r['ms_per_step'] or 0:6.3f} ms/step"
 
 
+def strip_terminal_stop(ids):
+    return ids[:-1] if ids and ids[-1] in EOS_IDS else ids
+
+
 def answer_text(tok, ids):
     """The answer without its end token. Nothing else is dropped, so a "</think>" stays visible."""
-    return tok.decode([i for i in ids if i not in EOS_IDS], skip_special_tokens=False)
+    return tok.decode(strip_terminal_stop(ids), skip_special_tokens=False)
 
 
 def first_diff(a, b):
@@ -140,13 +151,27 @@ def spread(values, digits=3):
 
 # ---------------------------------------------------------------- power and clocks
 
+def positive(value):
+    return type(value) in (int, float) and 0 < value < math.inf
+
+
+def gpu_uuid(value):
+    """CUDA emits 32 hex digits. nvidia-smi prefixes the hyphenated UUID with GPU-."""
+    try:
+        device = uuid.UUID(str(value).lower().removeprefix("gpu-"))
+    except ValueError:
+        return None
+    return device.hex if device.int else None
+
+
 class Telemetry:
     """nvidia-smi samples over the whole run. A phase is a time window of them."""
     PERIOD_MS = 100
     MAX_GAP_S = 2.0
 
-    def __init__(self, physics, device, required_w):
+    def __init__(self, physics, device, required_w, exact=False):
         self.physics, self.device, self.required_w = physics, device, required_w
+        self.exact = exact
         self.windows = {}
         self.start()
 
@@ -155,7 +180,7 @@ class Telemetry:
         self.bad_snaps, self.ended = [], None
         self.sampler = self.physics.PowerSampler(self.device, period_ms=self.PERIOD_MS)
         self.wait(lambda rows: rows)
-        self.began = self.sampler.rows[0][0] if self.sampler.rows else time.time()
+        self.began = time.time()
 
     def wait(self, ready):
         deadline = time.time() + 10   # nvidia-smi may hold back a few seconds of output
@@ -165,12 +190,20 @@ class Telemetry:
     def rows(self):
         return list(self.sampler.rows)
 
+    def limit_ok(self, enforced):
+        if not positive(enforced):
+            return False
+        delta = enforced - self.required_w
+        return (abs(delta) if self.exact else delta) <= POWER_TOLERANCE_W
+
+    def check_snapshot(self, where, enforced):
+        if self.required_w is not None and not self.limit_ok(enforced):
+            self.bad_snaps.append(f"{where}: invalid enforced limit {enforced} W (required {self.required_w:g} W)")
+
     def check_now(self, where):
         """One direct query. The samples can arrive late, this does not."""
-        snap = self.physics.capture_telemetry(self.device)
-        why = self.physics.check_power_limit(snap, self.required_w) if self.required_w is not None else None
-        if why:
-            self.bad_snaps.append(f"{where}: {why} (enforced {snap.get('enforced_power_limit_w')} W, required {self.required_w:g} W)")
+        snap = self.physics.capture_telemetry(self.device) or {}
+        self.check_snapshot(where, snap.get("enforced_power_limit_w") if snap.get("ok", True) else None)
         return snap
 
     def void_reasons(self):
@@ -180,16 +213,15 @@ class Telemetry:
         out, rows = list(self.bad_snaps), self.rows()
         if not rows:
             return [*out, "nvidia-smi gave no samples"]
-        over = [s["enforced_power_limit_w"] for _, s in rows if self.physics.check_power_limit(s, self.required_w) == "power_limit_above_required"]
-        lost = sum(s["enforced_power_limit_w"] is None for _, s in rows)
-        if over:
-            out.append(f"{len(over)} of {len(rows)} samples have an enforced limit above {self.required_w:g} W, up to {max(over):g} W")
-        if lost:
-            out.append(f"{lost} of {len(rows)} samples have no readable power limit")
-        times = [self.began, *(t for t, _ in rows), *([self.ended] if self.ended else [])]
-        gap = max(b - a for a, b in zip(times, times[1:]))
-        if gap > self.MAX_GAP_S:
-            out.append(f"no nvidia-smi sample for {gap:.1f} s (at most {self.MAX_GAP_S:g} s allowed)")
+        bad = [s.get("enforced_power_limit_w") for _, s in rows if not self.limit_ok(s.get("enforced_power_limit_w"))]
+        if bad:
+            out.append(f"{len(bad)} of {len(rows)} samples have invalid enforced limits, first {bad[0]} W (required {self.required_w:g} W)")
+        times = [t for t, _ in rows]
+        if (not all(map(positive, times)) or times[0] > self.began
+                or (self.ended is not None and times[-1] < self.ended)):
+            out.append("nvidia-smi samples do not cover the run")
+        elif any(not 0 < b - a <= self.MAX_GAP_S for a, b in zip(times, times[1:])):
+            out.append(f"nvidia-smi timestamps out of order or more than {self.MAX_GAP_S:g} s apart")
         return out
 
     def stop(self):
@@ -204,7 +236,7 @@ class Telemetry:
             return out
 
         def stat(key, name, *fns):
-            vals = [s[key] for s in rows if s[key] is not None]
+            vals = [v for s in rows if type(v := s.get(key)) in (int, float) and math.isfinite(v)]
             for fn in fns if vals else ():
                 out[f"{fn.__name__.replace('fmean', 'mean')}_{name}"] = round(fn(vals), 1)
 
@@ -215,7 +247,7 @@ class Telemetry:
         stat("mem_clock_mhz", "mem_mhz", min, max)
         stat("temp_c", "temp_c", max)
         stat("util_pct", "util_pct", statistics.fmean)
-        events = [s["event_reasons"] for s in rows if s["event_reasons"] is not None]
+        events = [s["event_reasons"] for s in rows if isinstance(s.get("event_reasons"), int)]
         for name, bit in self.physics.EVENT_BITS.items() if events else ():
             out[f"pct_{name}"] = round(100 * sum(bool(e & bit) for e in events) / len(events), 1)
         return out
@@ -229,7 +261,7 @@ class Telemetry:
             w = csv.writer(f)
             keys = list(self.physics.TELEMETRY_FIELDS)
             w.writerow(["unix_time", *keys])
-            w.writerows([f"{t:.3f}", *(s[k] for k in keys)] for t, s in rows)
+            w.writerows([f"{t:.3f}", *(s.get(k) for k in keys)] for t, s in rows)
 
 
 # ---------------------------------------------------------------- HyperQwen's scoring, unchanged
@@ -251,48 +283,67 @@ def he_program(prompt_code, completion_text, test_code, entry_point):
 
 
 HE_RUNNER = """
-import sys
-try:
-    import resource
-    for what, limit in ((resource.RLIMIT_AS, 4 << 30), (resource.RLIMIT_FSIZE, 64 << 20)):
+import os, resource, sys
+
+def run():
+    fd, seconds = map(int, sys.argv[1:])
+    sys.argv[:] = ["answer"]
+    os.set_inheritable(fd, False)
+    for what, limit in ((resource.RLIMIT_AS, 4 << 30), (resource.RLIMIT_CPU, seconds),
+                        (resource.RLIMIT_FSIZE, 64 << 20)):
+        hard = resource.getrlimit(what)[1]
+        if hard != resource.RLIM_INFINITY:
+            limit = min(limit, hard)
         try:
             resource.setrlimit(what, (limit, limit))
-        except (ValueError, OSError):
-            pass
-except ImportError:
-    pass
-exec(compile(open(sys.argv[1]).read(), "answer", "exec"), {})
-open(sys.argv[2], "w").write("passed")
+        except (OSError, ValueError):
+            os.write(fd, b"rlimit unavailable")
+            raise
+    write, close = os.write, os.close
+    nonce = sys.stdin.buffer.read(32)
+    program = sys.stdin.buffer.read().decode("utf-8")
+    exec(compile(program, "answer", "exec"), {})
+    write(fd, nonce)
+    close(fd)
+
+run()
 """
 
 
 def he_run(prog, timeout=HE_TIMEOUT):
-    """(passed, the reason if not)"""
-    with tempfile.TemporaryDirectory(prefix="he_") as d:
-        p, out, mark = (os.path.join(d, x) for x in ("prog.py", "output.txt", "passed"))
-        with open(p, "w") as f:
-            f.write(prog)
-        with open(out, "wb") as o:
-            proc = subprocess.Popen([sys.executable, "-I", "-c", HE_RUNNER, p, mark], cwd=d, stdin=subprocess.DEVNULL,
-                                    stdout=o, stderr=subprocess.STDOUT, start_new_session=True)
+    """Require normal test completion and a clean exit. Only a disposable container isolates untrusted code."""
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("HE_TIMEOUT must be finite and positive")
+    nonce = secrets.token_bytes(32)
+    with tempfile.TemporaryDirectory(prefix="he_") as d, tempfile.TemporaryFile() as output:
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb", buffering=0) as verdict, os.fdopen(writer, "wb", buffering=0) as sender:
+            proc = subprocess.Popen(
+                [sys.executable, "-I", "-c", HE_RUNNER, str(writer), str(math.ceil(timeout))],
+                cwd=d, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT, pass_fds=(writer,),
+                env={"PATH": "/usr/bin:/bin", "PYTHONNOUSERSITE": "1"}, start_new_session=True)
+            sender.close()
             try:
-                proc.wait(timeout=timeout)
-                timed_out = False
+                proc.communicate(nonce + prog.encode("utf-8"), timeout=timeout)
             except subprocess.TimeoutExpired:
-                timed_out = True
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
-            proc.wait()
-        if timed_out:
-            return False, "Timeout"
-        if os.path.exists(mark):
-            return True, ""
-        with open(out, "rb") as f:
-            f.seek(max(os.path.getsize(out) - 2000, 0))
-            tail = f.read().decode("utf-8", "replace").strip().splitlines()
-        return False, (tail[-1] if tail else f"exit code {proc.returncode}")[:200]
+                return False, "Timeout"
+            finally:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                proc.stdin.close()
+                proc.wait()
+            os.set_blocking(reader, False)  # a descendant could still hold a descriptor
+            receipt = verdict.read(len(nonce) + 1)
+            if proc.returncode and receipt == b"rlimit unavailable":
+                raise RuntimeError("HumanEval needs working resource limits in a disposable Linux container")
+            if proc.returncode == 0 and receipt == nonce:
+                return True, ""
+        output.seek(max(os.fstat(output.fileno()).st_size - 2000, 0))
+        tail = output.read(2000).decode("utf-8", "replace").strip().splitlines()
+        reason = f"exit code {proc.returncode}" if proc.returncode else "missing or invalid verdict"
+        return False, (tail[-1] if tail else reason)[:200]
 
 
 def gsm_number(text):
@@ -356,7 +407,8 @@ def suite_summary(suite, details, right):
     n, total = len(details), lambda key: sum(x[key] for x in details)
     tokens, steps, decode_s = total("tokens"), total("steps"), total("decode_s")
     rates = [x["decode_tps"] for x in details if x["decode_tps"] > 0] or [0.0]
-    return {"suite": suite, "n": n, "right": right, "pct": round(100.0 * right / n, 2),
+    return {"suite": suite, **({"sandbox": "process_rlimit_only"} if suite == "humaneval" else {}),
+            "n": n, "right": right, "pct": round(100.0 * right / n, 2),
             "mean_of_rates": round(sum(rates) / len(rates), 1), "peak_rate": round(max(rates), 1),
             "pooled_decode_tps": round((tokens - total("first_tokens")) / max(decode_s, 1e-9), 1),
             "pooled_whole_tps": round(tokens / max(total("whole_s"), 1e-9), 1),
@@ -450,13 +502,14 @@ def copy_task(task, lines_n=220):
 
 def compare_copy(tok, ids, want, lang):
     """How an answer differs from the file asked for: by tokens, and by lines with extra and missing ones counted."""
-    got_ids = [i for i in ids if i not in EOS_IDS]
+    got_ids = strip_terminal_stop(ids)
     want_ids = encode_plain(tok, f"```{lang}\n{want}```")
     text = answer_text(tok, ids)
     m = re.search(r"```" + lang + r"\n(.*?)```\s*$", text, re.S) or re.search(r"```\w*\n(.*?)```", text, re.S)
     got, w = (m.group(1) if m else text).rstrip().split("\n"), want.rstrip().split("\n")
     ops = [o for o in difflib.SequenceMatcher(None, w, got, autojunk=False).get_opcodes() if o[0] != "equal"]
-    res = {"tokens_exact": got_ids == want_ids, "first_diff_token": first_diff(want_ids, got_ids), "lines_exact": got == w,
+    tokens_exact = got_ids == want_ids
+    res = {"exact": tokens_exact, "tokens_exact": tokens_exact, "first_diff_token": first_diff(want_ids, got_ids), "lines_exact": got == w,
            "lines_differ": sum(max(o[2] - o[1], o[4] - o[3]) for o in ops), "lines_total": len(w), "lines_got": len(got),
            "closed_block": m is not None, "only_the_block": m is not None and m.span() == (0, len(text.rstrip()))}
     if ops:
@@ -478,6 +531,46 @@ def repeat_prompts():
             "two-chunk": "\n".join(doc) + ask,
             "select": "\n".join(s.replace("Section", f"Part {k}, section") for k in range(2) for s in doc)
                       + ask.replace("Section 2", "Part 1, section 2")}
+
+
+def full_head_step(eng, prefix):
+    """Top five after this prefix, in the full head's greedy order."""
+    total, top = eng.eval_nll(prefix)
+    if (not math.isfinite(total) or len(top) != 5 or len(dict(top)) != 5
+            or any(not 0 <= token < VOCAB_SIZE or not math.isfinite(lp) for token, lp in top)
+            or any(a[1] < b[1] for a, b in zip(top, top[1:]))):
+        raise ValueError(f"invalid full-head evidence after {len(prefix)} tokens: {top}")
+    return {"id": top[0][0], "top5": top, "nll_sum": total}
+
+
+def step_bits(step):
+    """Use the ABI's double NLL and five int32/float32 pairs, including the sign of zero."""
+    return struct.pack("<d" + "if" * 5, step["nll_sum"], *(v for pair in step["top5"] for v in pair))
+
+
+def full_head_trajectory(eng, ids, steps):
+    prefix, path = list(ids), []
+    for _ in range(steps):
+        step = full_head_step(eng, prefix)
+        path.append(step)
+        if step["id"] in EOS_IDS:
+            break
+        prefix.append(step["id"])
+    return path
+
+
+def compare_full_head(path, answer):
+    """Only the first disagreement has a common prefix and a meaningful logprob gap."""
+    ids = [step["id"] for step in path]
+    at = first_diff(ids, answer[:len(ids)])
+    if at is None:
+        return {"first_diff": None, "compared_steps": len(ids), "passed": True}
+    top = dict(path[at]["top5"])
+    token = answer[at] if at < len(answer) else None
+    gap = top[ids[at]] - top[token] if token in top else None
+    tie = gap is not None and gap <= TIE
+    return {"first_diff": at, "compared_steps": at + 1, "full_head_id": ids[at], "text_id": token,
+            "gap": gap, "tie": tie, "passed": tie}
 
 
 def b1_weight_bytes(manifest):
@@ -509,10 +602,13 @@ class Bench:
         self.loaded = False
         self.details = {}
         self.began = time.time()
-        self.tel = Telemetry(physics, args.device, args.require_power_limit)
-        self.res = {"complete": False, "valid": None, "void_reasons": [], "failures": [], "warnings": [],
+        self.tel = Telemetry(physics, args.device, args.require_power_limit, args.exact_power_limit)
+        self.res = {"complete": False, "phases_completed": [], "success": False,
+                    "valid": None, "void_reasons": [], "failures": [], "warnings": [],
                     "config": {"quick": self.quick, "max_seq": args.max_seq, "phases": args.phases, "modes": MODES,
-                               "suite_modes": args.suite_modes, "required_power_limit_w": args.require_power_limit}}
+                               "suite_modes": args.suite_modes, "required_power_limit_w": args.require_power_limit,
+                               "exact_power_limit": args.exact_power_limit, "soak_ms": args.soak_ms}}
+        self.probe_verified = False
         self.probe_void = []
 
     # -- bookkeeping
@@ -541,8 +637,11 @@ class Bench:
 
     def save(self):
         self.res["void_reasons"] = self.void_reasons()
+        if self.args.require_power_limit is not None and not self.probe_verified and not self.probe_void:
+            self.res["void_reasons"].append("missing verified hardware probe")
         # None: nobody asked for a power limit, so nothing was checked
         self.res["valid"] = None if self.args.require_power_limit is None else not self.res["void_reasons"]
+        self.res["success"] = bool(self.res["complete"] and self.res["valid"] and not self.res["failures"])
         self.res["telemetry"] = self.tel.report()
         self.res["total_wall_s"] = round(time.time() - self.began, 1)
         write_json(self.out, self.res)
@@ -551,7 +650,7 @@ class Bench:
             write_json(self.stem + "_details.json", self.details, indent=None)
 
     def phase(self, name, fn, *a):
-        """Run one phase. False when the run became void."""
+        """Record completion independently of telemetry and benchmark pass/fail checks."""
         print(f"\n=== {name} ===", flush=True)
         begin = time.time()
         try:
@@ -559,6 +658,12 @@ class Bench:
         except Exception as e:
             traceback.print_exc()
             self.fail(f"{name}: {type(e).__name__}: {e}")
+            if name == "probe" and self.args.require_power_limit is not None:
+                self.probe_void.append(f"hardware probe failed: {e}")
+            return False
+        else:
+            if name in self.args.phases:
+                self.res["phases_completed"].append(name)
         finally:
             self.tel.windows[name] = (begin, time.time())
             self.tel.check_now(f"after {name}")
@@ -590,38 +695,40 @@ class Bench:
     def probe(self):
         hw = self.section("hardware")
         ident = self.physics.gpu_identity(self.args.device)
-        hw.update({k: ident[k] for k in ("name", "driver", "compute_cap")})
-        try:
+        hw.update({k: ident.get(k) for k in ("name", "driver", "compute_cap", "uuid")})
+        if not os.environ.get("AASM_RUN_BIN"):
             from anything_assembly import bare_metal
             built = bare_metal.ensure_runner()
             if not built["ok"]:
                 raise RuntimeError(f"no aasm_run: {built['reason']}")
-            rep = self.physics.probe_gpu(self.args.device, soak_ms=SOAK_MS)
-            # The probe reports the UUID behind this CUDA number. nvidia-smi may have meant another card by it.
-            if self.physics.gpu_identity(self.args.device)["uuid"] != ident["uuid"]:
-                self.warn("CUDA and nvidia-smi number the GPUs differently: the power samples start again, on the right card")
-                self.tel.stop()
-                self.tel.start()
-                self.tel.check_now("restart")
-                hw.update({k: v for k, v in self.physics.gpu_identity(self.args.device).items() if k in ("name", "driver", "compute_cap")})
-            if rep.get("ok") is False or not isinstance(rep.get("measured"), dict):
-                raise RuntimeError(rep.get("error") or rep.get("stderr") or "the probe measured nothing")
-        except Exception as e:
-            if self.args.require_power_limit is not None:
-                self.probe_void.append(f"hardware probe failed, so the card is not known to be stock: {e}")
-            raise
+            os.environ["AASM_RUN_BIN"] = os.fspath(built["aasm_run"])
+        rep = self.physics.probe_gpu(self.args.device, soak_ms=self.args.soak_ms)
+        if rep.get("ok") is not True or not isinstance(rep.get("measured"), dict):
+            raise RuntimeError(rep.get("error") or rep.get("stderr") or "the probe measured nothing")
+        device = gpu_uuid(rep.get("uuid"))
+        after = self.physics.gpu_identity(self.args.device)
+        actual = rep.get("soak_ms")
+        power = rep.get("power") or {}
+        if "power" in rep:
+            self.tel.check_snapshot("probe", power.get("enforced_w"))
+        power = {k: None if isinstance(v, float) and not math.isfinite(v) else v for k, v in power.items()}
         m = rep["measured"]
         keys = ("dram_bw_gb_s", "tensor_f16_f32_tflops", "tensor_f16_f16_tflops", "tensor_i8_i32_tops", "fp32_to_fp16_ratio")
-        hw["measured"] = {k: m.get(k) for k in keys}
-        hw["probe"] = {"soak_ms": rep.get("soak_ms"), "power": rep.get("power")}
+        hw["measured"] = {k: m[k] if positive(m.get(k)) else None for k in keys}
+        hw["probe"] = {"uuid": device, "soak_ms": actual if positive(actual) else None, "power": power}
         print("  " + "  ".join(f"{k}={v:.4g}" if isinstance(v, (int, float)) else f"{k}=?" for k, v in hw["measured"].items()))
         ratio = m.get("fp32_to_fp16_ratio")
-        if ratio is None:
+        if not device or device != gpu_uuid(ident.get("uuid")) or device != gpu_uuid(after.get("uuid")):
+            why = "CUDA probe UUID missing or different from the GPU sampled by nvidia-smi"
+        elif not positive(actual) or actual < self.args.soak_ms:
+            why = f"probe reported {actual} ms of soak, need at least {self.args.soak_ms} ms"
+        elif not positive(ratio):
             why = "the FP32/FP16 tensor rate ratio could not be measured, so the card is not known to be stock"
         elif ratio > MAX_UNLOCK_RATIO:
             why = (f"FP32 accumulation runs at {ratio:.2f} of the FP16 rate. A stock GeForce card is near 0.5, so this one looks "
                    "unlocked (gpu-unlock) and its numbers do not compare with a stock card")
         else:
+            self.probe_verified = True
             return
         self.warn(why)
         if self.args.require_power_limit is not None:
@@ -755,7 +862,10 @@ class Bench:
                 self.section("copy_bench", task)[mode] = row
                 answers[mode] = got[0]
                 m = row["match"][row["best_run"]]
-                verdict = "exact" if m["lines_exact"] else f"{m['lines_differ']} of {m['lines_total']} lines differ, first {m['first_diff_line']}"
+                verdict = "exact" if m["tokens_exact"] else f"first token mismatch at {m['first_diff_token']}"
+                verdict += f"  lines_exact={m['lines_exact']}"
+                if not m["lines_exact"]:
+                    verdict += f"  {m['lines_differ']} of {m['lines_total']} lines differ, first {m['first_diff_line']}"
                 print(f"  {task:24s} {mode:6s} best {show(row['best'])}  {row['best']['tokens']} tokens  {verdict}", flush=True)
             self.note_parity(f"copy/{task}", answers)
 
@@ -839,46 +949,59 @@ class Bench:
                 self.eng.set_options(prefill_fp32=as_configured, use_fp32_gdn_state=-1, use_sparse_qsa=-1, profile_phases=-1)
 
     def repeat_check(self):
-        """The same greedy request again and again has to give the same tokens and, bit for bit, the same logprobs."""
-        n, max_new = 3 if self.quick else 12, 48
+        """Repeat the complete text answers and a bounded full-head path independently."""
+        n, max_new, steps = 12, REPEAT_TOKENS, self.args.repeat_logprob_steps
         res = self.section("repeat_check")
-        res.update(runs=n, max_new=max_new, passed=False, prompts={})
+        res.update(runs=n, max_new=max_new, logprob_steps=steps, tie_tolerance=TIE, passed=False, prompts={})
         logprobs = self.eng.has("q4s_prefill_eval_nll")
         if not logprobs:
             self.fail("repeat_check: the library has no q4s_prefill_eval_nll, so only token ids were compared")
         bad = 0
         for name, text in repeat_prompts().items():
-            if self.quick and name not in ("mid", "long", "select"):
-                continue
             ids = self.chat(text)
             row = res["prompts"][name] = {"prompt_tokens": len(ids)}
-            if len(ids) + max_new >= self.args.max_seq:
-                raise ValueError(f"prompt {name} has {len(ids)} tokens: --max-seq {self.args.max_seq} is too small")
+            if name == "select" and len(ids) <= 2051:
+                raise ValueError("the select prompt does not reach sparse attention")
+            check_room(len(ids), max_new, self.args.max_seq, mode=1)
             answers = {}
             for mode in MODES:
                 runs = [measure(self.eng, ids, max_new, mode)["ids"] for _ in range(n)]
+                if any(not r or len(r) > max_new or (len(r) < max_new and r[-1] not in EOS_IDS)
+                       or any(not 0 <= t < VOCAB_SIZE for t in r) or any(t in EOS_IDS for t in r[:-1]) for r in runs):
+                    raise ValueError(f"{name}/{mode}: invalid or incomplete text-only answer")
                 answers[mode] = runs[0]
                 other = next((r for r in runs if r != runs[0]), None)
-                row[mode] = {"distinct": len({tuple(r) for r in runs}), "first_diff": first_diff(runs[0], other) if other else None}
+                row[mode] = {"ids": runs[0], "distinct": len({tuple(r) for r in runs}),
+                             "first_diff": first_diff(runs[0], other) if other is not None else None}
                 bad += row[mode]["distinct"] > 1
             row["parity"] = parity(answers)
             if logprobs:
-                # after the prompt: the top 5. With the answer appended: the top 5 after it, and a sum over every position
-                for what, seq in (("after_prompt", ids), ("after_answer", ids + answers["base"])):
-                    evals = [self.eng.eval_nll(seq) for _ in range(n)]
-                    distinct = len({(total, tuple(top)) for total, top in evals})
-                    row[what] = {"distinct": distinct, "nll_sum": evals[0][0], "top5": evals[0][1]}
-                    bad += distinct > 1
-                # The full LM head and the greedy screen are different kernels: they may part at a tie only
-                top = dict(row["after_prompt"]["top5"])
-                gap = max(top.values()) - top[answers["base"][0]] if answers["base"][0] in top else None
-                row["first_token_gap"] = gap
-                bad += gap is None or gap > TIE
+                paths = [full_head_trajectory(self.eng, ids, steps) for _ in range(n)]
+                signatures = [tuple(map(step_bits, path)) for path in paths]
+                differences = [(first_diff(signatures[0], sig), i) for i, sig in enumerate(signatures, 1)
+                               if sig != signatures[0]]
+                at, trial = min(differences, default=(None, None))
+                row["full_head"] = {"steps": paths[0], "distinct": len(set(signatures)),
+                                    "first_diff": at, "divergent_run": trial}
+                row["after_prompt"] = {**paths[0][0], "distinct": len({s[0] for s in signatures})}
+                row["first_token_gap"] = compare_full_head(paths[0][:1], answers["base"]).get("gap", 0.0)
+                bad += bool(differences)
+                # Keep the original teacher-forced check over the entire base answer, beyond the greedy horizon.
+                ends = [full_head_step(self.eng, ids + answers["base"]) for _ in range(n)]
+                row["after_answer"] = {**ends[0], "distinct": len(set(map(step_bits, ends)))}
+                bad += row["after_answer"]["distinct"] > 1
+                for mode, answer in answers.items():
+                    diff = row[mode]["vs_full_head"] = compare_full_head(paths[0], answer)
+                    bad += not diff["passed"]
+                    if diff["first_diff"] is not None:
+                        label = "TIE" if diff["tie"] else "MISMATCH"
+                        print(f"  {name}/{mode} {label} at token {diff['first_diff']}: full head "
+                              f"{diff['full_head_id']}, text {diff['text_id']}, gap {diff['gap']}")
             print(f"  {name:9s} {len(ids):4d} tokens  distinct answers " + " ".join(f"{m}={row[m]['distinct']}" for m in MODES)
-                  + (f"  distinct logprobs {row['after_prompt']['distinct']}/{row['after_answer']['distinct']}  first-token gap {row['first_token_gap']}" if logprobs else ""), flush=True)
+                  + (f"  distinct full-head paths {row['full_head']['distinct']}" if logprobs else ""), flush=True)
         res["passed"] = bad == 0 and logprobs
         if bad:
-            self.fail(f"repeat_check: {bad} difference(s) between identical requests")
+            self.fail(f"repeat_check: {bad} repeatability or full-head comparison failure(s)")
 
     def run(self):
         todo = list(self.args.phases)
@@ -903,7 +1026,7 @@ class Bench:
                     good = self.phase(name, steps[name])
                 if not good:
                     break
-            self.res["complete"] = good
+            self.res["complete"] = self.res["phases_completed"] == todo
         finally:
             self.tel.windows["full_suite"] = (begin, time.time())
             self.tel.stop()
@@ -922,11 +1045,15 @@ def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--phases", default="all", metavar="A,B",
                     help="probe, microbench, base_b1, prefill (or prefill_2048, ...), al_eval, board, copy, qa_eval, humaneval, gsm8k, nll, repeat_check; default: all")
-    ap.add_argument("--quick", action="store_true", help="fewer prompts and repeats; writes bench_results_quick.json")
+    ap.add_argument("--quick", action="store_true", help="fewer prompts and repeats except for repeat_check")
     ap.add_argument("--max-seq", type=int, default=DEFAULT_MAX_SEQ, help="context of the engine (default %(default)s; 16904 adds prefill_16384)")
     ap.add_argument("--device", type=int, default=int(os.environ.get("AASM_CUDA_DEVICE") or os.environ.get("CUDA_DEVICE") or 0))
     ap.add_argument("--require-power-limit", type=float, metavar="W",
                     help="void the run if the enforced power limit is ever above W or cannot be read, or if the card looks unlocked")
+    ap.add_argument("--exact-power-limit", action="store_true",
+                    help="require every enforced limit within 0.5 W of --require-power-limit")
+    ap.add_argument("--soak-ms", type=int, default=SOAK_MS, help="probe warmup in ms (350 to 60000)")
+    ap.add_argument("--repeat-logprob-steps", type=int, default=16, help="full-head greedy steps per trial (1 to 48)")
     ap.add_argument("--suite-modes", default="dflash", metavar="A,B", help="modes for humaneval and gsm8k: base, mtp, dflash (default %(default)s)")
     ap.add_argument("--limit", type=int, metavar="N", help="only the first N problems of humaneval and gsm8k")
     ap.add_argument("--text", metavar="FILE", help="real text for the prefill tests (default: HumanEval's prompts and solutions)")
@@ -937,11 +1064,22 @@ def parse_args(argv=None):
     ap.add_argument("--suite", choices=("humaneval", "gsm8k"), help="with --rescore: the suite, if the file does not say")
     ap.add_argument("--out", help="results file (default: bench_results.json here)")
     args = ap.parse_args(argv)
+    if args.require_power_limit is not None and not positive(args.require_power_limit):
+        ap.error("--require-power-limit must be finite and positive")
+    if args.exact_power_limit and args.require_power_limit is None:
+        ap.error("--exact-power-limit needs --require-power-limit W")
+    if not SOAK_MS <= args.soak_ms <= 60_000:
+        ap.error(f"--soak-ms must be between {SOAK_MS} and 60000")
+    if not 1 <= args.repeat_logprob_steps <= REPEAT_TOKENS:
+        ap.error(f"--repeat-logprob-steps must be between 1 and {REPEAT_TOKENS}")
     if args.rescore:
+        if args.require_power_limit is not None:
+            ap.error("--rescore runs without a GPU and cannot verify --require-power-limit")
         return args
 
     sizes = [f"prefill_{n}" for n in PREFILL_SIZES]
-    fitting = [f"prefill_{n}" for n in PREFILL_SIZES if n + 1 < args.max_seq]
+    reserve = 0 if args.quick else SPEC_RESERVE  # quick prefill measures base mode only
+    fitting = [f"prefill_{n}" for n in PREFILL_SIZES if n + 1 + reserve <= args.max_seq]
     everything = ["probe", "microbench", "base_b1", *fitting, "al_eval", "board", "copy", "qa_eval", "humaneval", "gsm8k", "nll", "repeat_check"]
     asked = [p for p in args.phases.split(",") if p]
     picked = set()
@@ -958,6 +1096,8 @@ def parse_args(argv=None):
             ap.error(f"unknown phase {p!r}")
     if not picked:
         ap.error("no phase selected")
+    if args.require_power_limit is not None:
+        picked.add("probe")
     args.nll_skipped = "all" in asked and not args.nll_files
     if args.quick and "all" in asked:
         picked -= {f for f in fitting if f not in asked and f not in ("prefill_2048", "prefill_8192")}
@@ -967,7 +1107,7 @@ def parse_args(argv=None):
         ap.error(f"--suite-modes takes {', '.join(MODES)}")
     if "nll" in picked and not args.nll_files:
         ap.error("the nll phase needs --nll-files")
-    if min(args.win) < 2 or max(args.win) >= args.max_seq:
+    if "nll" in picked and (min(args.win) < 2 or max(args.win) >= args.max_seq):
         ap.error(f"--win has to be between 2 and {args.max_seq - 1}")
     if args.limit is not None and args.limit < 1:
         ap.error("--limit must be at least 1")

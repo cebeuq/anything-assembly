@@ -240,27 +240,141 @@ class WorkerClient:
             return False
 
 
-def confirm_measurement_policy(request: dict[str, Any], response: dict[str, Any]) -> dict[str, Any]:
-    """Fail a passing result whose signed claim does not show the power limit or hot window asked for.
+def confirm_measurement_policy(request: dict[str, Any], response: dict[str, Any],
+                               trusted_pubkeys: Any = None) -> dict[str, Any]:
+    """Accept successes only when the signed claim proves the requested measurement."""
+    from . import contracts, crypto
+    from .worker import physics, sign
 
-    A worker older than these fields ignores them without an error, so the claim has to prove them.
-    """
-    claims = [response] if "claim" in response else [e for e in response.get("evaluations") or [] if e.get("passed")]
-    watts = [float(request[k]) for k in ("require_power_limit_w", "set_power_limit_w") if request.get(k) is not None]
-    hot = bool(request.get("hot", request.get("soak_ms") is not None or request.get("window_ms") is not None))
-    if not response.get("ok") or not (watts or hot):
+    def reject(reason: str) -> dict[str, Any]:
+        failed = {"ok": False, "passed": False, "publishable": False, "failure_reason": reason}
+        out = {**response, **failed, "error": f"{reason}: the worker's signed claim does not prove the request"}
+        if isinstance(response.get("claim_card"), dict):
+            out["claim_card"] = {**response["claim_card"], **failed}
+        if isinstance(response.get("evaluations"), list):
+            out["evaluations"] = [{**e, **failed} for e in response["evaluations"] if isinstance(e, dict)]
+        return out
+
+    def success(item: Any) -> bool:
+        return isinstance(item, dict) and any(item.get(k) for k in ("ok", "passed", "publishable"))
+
+    evaluations = response.get("evaluations")
+    if not success(response):
+        if isinstance(evaluations, list) and any(map(success, evaluations)):
+            return reject("inconsistent_evaluations")
         return response
-    for item in claims:
-        claim = item.get("claim") or {}
-        enforced = (claim.get("power") or {}).get("enforced_max_w") or (claim.get("power") or {}).get("enforced_w")
-        if watts and (enforced is None or enforced > min(watts) + 0.5):
-            reason = "power_limit_not_proven"
-        elif hot and claim.get("mode") != "verify" and not claim.get("hot"):
-            reason = "hot_window_not_proven"
-        else:
+    try:
+        opts = contracts.measurement_options(request)
+        spec = request.get("spec") or request.get("program")
+        program = contracts.validate_exec_spec(spec) if spec else None
+        nested_mode = program.run.mode if program and program.run else None
+        if nested_mode and request.get("mode") not in (nested_mode, None):
+            return reject("mode_mismatch")
+        default = "publish" if request.get("sanitizer", True) else "bench"
+        if spec or not request.get("bench", True):
+            default = "verify"
+        mode = request.get("mode") or nested_mode or default
+    except (ValueError, TypeError, AttributeError):
+        return reject("invalid_request")
+    required = opts.get("require_power_limit_w")
+    if trusted_pubkeys is None:
+        key = os.getenv("AASM_WORKER_PUBLIC_KEY") or os.getenv("AASM_WORKER_PUBKEY")
+        trusted_pubkeys = key or sign.trusted_project_keys() or ([] if os.getenv(sign.TRUSTED_KEYS_ENV) else None)
+    batch = "evaluations" in response or "candidates" in request
+    items = response.get("evaluations") if batch else [response]
+    if not isinstance(items, list) or not items or any(not isinstance(e, dict) for e in items):
+        return reject("missing_evaluations")
+    candidates = request.get("candidates")
+    if candidates is not None and (not isinstance(candidates, list) or len(items) != len(candidates)
+            or any(not isinstance(c, dict) or e.get("name") != c.get("name") for e, c in zip(items, candidates))):
+        return reject("evaluation_mismatch")
+    if not any(map(success, items)):
+        return reject("missing_successful_claim")
+    for index, item in enumerate(items):
+        if not success(item):
             continue
-        return {**response, "ok": False, "passed": False, "failure_reason": reason,
-                "error": f"{reason}: the worker's signed claim does not show it. Update the worker and run again."}
+        claim = item.get("claim")
+        if not isinstance(claim, dict) or not claim:
+            return reject("missing_claim")
+        if (claim.get("schema") != crypto.CLAIM_SCHEMA or claim.get("passed") is not True
+                or not crypto.verify_claim(claim, trusted_pubkeys)):
+            return reject("invalid_claim")
+        if (item.get("passed", True) is not True or item.get("ok", True) is not True
+                or (item.get("publishable") and claim.get("publishable") is not True)):
+            return reject("claim_mismatch")
+        if mode not in contracts.MODES or claim.get("mode") != mode or item.get("mode", mode) != mode:
+            return reject("mode_mismatch")
+        stages = claim.get("stage_verdicts")
+        mandatory = ["compile", "verify", "adversarial", "determinism"]
+        if mode != "verify":
+            mandatory.extend(("bench", "physics"))
+        if mode == "publish":
+            mandatory.append("sanitizer")
+        if not isinstance(stages, dict) or any(stages.get(stage) != "PASS" for stage in mandatory):
+            return reject("invalid_claim")
+        if any(item.get(k, claim.get(k)) != claim.get(k) for k in ("contract_hash", "plan_hash", "params", "stage_verdicts")):
+            return reject("claim_mismatch")
+        if program and (claim.get("plan_hash") != program.plan.hash() or claim.get("contract_hash") != program.contract.hash()):
+            return reject("claim_mismatch")
+        try:
+            if "evidence" in item and claim.get("raw_evidence_hash") != crypto.hash_canonical(item["evidence"]):
+                return reject("evidence_mismatch")
+            submitted = request
+            if candidates is not None:
+                submitted = {k: request[k] for k in ("contract_code", "contract_spec", "scratch") if request.get(k) is not None}
+                submitted.update(candidates[index])
+            if not program and any(k in submitted for k in ("images", "ptx", "cubin_b64")):
+                if claim.get("candidate_digest") != contracts.candidate_digest(submitted):
+                    return reject("candidate_mismatch")
+        except (ValueError, TypeError):
+            return reject("claim_mismatch")
+        if request.get("contract") and not request.get("contract_code"):
+            try:
+                family = contracts.get_family(request["contract"])
+                params = request.get("params") or (family.legacy_params(int(request["bench_n"])) if "bench_n" in request else None)
+                if claim.get("contract") != family.name or claim.get("params") != family.normalize_params(params):
+                    return reject("claim_mismatch")
+            except (TypeError, ValueError, KeyError):
+                return reject("claim_mismatch")
+        repeats = claim.get("repeat_checks")
+        if type(repeats) is not int or repeats < max(8, opts.get("repeat_checks", 0)):
+            return reject("repeat_checks_not_proven")
+        power = claim.get("power")
+        if (not isinstance(power, dict) or power.get("required_w") != required
+                or power.get("set_w") != opts.get("set_power_limit_w")):
+            return reject("power_limit_not_proven")
+        if required is not None:
+            def covered(proof: Any) -> bool:
+                if not isinstance(proof, dict) or proof.get("coverage_verified") is not True:
+                    return False
+                if (type(proof.get("samples")) is not int or proof["samples"] < 2
+                        or type(proof.get("inside_samples")) is not int or not 1 <= proof["inside_samples"] <= proof["samples"]):
+                    return False
+                fields = ("enforced_min_w", "enforced_w", "enforced_max_w", "max_gap_ms",
+                          "first_unix", "begin_unix", "end_unix", "last_unix")
+                if not all(physics.positive(proof.get(k)) for k in fields):
+                    return False
+                return (proof["enforced_min_w"] <= proof["enforced_w"] <= proof["enforced_max_w"]
+                        <= required + physics.POWER_TOLERANCE_W and proof["max_gap_ms"] <= 1000 * physics.MAX_SAMPLE_GAP_S
+                        and proof["first_unix"] <= proof["begin_unix"] < proof["end_unix"] <= proof["last_unix"])
+
+            intervals = power.get("intervals")
+            if (not covered(power) or not isinstance(intervals, list) or not all(map(covered, intervals))
+                    or not set(mandatory).difference({"compile", "physics"}) <= {str(p.get("stage")) for p in intervals}
+                    or not power.get("gpu_uuid") or power["gpu_uuid"] != claim.get("gpu_uuid")
+                    or power["enforced_max_w"] != max(p["enforced_max_w"] for p in intervals)
+                    or power["enforced_min_w"] != min(p["enforced_min_w"] for p in intervals)):
+                return reject("power_limit_not_proven")
+        if opts["hot"]:
+            hot = claim.get("hot")
+            if (not isinstance(hot, dict) or type(hot.get("soak_ms")) is not int
+                    or not opts.get("soak_ms", 350) <= hot["soak_ms"] <= 60000
+                    or not physics.positive(hot.get("window_ms")) or hot["window_ms"] < opts.get("window_ms", 500)
+                    or not physics.positive(hot.get("median_ms")) or not physics.positive(hot.get("calls"))
+                    or not physics.positive(hot.get("begin_unix")) or not physics.positive(hot.get("end_unix"))
+                    or 1000 * (hot["end_unix"] - hot["begin_unix"]) + 0.1 < opts.get("window_ms", 500)
+                    or (required is not None and not power["begin_unix"] <= hot["begin_unix"] < hot["end_unix"] <= power["end_unix"])):
+                return reject("hot_window_not_proven")
     return response
 
 

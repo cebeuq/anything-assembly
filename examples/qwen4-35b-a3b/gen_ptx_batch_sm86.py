@@ -2570,86 +2570,97 @@ class PTXBuilder:
         self.emit("    ret;")
         self.end_kernel()
 
-        # 7l. gdn_delta_recur_multi_bf16: Grid=(256, 1, 1), Block=128
+        # 7l. gdn_delta_recur_multi_{bf16,f32}: Grid=(256, 1, 1), Block=128
         #     Reads S_in ONCE into 16 regs/thread, runs m=0..M-1 in registers writing CoreOut[m] (if CoreOut!=0!),
         #     writes S_out ONCE! Works for BOTH verify (S_in -> S_end, CoreOut!=0) AND commit (S_in -> S_in, CoreOut==0)!!
-        self.begin_kernel([
-            ".visible .entry gdn_delta_recur_multi_bf16(",
-            "    .param .u64 p_SIn, .param .u64 p_SOut,",
-            "    .param .u64 p_Q, .param .u64 p_K, .param .u64 p_V, .param .u64 p_Dec, .param .u64 p_Bet,",
-            "    .param .u64 p_CoreOut, .param .u32 p_M",
-            ") {",
-        ], smem_bytes=1536)
-        self.emit("    ld.param.u64 %rd_SI, [p_SIn]; ld.param.u64 %rd_SO, [p_SOut];")
-        self.emit("    ld.param.u64 %rd_Q, [p_Q]; ld.param.u64 %rd_K, [p_K]; ld.param.u64 %rd_V, [p_V];")
-        self.emit("    ld.param.u64 %rd_Dec, [p_Dec]; ld.param.u64 %rd_Bet, [p_Bet]; ld.param.u64 %rd_CO, [p_CoreOut];")
-        self.emit("    ld.param.u32 %r_M, [p_M];")
-        self.emit("    mov.u32 %r_cta, %ctaid.x; mov.u32 %r_tid, %tid.x;")
-        self.emit("    shr.u32 %r_vh, %r_cta, 3; and.b32 %r_vb, %r_cta, 7; shr.u32 %r_kh, %r_vh, 1;")
-        self.emit("    shr.u32 %r_kg, %r_tid, 4; and.b32 %r_vl, %r_tid, 15; shl.b32 %r_kbase, %r_kg, 4;")
-        self.emit("    shl.b32 %r_vc, %r_vb, 4; add.u32 %r_vc, %r_vc, %r_vl;")
+        for state_bf16 in (True, False):
+            kname = "gdn_delta_recur_multi_bf16" if state_bf16 else "gdn_delta_recur_multi_f32"
+            elem_b = 2 if state_bf16 else 4
+            row_b = 128 * elem_b
+            head_b = 128 * row_b
+            self.begin_kernel([
+                f".visible .entry {kname}(",
+                "    .param .u64 p_SIn, .param .u64 p_SOut,",
+                "    .param .u64 p_Q, .param .u64 p_K, .param .u64 p_V, .param .u64 p_Dec, .param .u64 p_Bet,",
+                "    .param .u64 p_CoreOut, .param .u32 p_M",
+                ") {",
+            ], smem_bytes=1536)
+            self.emit("    ld.param.u64 %rd_SI, [p_SIn]; ld.param.u64 %rd_SO, [p_SOut];")
+            self.emit("    ld.param.u64 %rd_Q, [p_Q]; ld.param.u64 %rd_K, [p_K]; ld.param.u64 %rd_V, [p_V];")
+            self.emit("    ld.param.u64 %rd_Dec, [p_Dec]; ld.param.u64 %rd_Bet, [p_Bet]; ld.param.u64 %rd_CO, [p_CoreOut];")
+            self.emit("    ld.param.u32 %r_M, [p_M];")
+            self.emit("    mov.u32 %r_cta, %ctaid.x; mov.u32 %r_tid, %tid.x;")
+            self.emit("    shr.u32 %r_vh, %r_cta, 3; and.b32 %r_vb, %r_cta, 7; shr.u32 %r_kh, %r_vh, 1;")
+            self.emit("    shr.u32 %r_kg, %r_tid, 4; and.b32 %r_vl, %r_tid, 15; shl.b32 %r_kbase, %r_kg, 4;")
+            self.emit("    shl.b32 %r_vc, %r_vb, 4; add.u32 %r_vc, %r_vc, %r_vl;")
 
-        # Load S_in[vh, kbase..kbase+15, vc] bf16 ONCE -> %f_s0..15! (stride per vh = 128*128*2 = 32768, per k = 256)
-        self.emit("    mul.wide.u32 %rd_vho, %r_vh, 32768; mul.wide.u32 %rd_kbo, %r_kbase, 256; mul.wide.u32 %rd_vco, %r_vc, 2;")
-        self.emit("    add.u64 %rd_spi, %rd_SI, %rd_vho; add.u64 %rd_spi, %rd_spi, %rd_kbo; add.u64 %rd_spi, %rd_spi, %rd_vco;")
-        self.emit("    add.u64 %rd_spo, %rd_SO, %rd_vho; add.u64 %rd_spo, %rd_spo, %rd_kbo; add.u64 %rd_spo, %rd_spo, %rd_vco;")
-        for i in range(16):
-            self.emit(f"    ld.global.cs.u16 %r_sb, [%rd_spi+{i*256}]; shl.b32 %r_sb, %r_sb, 16; mov.b32 %f_s{i}, %r_sb;")
+            # Load S_in[vh, kbase..kbase+15, vc] ONCE -> %f_s0..15!
+            self.emit(f"    mul.wide.u32 %rd_vho, %r_vh, {head_b}; mul.wide.u32 %rd_kbo, %r_kbase, {row_b}; mul.wide.u32 %rd_vco, %r_vc, {elem_b};")
+            self.emit("    add.u64 %rd_spi, %rd_SI, %rd_vho; add.u64 %rd_spi, %rd_spi, %rd_kbo; add.u64 %rd_spi, %rd_spi, %rd_vco;")
+            self.emit("    add.u64 %rd_spo, %rd_SO, %rd_vho; add.u64 %rd_spo, %rd_spo, %rd_kbo; add.u64 %rd_spo, %rd_spo, %rd_vco;")
+            for i in range(16):
+                if state_bf16:
+                    self.emit(f"    ld.global.cs.u16 %r_sb, [%rd_spi+{i*row_b}]; shl.b32 %r_sb, %r_sb, 16; mov.b32 %f_s{i}, %r_sb;")
+                else:
+                    self.emit(f"    ld.global.cs.f32 %f_s{i}, [%rd_spi+{i*row_b}];")
 
-        self.emit("    setp.ne.u64 %p_wco, %rd_CO, 0;")
-        self.emit("    mov.u32 %r_m, 0;")
-        l_ml = self.lbl("gml"); l_md = self.lbl("gmd")
-        self.emit(f"{l_ml}:")
-        self.emit(f"    setp.ge.u32 %p_d, %r_m, %r_M; @%p_d bra {l_md};")
+            self.emit("    setp.ne.u64 %p_wco, %rd_CO, 0;")
+            self.emit("    mov.u32 %r_m, 0;")
+            l_ml = self.lbl("gml"); l_md = self.lbl("gmd")
+            self.emit(f"{l_ml}:")
+            self.emit(f"    setp.ge.u32 %p_d, %r_m, %r_M; @%p_d bra {l_md};")
 
-        # Load q[m, kh, tid] & k[m, kh, tid] into smem[0..511] and smem[512..1023]
-        self.emit("    mad.lo.u32 %r_qki, %r_m, 2048, %r_tid; mad.lo.u32 %r_qki, %r_kh, 128, %r_qki; mul.wide.u32 %rd_qko, %r_qki, 4;")
-        self.emit("    add.u64 %rd_qp, %rd_Q, %rd_qko; add.u64 %rd_kp, %rd_K, %rd_qko;")
-        self.emit("    ld.global.ca.f32 %f_qv, [%rd_qp]; ld.global.ca.f32 %f_kv, [%rd_kp];")
-        self.emit("    mov.u64 %rd_sm, smem; mul.wide.u32 %rd_t4, %r_tid, 4; add.u64 %rd_sm, %rd_sm, %rd_t4;")
-        self.emit("    st.shared.f32 [%rd_sm], %f_qv; st.shared.f32 [%rd_sm+512], %f_kv;")
-        self.emit("    bar.sync 0;")
+            # Load q[m, kh, tid] & k[m, kh, tid] into smem[0..511] and smem[512..1023]
+            self.emit("    mad.lo.u32 %r_qki, %r_m, 2048, %r_tid; mad.lo.u32 %r_qki, %r_kh, 128, %r_qki; mul.wide.u32 %rd_qko, %r_qki, 4;")
+            self.emit("    add.u64 %rd_qp, %rd_Q, %rd_qko; add.u64 %rd_kp, %rd_K, %rd_qko;")
+            self.emit("    ld.global.ca.f32 %f_qv, [%rd_qp]; ld.global.ca.f32 %f_kv, [%rd_kp];")
+            self.emit("    mov.u64 %rd_sm, smem; mul.wide.u32 %rd_t4, %r_tid, 4; add.u64 %rd_sm, %rd_sm, %rd_t4;")
+            self.emit("    st.shared.f32 [%rd_sm], %f_qv; st.shared.f32 [%rd_sm+512], %f_kv;")
+            self.emit("    bar.sync 0;")
 
-        self.emit("    mad.lo.u32 %r_di, %r_m, 32, %r_vh; mul.wide.u32 %rd_do, %r_di, 4;")
-        self.emit("    add.u64 %rd_p, %rd_Dec, %rd_do; ld.global.ca.f32 %f_dec, [%rd_p];")
-        self.emit("    add.u64 %rd_p, %rd_Bet, %rd_do; ld.global.ca.f32 %f_bet, [%rd_p];")
-        self.emit("    mad.lo.u32 %r_vi, %r_m, 4096, %r_vc; mad.lo.u32 %r_vi, %r_vh, 128, %r_vi; mul.wide.u32 %rd_vo, %r_vi, 4;")
-        self.emit("    add.u64 %rd_vp, %rd_V, %rd_vo; ld.global.ca.f32 %f_v, [%rd_vp];")
+            self.emit("    mad.lo.u32 %r_di, %r_m, 32, %r_vh; mul.wide.u32 %rd_do, %r_di, 4;")
+            self.emit("    add.u64 %rd_p, %rd_Dec, %rd_do; ld.global.ca.f32 %f_dec, [%rd_p];")
+            self.emit("    add.u64 %rd_p, %rd_Bet, %rd_do; ld.global.ca.f32 %f_bet, [%rd_p];")
+            self.emit("    mad.lo.u32 %r_vi, %r_m, 4096, %r_vc; mad.lo.u32 %r_vi, %r_vh, 128, %r_vi; mul.wide.u32 %rd_vo, %r_vi, 4;")
+            self.emit("    add.u64 %rd_vp, %rd_V, %rd_vo; ld.global.ca.f32 %f_v, [%rd_vp];")
 
-        # Decay + pred_v = sum_k S * k
-        self.emit("    mov.u64 %rd_sk, smem+512; mul.wide.u32 %rd_k4, %r_kbase, 4; add.u64 %rd_sk, %rd_sk, %rd_k4;")
-        self.emit("    mov.f32 %f_kv_p, 0f00000000;")
-        for i in range(16):
-            self.emit(f"    mul.f32 %f_s{i}, %f_s{i}, %f_dec; ld.shared.f32 %f_k{i}, [%rd_sk+{i*4}]; fma.rn.f32 %f_kv_p, %f_s{i}, %f_k{i}, %f_kv_p;")
-        self.emit("    mov.u64 %rd_sr, smem+1024; add.u64 %rd_sr, %rd_sr, %rd_t4; st.shared.f32 [%rd_sr], %f_kv_p;")
-        self.emit("    bar.sync 0;")
-        self.emit("    mov.u64 %rd_sv, smem+1024; mul.wide.u32 %rd_vl4, %r_vl, 4; add.u64 %rd_sv, %rd_sv, %rd_vl4;")
-        self.emit("    ld.shared.f32 %f_pv, [%rd_sv];")
-        for g in range(1, 8): self.emit(f"    ld.shared.f32 %f_t, [%rd_sv+{g*64}]; add.f32 %f_pv, %f_pv, %f_t;")
-        self.emit("    sub.f32 %f_dv, %f_v, %f_pv; mul.f32 %f_dv, %f_dv, %f_bet;")
+            # Decay + pred_v = sum_k S * k
+            self.emit("    mov.u64 %rd_sk, smem+512; mul.wide.u32 %rd_k4, %r_kbase, 4; add.u64 %rd_sk, %rd_sk, %rd_k4;")
+            self.emit("    mov.f32 %f_kv_p, 0f00000000;")
+            for i in range(16):
+                self.emit(f"    mul.f32 %f_s{i}, %f_s{i}, %f_dec; ld.shared.f32 %f_k{i}, [%rd_sk+{i*4}]; fma.rn.f32 %f_kv_p, %f_s{i}, %f_k{i}, %f_kv_p;")
+            self.emit("    mov.u64 %rd_sr, smem+1024; add.u64 %rd_sr, %rd_sr, %rd_t4; st.shared.f32 [%rd_sr], %f_kv_p;")
+            self.emit("    bar.sync 0;")
+            self.emit("    mov.u64 %rd_sv, smem+1024; mul.wide.u32 %rd_vl4, %r_vl, 4; add.u64 %rd_sv, %rd_sv, %rd_vl4;")
+            self.emit("    ld.shared.f32 %f_pv, [%rd_sv];")
+            for g in range(1, 8): self.emit(f"    ld.shared.f32 %f_t, [%rd_sv+{g*64}]; add.f32 %f_pv, %f_pv, %f_t;")
+            self.emit("    sub.f32 %f_dv, %f_v, %f_pv; mul.f32 %f_dv, %f_dv, %f_bet;")
 
-        # Update S += k * dv AND compute o = sum_k S * q
-        self.emit("    mov.u64 %rd_sq, smem; add.u64 %rd_sq, %rd_sq, %rd_k4; mov.f32 %f_op, 0f00000000;")
-        for i in range(16):
-            self.emit(f"    fma.rn.f32 %f_s{i}, %f_k{i}, %f_dv, %f_s{i}; ld.shared.f32 %f_qt, [%rd_sq+{i*4}]; fma.rn.f32 %f_op, %f_s{i}, %f_qt, %f_op;")
-        l_nwo = self.lbl("nwo")
-        self.emit(f"    @!%p_wco bra {l_nwo};")
-        self.emit("    bar.sync 0; st.shared.f32 [%rd_sr], %f_op; bar.sync 0;")
-        self.emit("    setp.eq.u32 %p_k0, %r_kg, 0;")
-        self.emit(f"    @!%p_k0 bra {l_nwo};")
-        self.emit("    ld.shared.f32 %f_o, [%rd_sv];")
-        for g in range(1, 8): self.emit(f"    ld.shared.f32 %f_t, [%rd_sv+{g*64}]; add.f32 %f_o, %f_o, %f_t;")
-        self.emit("    add.u64 %rd_cop, %rd_CO, %rd_vo; st.global.f32 [%rd_cop], %f_o;")
-        self.emit(f"{l_nwo}:")
-        self.emit("    bar.sync 0; add.u32 %r_m, %r_m, 1;")
-        self.emit(f"    bra {l_ml};")
-        self.emit(f"{l_md}:")
+            # Update S += k * dv AND compute o = sum_k S * q
+            self.emit("    mov.u64 %rd_sq, smem; add.u64 %rd_sq, %rd_sq, %rd_k4; mov.f32 %f_op, 0f00000000;")
+            for i in range(16):
+                self.emit(f"    fma.rn.f32 %f_s{i}, %f_k{i}, %f_dv, %f_s{i}; ld.shared.f32 %f_qt, [%rd_sq+{i*4}]; fma.rn.f32 %f_op, %f_s{i}, %f_qt, %f_op;")
+            l_nwo = self.lbl("nwo")
+            self.emit(f"    @!%p_wco bra {l_nwo};")
+            self.emit("    bar.sync 0; st.shared.f32 [%rd_sr], %f_op; bar.sync 0;")
+            self.emit("    setp.eq.u32 %p_k0, %r_kg, 0;")
+            self.emit(f"    @!%p_k0 bra {l_nwo};")
+            self.emit("    ld.shared.f32 %f_o, [%rd_sv];")
+            for g in range(1, 8): self.emit(f"    ld.shared.f32 %f_t, [%rd_sv+{g*64}]; add.f32 %f_o, %f_o, %f_t;")
+            self.emit("    add.u64 %rd_cop, %rd_CO, %rd_vo; st.global.f32 [%rd_cop], %f_o;")
+            self.emit(f"{l_nwo}:")
+            self.emit("    bar.sync 0; add.u32 %r_m, %r_m, 1;")
+            self.emit(f"    bra {l_ml};")
+            self.emit(f"{l_md}:")
 
-        # Write S_out bf16 ONCE!
-        for i in range(16):
-            self.emit(f"    cvt.rn.bf16.f32 %h_sb, %f_s{i}; st.global.cs.u16 [%rd_spo+{i*256}], %h_sb;")
-        self.emit("    ret;")
-        self.end_kernel()
+            # Write S_out ONCE!
+            for i in range(16):
+                if state_bf16:
+                    self.emit(f"    cvt.rn.bf16.f32 %h_sb, %f_s{i}; st.global.cs.u16 [%rd_spo+{i*row_b}], %h_sb;")
+                else:
+                    self.emit(f"    st.global.cs.f32 [%rd_spo+{i*row_b}], %f_s{i};")
+            self.emit("    ret;")
+            self.end_kernel()
 
         # 7m. gdn_gnorm_batch: Grid=(32, M, 1), Block=128 (standard RMSNorm w*norm * sigmoid(z)!)
         self.begin_kernel([

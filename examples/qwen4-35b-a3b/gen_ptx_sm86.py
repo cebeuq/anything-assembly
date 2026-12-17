@@ -1512,7 +1512,7 @@ class PtxGen:
     # =========================================================================
     # 8. ULTRA-FAST LOSSLESS 4+4 EXACT LM HEAD SCREEN (M=1)
     #    - X[2048] f16 (4 KB) + SumX[16] f32 (64 B) cached in SMEM ONCE!
-    #    - 1 single FP16x2 accumulator across all 16 pairs per K=128 group -> 4x fewer cvt!
+    #    - FP32 group accumulation across all 16 hi4 pairs per K=128 group (exact against FP16 rounding loss)
     #    - 2-stage software pipelining on hi4 weight loads!
     #    Grid = (328, 1, 1), Block = 256 threads (8 warps)
     # =========================================================================
@@ -1605,7 +1605,8 @@ class PtxGen:
             self.emit("    mov.b32 %f_sc, %r_sf;")
             self.emit("    ld.shared.f32 %f_sx, [%rd_sxp];")
             self.emit("    fma.rn.f32 %f_bias, %f_sc, %f_sx, %f_bias;")
-            # Single f16x2 accumulator across all 16 pairs!
+            # FP32 accumulation across all 16 pairs (hi4 in 0..15 x f16 is exact in FP32; DRAM-BW bound)
+            self.emit("    mov.f32 %f_gs, 0f00000000;")
             for g in range(4):
                 wreg = f"%r_w{g}"
                 off = g * 64
@@ -1613,28 +1614,21 @@ class PtxGen:
                 self.emit(f"    ld.shared.u32 %r_x1, [%rd_xp+{off+16}];")
                 self.emit(f"    ld.shared.u32 %r_x2, [%rd_xp+{off+32}];")
                 self.emit(f"    ld.shared.u32 %r_x3, [%rd_xp+{off+48}];")
-                self.emit(f"    lop3.b32 %r_b0, {wreg}, %r_maskf, %r_c6400, 0xEA;")
-                self.emit("    sub.f16x2 %r_b0, %r_b0, %r_c6400;")
-                if g == 0:
-                    self.emit("    mul.f16x2 %r_gd, %r_b0, %r_x0;")
-                else:
-                    self.emit("    fma.rn.f16x2 %r_gd, %r_b0, %r_x0, %r_gd;")
-                self.emit(f"    shr.u32 %r_u, {wreg}, 4;")
-                self.emit("    lop3.b32 %r_b1, %r_u, %r_maskf, %r_c6400, 0xEA;")
-                self.emit("    sub.f16x2 %r_b1, %r_b1, %r_c6400;")
-                self.emit("    fma.rn.f16x2 %r_gd, %r_b1, %r_x1, %r_gd;")
-                self.emit(f"    shr.u32 %r_u, {wreg}, 8;")
-                self.emit("    lop3.b32 %r_b2, %r_u, %r_maskf, %r_c6400, 0xEA;")
-                self.emit("    sub.f16x2 %r_b2, %r_b2, %r_c6400;")
-                self.emit("    fma.rn.f16x2 %r_gd, %r_b2, %r_x2, %r_gd;")
-                self.emit(f"    shr.u32 %r_u, {wreg}, 12;")
-                self.emit("    lop3.b32 %r_b3, %r_u, %r_maskf, %r_c6400, 0xEA;")
-                self.emit("    sub.f16x2 %r_b3, %r_b3, %r_c6400;")
-                self.emit("    fma.rn.f16x2 %r_gd, %r_b3, %r_x3, %r_gd;")
-            self.emit("    mov.b32 {%h_lo, %h_hi}, %r_gd;")
-            self.emit("    cvt.f32.f16 %f_lo, %h_lo;")
-            self.emit("    cvt.f32.f16 %f_hi, %h_hi;")
-            self.emit("    add.f32 %f_gs, %f_lo, %f_hi;")
+                for sh, xr in ((0, "%r_x0"), (4, "%r_x1"), (8, "%r_x2"), (12, "%r_x3")):
+                    if sh == 0:
+                        self.emit(f"    lop3.b32 %r_b0, {wreg}, %r_maskf, %r_c6400, 0xEA;")
+                    else:
+                        self.emit(f"    shr.u32 %r_u, {wreg}, {sh};")
+                        self.emit("    lop3.b32 %r_b0, %r_u, %r_maskf, %r_c6400, 0xEA;")
+                    self.emit("    sub.f16x2 %r_b0, %r_b0, %r_c6400;")
+                    self.emit("    mov.b32 {%h_lo, %h_hi}, %r_b0;")
+                    self.emit(f"    mov.b32 {{%h_xl, %h_xh}}, {xr};")
+                    self.emit("    cvt.f32.f16 %f_lo, %h_lo;")
+                    self.emit("    cvt.f32.f16 %f_xl, %h_xl;")
+                    self.emit("    fma.rn.f32 %f_gs, %f_lo, %f_xl, %f_gs;")
+                    self.emit("    cvt.f32.f16 %f_hi, %h_hi;")
+                    self.emit("    cvt.f32.f16 %f_xh, %h_xh;")
+                    self.emit("    fma.rn.f32 %f_gs, %f_hi, %f_xh, %f_gs;")
             self.emit("    fma.rn.f32 %f_acc, %f_gs, %f_sc, %f_acc;")
 
         l_kl = self.lbl("kloop")

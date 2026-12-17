@@ -11,6 +11,8 @@
 #include <cstring>
 #include <cmath>
 #include <climits>
+#include <cerrno>
+#include <atomic>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -39,6 +41,7 @@ static constexpr uint32_t EOS_TOK_0 = 248044u;
 static constexpr uint32_t EOS_TOK_1 = 248046u;
 static constexpr uint32_t DF_MASK_TOK = 248077u;
 static constexpr uint32_t QSA_SPARSE_CUTOFF = 2052u; // First cull at 1-based visible length n = 2052 (> 512*4 + 3)
+static constexpr int SPEC_RESERVE = 8;                // Reserved KV/RoPE positions for speculative verification/DFlash2
 static constexpr uint64_t PREFILL_VRAM_MARGIN_B = 500ULL * 1024ULL * 1024ULL;
 static constexpr uint64_t MAX_SK_PARTIALS_B = (uint64_t)MAX_M * 264ULL * 32ULL * 4ULL; // 4,325,376 B (covers HC SK32 & 2048 SK4)
 static constexpr size_t MAX_PREFILL_GRAPHS = 32;
@@ -318,7 +321,7 @@ struct PrefillLayout {
     // Persistent across the chunk
     uint64_t o_x4 = 0, o_inj = 0, o_toks = 0, o_df_taps = 0;
     uint64_t o_mixed = 0, o_xn = 0, o_block_out = 0;
-    uint64_t o_shift = 0, o_tile_counts = 0, o_hc_zero_raw = 0;
+    uint64_t o_shift = 0, o_tile_counts = 0;
     // Phase HC
     uint64_t o_hc_xshift = 0, o_hc_bot = 0;
     // Phase PLE
@@ -362,7 +365,6 @@ static PrefillLayout compute_prefill_layout(uint64_t MP, bool with_df_taps) {
     L.o_block_out = A(MP * 8192ULL);
     L.o_shift = A(l_max * 4ULL);
     L.o_tile_counts = A(256ULL);
-    L.o_hc_zero_raw = A(MP * 264ULL * 4ULL);
 
     uint64_t phase_base = align256(cur);
     uint64_t phase_max = phase_base;
@@ -387,7 +389,7 @@ static PrefillLayout compute_prefill_layout(uint64_t MP, bool with_df_taps) {
         L.o_ple_emb = alloc_phase(p, MP * 4096ULL);
         L.o_ple_xshift = alloc_phase(p, MP * 4096ULL);
         L.o_ple_kv = alloc_phase(p, MP * 40960ULL);
-        L.o_ple_scratch = alloc_phase(p, MP * 32768ULL);
+        L.o_ple_scratch = alloc_phase(p, 512ULL * 1024ULL);
         phase_max = std::max(phase_max, p);
     }
 
@@ -483,6 +485,7 @@ struct Qwen4SpecEngine {
     bool warned_legacy_atomics = false;
     bool warned_missing_sparse = false;
     bool warned_lm_overflow = false;
+    bool legacy_lm_exact = false;
 
     // Utility kernels (embedded PTX)
     CUfunction u_f32_to_f16 = nullptr;
@@ -622,7 +625,7 @@ struct Qwen4SpecEngine {
     PrefillLayout pfl{};
     CUdeviceptr pf_x4 = 0, pf_inj = 0, pf_toks = 0, pf_df_taps = 0;
     CUdeviceptr pf_mixed = 0, pf_xn = 0, pf_block_out = 0;
-    CUdeviceptr pf_shift = 0, pf_tile_counts = 0, pf_hc_zero_raw = 0;
+    CUdeviceptr pf_shift = 0, pf_tile_counts = 0;
     CUdeviceptr pf_hc_xshift = 0, pf_hc_bot = 0;
     CUdeviceptr pf_ple_emb = 0, pf_ple_xshift = 0, pf_ple_kv = 0, pf_ple_scratch = 0;
     CUdeviceptr pf_gdn_qkvz = 0, pf_gdn_qn = 0, pf_gdn_kn = 0, pf_gdn_gcum = 0;
@@ -836,7 +839,8 @@ struct Qwen4SpecEngine {
         if (fn_lm_full_logits) {
             launch_lm_head_full_logits(x_mixed_f16, d_lm_approx, 1u);
             std::vector<float> h_log(VOCAB_SIZE);
-            CU_CHECK(cuMemcpyDtoH(h_log.data(), d_lm_approx, (uint64_t)VOCAB_SIZE * 4ULL));
+            CU_CHECK(cuMemcpyDtoHAsync(h_log.data(), d_lm_approx, (uint64_t)VOCAB_SIZE * 4ULL, stream));
+            CU_CHECK(cuStreamSynchronize(stream));
             float best_v = -INFINITY;
             uint32_t best_id = 0;
             for (uint32_t v = 0; v < VOCAB_SIZE; ++v) {
@@ -861,7 +865,8 @@ struct Qwen4SpecEngine {
         void* a5[] = {&d_lm_lo4, &d_lm_s, &x_mixed_f16, &db_lm_sumx, &db_lm_approx, &db_lm_surv_ids, &db_lm_bestkey, &M1, &nt_lm};
         launch(b_lm_exact, 656u, 128u, a5, 1u);
         uint64_t bk = 0;
-        CU_CHECK(cuMemcpyDtoH(&bk, db_lm_bestkey, 8));
+        CU_CHECK(cuMemcpyDtoHAsync(&bk, db_lm_bestkey, 8, stream));
+        CU_CHECK(cuStreamSynchronize(stream));
         return decode_bestkey_tok(bk);
     }
 
@@ -872,12 +877,18 @@ struct Qwen4SpecEngine {
         CU_CHECK(cuMemcpyDtoHAsync(&scnt, d_lm_surv_cnt, 4, stream));
         CU_CHECK(cuStreamSynchronize(stream));
         if (scnt > 4096u) {
-            if (!warned_lm_overflow) {
-                fprintf(stderr, "Note: B=1 LM-head survivor overflow (%u > 4096); using exact full rescore fallback\n", scnt);
+            if (legacy_lm_exact) {
+                if (!warned_lm_overflow) {
+                    fprintf(stderr, "Note: B=1 LM-head survivor overflow (%u > 4096); using legacy exact full rescore fallback\n", scnt);
+                    warned_lm_overflow = true;
+                }
+                tok = exact_argmax_m1_fallback(x_mixed_f16);
+                CU_CHECK(cuMemcpyHtoDAsync(d_tok, &tok, 4, stream));
+                CU_CHECK(cuStreamSynchronize(stream));
+            } else if (!warned_lm_overflow) {
+                fprintf(stderr, "Note: B=1 LM-head survivor overflow (%u > 4096); lm_head_rescore_exact_m1 rescanned full vocab\n", scnt);
                 warned_lm_overflow = true;
             }
-            tok = exact_argmax_m1_fallback(x_mixed_f16);
-            CU_CHECK(cuMemcpyHtoDAsync(d_tok, &tok, 4, stream));
         }
         return tok;
     }
@@ -1102,7 +1113,7 @@ struct Qwen4SpecEngine {
         // Deterministic ordered reduce directly into db_x4 (no next_norm so HC combine is simply skipped next layer)
         uint32_t no_norm = 0u;
         void* ar[] = {&db_moe_slots, &db_moe_sh_out, &db_sh_gate, &db_x4, &db_inj, &L.mhc_norm, &db_xn, &M, &no_norm};
-        launch(fn_pf_moe_reduce_hc_cn, M, 256u, ar, 4u);
+        launch(fn_pf_moe_reduce_hc_cn, M, 256u, ar, 1u);
     }
 
     void enqueue_target_batch_body(uint32_t M, bool run_lm_head, bool save_for_commit,
@@ -1341,7 +1352,8 @@ struct Qwen4SpecEngine {
         auto run_pf_hc = [&](CUdeviceptr x4, CUdeviceptr norm_w, CUdeviceptr dw, CUdeviceptr ds,
                              CUdeviceptr uw, CUdeviceptr us, bool need_cn, uint32_t do_comb, uint32_t has_inj) {
             if (need_cn) {
-                void* a[] = {&x4, &pf_block_out, &pf_inj, &norm_w, &pf_xn, &do_comb, &pf_hc_zero_raw};
+                CUdeviceptr zero_raw = 0ULL;
+                void* a[] = {&x4, &pf_block_out, &pf_inj, &norm_w, &pf_xn, &do_comb, &zero_raw};
                 launch(b_hc_cn, 4u, 256u, a, M);
             }
             CUdeviceptr sh_xn = 0ULL;
@@ -1350,8 +1362,10 @@ struct Qwen4SpecEngine {
                 void* a[] = {&dw, &ds, &xn_dn, &pf_hc_bot, &pf_inj, &sh_xn, &M, &has_inj};
                 launch(fn_pf_hc_down[fp32], has_inj ? 3u : 2u, 256u, a, m64, 1u, sm_pf_hc_dn[fp32]);
             }
+            CUdeviceptr sh_bot = 0ULL;
+            CUdeviceptr bot_up = maybe_pow2_shift(pf_hc_bot, pf_hc_bot, pf_shift, M, 256u, 128.0f, fp32, sh_bot);
             {
-                void* a[] = {&uw, &us, &pf_hc_bot, &pf_xn, &pf_mixed, &M};
+                void* a[] = {&uw, &us, &bot_up, &pf_xn, &pf_mixed, &M, &sh_bot};
                 launch(fn_pf_hc_up[fp32], 16u, 256u, a, m64, 1u, sm_pf_hc_up[fp32]);
             }
         };
@@ -1377,7 +1391,7 @@ struct Qwen4SpecEngine {
                     if (fn_pf_ple_gate_conv) {
                         // Exact ABI arg order: (PleKv, X4, NormK, NormQ, NormC, ConvW, ConvIn, ConvOut, ScratchNorm, M)
                         void* a[] = {&pf_ple_kv, &pf_x4, &d_ple_nk, &d_ple_nq, &d_ple_nc, &d_ple_conv1d, &d_ple_conv_st, &d_ple_conv_end, &pf_ple_scratch, &M};
-                        launch(fn_pf_ple_gate_conv, 4u, 256u, a, M);
+                        launch(fn_pf_ple_gate_conv, 4u, 256u, a, 1u);
                     } else {
                         void* a[] = {&pf_x4, &pf_ple_kv, &d_ple_nk, &d_ple_nq, &d_ple_nc, &d_ple_conv1d, &d_ple_conv_st, &d_ple_conv_end, &M};
                         launch(b_ple_gate_conv, 4u, 256u, a);
@@ -1410,7 +1424,7 @@ struct Qwen4SpecEngine {
                     {
                         void* a[] = {&pf_mixed, &pf_gdn_qkvz, &L.gdn_ab_w, &L.gdn_A_log, &L.gdn_dt_bias, &L.gdn_conv1d,
                                      &d_gdn_conv[gi], &d_gdn_conv_end[gi], &pf_gdn_qn, &pf_gdn_kn, &pf_gdn_v, &pf_gdn_gcum, &pf_gdn_beta, &M};
-                        launch(fn_pf_gdn_pre, (M + 31u) / 32u, 128u, a, 256u);
+                        launch(fn_pf_gdn_pre, 96u, 128u, a, m64);
                     }
                     {
                         void* a[] = {&pf_gdn_qn, &pf_gdn_kn, &pf_gdn_v, &pf_gdn_gcum, &pf_gdn_beta, &pf_gdn_w, &pf_gdn_u, &pf_gdn_a, &M};
@@ -1562,7 +1576,7 @@ struct Qwen4SpecEngine {
                     next_norm = d_fhc_norm;
                 }
                 void* ar[] = {&pf_moe_slots, &pf_moe_sh_out, &pf_moe_sh_gate, &pf_x4, &pf_inj, &next_norm, &pf_xn, &M, &has_next};
-                launch(fn_pf_moe_reduce_hc_cn, M, 256u, ar, 4u);
+                launch(fn_pf_moe_reduce_hc_cn, M, 256u, ar, 1u);
             });
         }
 
@@ -1946,7 +1960,7 @@ struct Qwen4SpecEngine {
 
         // 1. Followed cursor window (prefer exact continuation, then closest, then longest)
         if (followed_pos >= 0 && steps_since_copy <= 8) {
-            int expect = followed_pos - 1;
+            int expect = followed_pos;
             int lo = std::max(1, expect - 8);
             int hi = std::min(source_limit - 1, expect + 64);
             int req = (followed_streak >= 16 && steps_since_copy <= 3) ? std::min(min_nearby, 2) : min_nearby;
@@ -1981,7 +1995,7 @@ struct Qwen4SpecEngine {
         // 2. Global scan (latest longest match >= min_global)
         if (seq_len >= min_global && source_limit >= min_global) {
             int32_t t0 = seq[seq_len - 1], t1 = seq[seq_len - 2], t2 = seq[seq_len - 3], t3 = seq[seq_len - 4];
-            for (int p = source_limit - 1; p >= min_global - 1; --p) {
+            for (int p = source_limit - 1; p >= std::max(3, min_global - 1); --p) {
                 if (seq[p] == t0 && seq[p - 1] == t1 && seq[p - 2] == t2 && seq[p - 3] == t3) {
                     int l = 4;
                     int lim = std::min({48, p + 1, seq_len});
@@ -2115,7 +2129,11 @@ static bool load_file_to_gpu(const char* path, CUdeviceptr dst, uint64_t total_b
     }
     const size_t CHUNK = 128ULL * 1024ULL * 1024ULL;
     void* hbuf = nullptr;
-    CU_CHECK(cuMemHostAlloc(&hbuf, CHUNK, 0));
+    if (cuMemHostAlloc(&hbuf, CHUNK, 0) != CUDA_SUCCESS) {
+        fprintf(stderr, "load_file_to_gpu: cuMemHostAlloc(%zu) failed\n", CHUNK);
+        close(fd);
+        return false;
+    }
     uint64_t done = 0;
     bool ok = true;
     while (done < total_bytes) {
@@ -2123,21 +2141,41 @@ static bool load_file_to_gpu(const char* path, CUdeviceptr dst, uint64_t total_b
         size_t got = 0;
         while (got < to_read) {
             ssize_t r = read(fd, (char*)hbuf + got, to_read - got);
-            if (r <= 0) { perror("read arena"); ok = false; break; }
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                perror("read arena"); ok = false; break;
+            }
+            if (r == 0) {
+                fprintf(stderr, "read arena: unexpected EOF at %llu / %llu bytes\n",
+                        (unsigned long long)(done + got), (unsigned long long)total_bytes);
+                ok = false; break;
+            }
             got += (size_t)r;
         }
         if (!ok) break;
-        CU_CHECK(cuMemcpyHtoD(dst + done, hbuf, got));
+        CUresult cr = cuMemcpyHtoD(dst + done, hbuf, got);
+        if (cr != CUDA_SUCCESS) {
+            const char* s = nullptr; cuGetErrorString(cr, &s);
+            fprintf(stderr, "load_file_to_gpu: cuMemcpyHtoD failed at %llu: %s\n",
+                    (unsigned long long)done, s ? s : "?");
+            ok = false; break;
+        }
         done += got;
     }
-    CU_CHECK(cuMemFreeHost(hbuf));
+    cuMemFreeHost(hbuf);
     close(fd);
     return ok;
 }
 
 static bool configure_kernel_smem(CUfunction fn, const char* name, uint32_t target_dyn_smem, uint32_t& out_dyn_smem) {
     int static_smem = 0;
-    CU_CHECK(cuFuncGetAttribute(&static_smem, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, fn));
+    CUresult gr = cuFuncGetAttribute(&static_smem, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, fn);
+    if (gr != CUDA_SUCCESS) {
+        const char* s = nullptr; cuGetErrorString(gr, &s);
+        fprintf(stderr, "Warning: failed to query static SMEM on %s: %s\n", name, s ? s : "?");
+        out_dyn_smem = 0u;
+        return false;
+    }
     out_dyn_smem = (static_smem >= (int)target_dyn_smem) ? 0u : target_dyn_smem;
     if ((uint32_t)static_smem + out_dyn_smem > 49152u && out_dyn_smem > 0u) {
         CUresult r = cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, (int)out_dyn_smem);
@@ -2145,6 +2183,7 @@ static bool configure_kernel_smem(CUfunction fn, const char* name, uint32_t targ
             const char* s = nullptr; cuGetErrorString(r, &s);
             fprintf(stderr, "Warning: failed to set max dynamic SMEM=%u on %s (static=%d): %s\n",
                     out_dyn_smem, name, static_smem, s ? s : "?");
+            out_dyn_smem = 0u;
             return false;
         }
     }
@@ -2171,9 +2210,14 @@ Qwen4SpecEngine* q4s_create(
         return nullptr;
     }
 
-    // Validate tensor table before touching GPU memory
-    std::unordered_set<std::string> seen_names;
-    seen_names.reserve((size_t)num_tensors * 2);
+    // Validate tensor table (names, uniqueness, 256-byte alignment, non-overlapping spans,
+    // and all required tensor names/sizes) before touching GPU memory or uploading the 21.3 GB arena.
+    std::unordered_map<std::string, uint64_t> mp_off;
+    std::unordered_map<std::string, uint64_t> mp_span;
+    mp_off.reserve((size_t)num_tensors * 2);
+    mp_span.reserve((size_t)num_tensors * 2);
+    std::vector<std::pair<uint64_t, int>> sorted_offs;
+    sorted_offs.reserve((size_t)num_tensors);
     for (int i = 0; i < num_tensors; ++i) {
         if (!tensor_names[i] || !tensor_names[i][0]) {
             fprintf(stderr, "q4s_create: null/empty tensor name at index %d\n", i);
@@ -2189,11 +2233,126 @@ Qwen4SpecEngine* q4s_create(
                     tensor_names[i], (unsigned long long)tensor_offsets[i]);
             return nullptr;
         }
-        if (!seen_names.insert(tensor_names[i]).second) {
+        if (!mp_off.emplace(tensor_names[i], tensor_offsets[i]).second) {
             fprintf(stderr, "q4s_create: duplicate tensor name %s\n", tensor_names[i]);
             return nullptr;
         }
+        sorted_offs.emplace_back(tensor_offsets[i], i);
     }
+    std::sort(sorted_offs.begin(), sorted_offs.end(),
+              [](const std::pair<uint64_t, int>& a, const std::pair<uint64_t, int>& b) {
+                  return a.first < b.first;
+              });
+    for (int i = 0; i < num_tensors; ++i) {
+        uint64_t off = sorted_offs[(size_t)i].first;
+        uint64_t nxt = (i + 1 < num_tensors) ? sorted_offs[(size_t)(i + 1)].first : arena_bytes;
+        if (nxt == off) {
+            fprintf(stderr, "q4s_create: overlapping tensors %s and %s at offset %llu\n",
+                    tensor_names[sorted_offs[(size_t)i].second],
+                    tensor_names[sorted_offs[(size_t)(i + 1)].second],
+                    (unsigned long long)off);
+            return nullptr;
+        }
+        mp_span.emplace(tensor_names[sorted_offs[(size_t)i].second], nxt - off);
+    }
+    auto check_t = [&](const std::string& name, uint64_t min_bytes, bool required) -> bool {
+        auto it = mp_off.find(name);
+        if (it == mp_off.end()) {
+            if (required) {
+                fprintf(stderr, "q4s_create: missing required tensor %s\n", name.c_str());
+                return false;
+            }
+            return true;
+        }
+        uint64_t span = mp_span[name];
+        if (span < min_bytes) {
+            fprintf(stderr, "q4s_create: tensor %s at offset %llu overlaps/exceeds arena (span=%llu < need=%llu)\n",
+                    name.c_str(), (unsigned long long)it->second,
+                    (unsigned long long)span, (unsigned long long)min_bytes);
+            return false;
+        }
+        return true;
+    };
+    auto check_w8 = [&](const std::string& pref, uint64_t N, uint64_t K, bool req = true) -> bool {
+        return check_t(pref + "_w", N * K, req) && check_t(pref + "_s", N * (K / 128ULL) * 2ULL, req);
+    };
+    auto check_w4 = [&](const std::string& pref, uint64_t N, uint64_t K) -> bool {
+        return check_t(pref + "_w", N * K / 2ULL, true) && check_t(pref + "_s", N * (K / 32ULL) * 2ULL, true);
+    };
+    auto check_nvfp4 = [&](const std::string& pref, uint64_t NE, uint64_t N, uint64_t K) -> bool {
+        return check_t(pref + "_w", NE * N * K / 2ULL, true) && check_t(pref + "_s", NE * N * (K / 16ULL), true);
+    };
+    auto check_hc = [&](const std::string& pref, bool comb) -> bool {
+        return check_t(pref + ".norm", 8192ULL * 2ULL, true) &&
+               check_w8(pref + ".down", comb ? 264ULL : 256ULL, 8192ULL) &&
+               check_w8(pref + ".up", 8192ULL, 256ULL);
+    };
+    auto check_moe = [&](const std::string& pref) -> bool {
+        return check_t(pref + ".router_w", 256ULL * 2048ULL * 2ULL, true) &&
+               check_t(pref + ".sh_gate_w", 2048ULL * 2ULL, true) &&
+               check_w8(pref + ".sh_gu", 1024ULL, 2048ULL) &&
+               check_w8(pref + ".sh_d", 2048ULL, 512ULL) &&
+               check_nvfp4(pref + ".w13", 256ULL, 1024ULL, 2048ULL) &&
+               check_t(pref + ".w13_s2g", 256ULL * 4ULL, true) &&
+               check_t(pref + ".w13_s2u", 256ULL * 4ULL, true) &&
+               check_nvfp4(pref + ".w2", 256ULL, 2048ULL, 512ULL) &&
+               check_t(pref + ".w2_s2", 256ULL * 4ULL, true);
+    };
+    const uint64_t V = (uint64_t)VOCAB_SIZE;
+    bool tensors_ok =
+        check_t("embed.w", V * 1024ULL, true) &&
+        check_t("embed.s", V * 128ULL, true) &&
+        check_t("embed.s2", 4ULL, true) &&
+        check_t("lm_head.hi4", V * 1024ULL, true) &&
+        check_t("lm_head.lo4", V * 1024ULL, true) &&
+        check_t("lm_head.s", V * 16ULL * 2ULL, true) &&
+        check_t("lm_head.rl2", V * 4ULL, true) &&
+        check_hc("final_hc", false) &&
+        check_w8("ple.kv", 10240ULL, 2048ULL) &&
+        check_t("ple.norm_key", 8192ULL * 2ULL, true) &&
+        check_t("ple.norm_query", 8192ULL * 2ULL, true) &&
+        check_t("ple.norm_conv", 8192ULL * 2ULL, true) &&
+        check_t("ple.conv1d", 8192ULL * 4ULL * 2ULL, true) &&
+        check_t("ple.scale", 4ULL, false) &&
+        check_t("ple.mult", 3ULL * 8ULL, true) &&
+        check_t("ple.offs", 16ULL * 8ULL, true) &&
+        check_t("ple.sizes", 16ULL * 8ULL, true);
+    for (int l = 0; l < 40; ++l) {
+        std::string op = "L" + std::to_string(l);
+        tensors_ok &= check_hc(op + ".attn_hc", true);
+        tensors_ok &= check_hc(op + ".mlp_hc", true);
+        if (l % 4 != 3) {
+            tensors_ok &= check_w4(op + ".gdn.qkvz", 12288ULL, 2048ULL);
+            tensors_ok &= check_w4(op + ".gdn.out", 2048ULL, 4096ULL);
+            tensors_ok &= check_t(op + ".gdn.ab_w", 64ULL * 2048ULL * 2ULL, true);
+            tensors_ok &= check_t(op + ".gdn.conv1d", 8192ULL * 4ULL * 2ULL, true);
+            tensors_ok &= check_t(op + ".gdn.A_log", 32ULL * 4ULL, true);
+            tensors_ok &= check_t(op + ".gdn.dt_bias", 32ULL * 4ULL, true);
+            tensors_ok &= check_t(op + ".gdn.norm", 128ULL * 2ULL, true);
+        } else {
+            tensors_ok &= check_w8(op + ".qsa.qkv", 9216ULL, 2048ULL);
+            tensors_ok &= check_w8(op + ".qsa.o", 2048ULL, 4096ULL);
+            tensors_ok &= check_t(op + ".qsa.q_norm", 256ULL * 2ULL, true);
+            tensors_ok &= check_t(op + ".qsa.k_norm", 256ULL * 2ULL, true);
+            tensors_ok &= check_w8(op + ".qsa.idx", 640ULL, 2048ULL, false);
+            tensors_ok &= check_t(op + ".qsa.idx_qn", 128ULL * 2ULL, false);
+            tensors_ok &= check_t(op + ".qsa.idx_kn", 128ULL * 2ULL, false);
+        }
+        tensors_ok &= check_moe(op + ".moe");
+    }
+    tensors_ok &= check_t("mtp.pre_fc_norm_emb", 2048ULL * 2ULL, true);
+    tensors_ok &= check_t("mtp.pre_fc_norm_hid", 8192ULL * 2ULL, true);
+    tensors_ok &= check_w8("mtp.fc_emb", 2048ULL, 2048ULL);
+    tensors_ok &= check_w8("mtp.fc_hid", 2048ULL, 2048ULL);
+    tensors_ok &= check_hc("mtp.attn_hc", true);
+    tensors_ok &= check_hc("mtp.mlp_hc", true);
+    tensors_ok &= check_hc("mtp.final_hc", false);
+    tensors_ok &= check_w8("mtp.qsa.qkv", 9216ULL, 2048ULL);
+    tensors_ok &= check_w8("mtp.qsa.o", 2048ULL, 4096ULL);
+    tensors_ok &= check_t("mtp.qsa.q_norm", 256ULL * 2ULL, true);
+    tensors_ok &= check_t("mtp.qsa.k_norm", 256ULL * 2ULL, true);
+    tensors_ok &= check_moe("mtp.moe");
+    if (!tensors_ok) return nullptr;
 
     CU_CHECK(cuInit(0));
     int dev_count = 0;
@@ -2276,6 +2435,7 @@ Qwen4SpecEngine* q4s_create(
     E->fn_lm_exact = gf(E->mod_ops, "lm_head_rescore_exact_m1");
     E->fn_inc_pos = gf(E->mod_ops, "inc_pos_m1");
     E->fn_lm_full_logits = gf_opt(E->mod_ops, "lm_head_full_logits_f32");
+    E->legacy_lm_exact = (!E->fn_lm_full_logits) || (read_env_int("AASM_LEGACY_LM_EXACT", 0) != 0);
 
     E->b_gemm_w8 = gf(E->mod_batch, "gemm_w8_mma");
     E->b_gemm_w4 = gf(E->mod_batch, "gemm_w4_mma");
@@ -2364,6 +2524,7 @@ Qwen4SpecEngine* q4s_create(
             if (mr != CUDA_SUCCESS) {
                 const char* s = nullptr; cuGetErrorString(mr, &s);
                 fprintf(stderr, "q4s_create: failed to load %s: %s\n", pf_path.c_str(), s ? s : "?");
+                E->mod_prefill = nullptr;
                 if (req_pf) { q4s_destroy(E); return nullptr; }
             } else {
                 bool all_ok = true;
@@ -2407,8 +2568,10 @@ Qwen4SpecEngine* q4s_create(
                 E->fn_pf_f32_to_f16 = gf_opt(E->mod_prefill, "pf_f32_to_f16");
                 E->fn_qsa_idx_prep = gf_opt(E->mod_prefill, "qsa_idx_prepare_compress");
                 E->fn_qsa_idx_topk = gf_opt(E->mod_prefill, "qsa_idx_topk512");
+                bool gdn_multi_from_pf = false;
                 if (!E->b_gdn_recur_multi_f32) {
                     E->b_gdn_recur_multi_f32 = gf_opt(E->mod_prefill, "pf_gdn_recur_fp32_ref");
+                    gdn_multi_from_pf = (E->b_gdn_recur_multi_f32 != nullptr);
                 }
 
                 if (all_ok) {
@@ -2429,9 +2592,44 @@ Qwen4SpecEngine* q4s_create(
                     all_ok &= configure_kernel_smem(E->fn_pf_qsa_fa2, "pf_qsa_fa2", 73728u, E->sm_pf_qsa_fa2);
                 }
                 E->prefill_ready = all_ok;
-                if (!all_ok && req_pf) {
-                    fprintf(stderr, "q4s_create: AASM_REQUIRE_PREFILL=1 but prefill cubin incomplete\n");
-                    q4s_destroy(E); return nullptr;
+                if (!all_ok) {
+                    E->fn_pf_pow2_shift = nullptr;
+                    for (int p = 0; p < 2; ++p) {
+                        E->fn_pf_gemm_w8[p] = nullptr; E->sm_pf_w8[p] = 0u;
+                        E->fn_pf_gemm_w4[p] = nullptr; E->sm_pf_w4[p] = 0u;
+                        E->fn_pf_hc_down[p] = nullptr; E->sm_pf_hc_dn[p] = 0u;
+                        E->fn_pf_hc_up[p] = nullptr; E->sm_pf_hc_up[p] = 0u;
+                        E->fn_pf_moe_w13_64[p] = nullptr; E->sm_pf_w13_64[p] = 0u;
+                        E->fn_pf_moe_w13_32[p] = nullptr; E->sm_pf_w13_32[p] = 0u;
+                        E->fn_pf_moe_w13_16[p] = nullptr; E->sm_pf_w13_16[p] = 0u;
+                        E->fn_pf_moe_w2_64[p] = nullptr; E->sm_pf_w2_64[p] = 0u;
+                        E->fn_pf_moe_w2_32[p] = nullptr; E->sm_pf_w2_32[p] = 0u;
+                        E->fn_pf_moe_w2_16[p] = nullptr; E->sm_pf_w2_16[p] = 0u;
+                    }
+                    E->fn_pf_moe_hist = nullptr;
+                    E->fn_pf_moe_scan_scatter = nullptr;
+                    E->fn_pf_moe_reduce_hc_cn = nullptr;
+                    E->fn_pf_ple_gate_conv = nullptr;
+                    E->fn_pf_gdn_pre = nullptr;
+                    E->fn_pf_gdn_wy = nullptr;
+                    E->fn_pf_gdn_carry = nullptr;
+                    E->fn_pf_qsa_fa2 = nullptr;
+                    E->fn_pf_qsa_norm_rope = nullptr;
+                    E->fn_pf_f32_to_f16 = nullptr;
+                    E->fn_qsa_idx_prep = nullptr;
+                    E->fn_qsa_idx_topk = nullptr;
+                    E->sm_pf_gdn_wy = 0u;
+                    E->sm_pf_gdn_carry = 0u;
+                    E->sm_pf_qsa_fa2 = 0u;
+                    if (gdn_multi_from_pf) E->b_gdn_recur_multi_f32 = nullptr;
+                    if (E->mod_prefill) {
+                        cuModuleUnload(E->mod_prefill);
+                        E->mod_prefill = nullptr;
+                    }
+                    if (req_pf) {
+                        fprintf(stderr, "q4s_create: AASM_REQUIRE_PREFILL=1 but prefill cubin incomplete\n");
+                        q4s_destroy(E); return nullptr;
+                    }
                 }
             }
         } else if (req_pf) {
@@ -2451,18 +2649,45 @@ Qwen4SpecEngine* q4s_create(
     E->gdn_state_alloc_fp32 = (E->fn_gdn_recur_f32 != nullptr);
     E->use_fp32_gdn_state = want_gdn_fp32;
 
-    CU_CHECK(cuMemAlloc(&E->d_arena, arena_bytes));
+    // Validate DFlash2 tensor names & spans before uploading the 21.3 GB arena
+    if (E->mod_df && mp_off.count("df.fc_w")) {
+        bool df_ok =
+            check_w8("df.fc", 2048ULL, 10240ULL) &&
+            check_t("df.hidden_norm", 2048ULL * 2ULL, true) &&
+            check_t("df.norm", 2048ULL * 2ULL, true) &&
+            check_t("df.sel_proj", 256ULL * 2048ULL * 2ULL, true) &&
+            check_t("df.sel_pred", V * 256ULL * 2ULL, true) &&
+            check_t("df.sel_succ", V * 256ULL * 2ULL, true);
+        for (int dl = 0; dl < 5; ++dl) {
+            std::string dp = "df.L" + std::to_string(dl);
+            df_ok &= check_t(dp + ".in_norm", 2048ULL * 2ULL, true);
+            df_ok &= check_t(dp + ".post_norm", 2048ULL * 2ULL, true);
+            df_ok &= check_t(dp + ".q_norm", 128ULL * 2ULL, true);
+            df_ok &= check_t(dp + ".k_norm", 128ULL * 2ULL, true);
+            df_ok &= check_t(dp + ".attn_conv_base", 4ULL * 2048ULL * 2ULL, true);
+            df_ok &= check_w8(dp + ".attn_conv", 512ULL, 2048ULL);
+            df_ok &= check_t(dp + ".mlp_conv_base", 4ULL * 2048ULL * 2ULL, true);
+            df_ok &= check_w8(dp + ".mlp_conv", 512ULL, 2048ULL);
+            df_ok &= check_w8(dp + ".qkv", 2560ULL, 2048ULL);
+            df_ok &= check_w8(dp + ".o", 2048ULL, 2048ULL);
+            df_ok &= check_w8(dp + ".gu", 12288ULL, 2048ULL);
+            df_ok &= check_w8(dp + ".d", 2048ULL, 6144ULL);
+        }
+        if (!df_ok) { q4s_destroy(E); return nullptr; }
+    }
+
+    if (cuMemAlloc(&E->d_arena, arena_bytes) != CUDA_SUCCESS) {
+        fprintf(stderr, "q4s_create: cuMemAlloc(%llu) for arena failed\n", (unsigned long long)arena_bytes);
+        q4s_destroy(E); return nullptr;
+    }
     if (!load_file_to_gpu(arena_bin, E->d_arena, arena_bytes)) {
         q4s_destroy(E); return nullptr;
     }
 
     std::unordered_map<std::string, CUdeviceptr> mp;
-    std::unordered_map<std::string, uint64_t> mp_off;
     mp.reserve((size_t)num_tensors * 2);
-    mp_off.reserve((size_t)num_tensors * 2);
     for (int i = 0; i < num_tensors; ++i) {
         mp[tensor_names[i]] = E->d_arena + tensor_offsets[i];
-        mp_off[tensor_names[i]] = tensor_offsets[i];
     }
     bool missing_tensor = false;
     auto P = [&](const std::string& k) -> CUdeviceptr {
@@ -2610,24 +2835,41 @@ Qwen4SpecEngine* q4s_create(
                 close(fd); q4s_destroy(E); return nullptr;
             }
         }
-        CU_CHECK(cuMemHostAlloc(&E->h_ple, fsz, CU_MEMHOSTALLOC_DEVICEMAP));
+        if (cuMemHostAlloc(&E->h_ple, fsz, CU_MEMHOSTALLOC_DEVICEMAP) != CUDA_SUCCESS) {
+            fprintf(stderr, "q4s_create: cuMemHostAlloc(%llu) for PLE failed\n", (unsigned long long)fsz);
+            close(fd); q4s_destroy(E); return nullptr;
+        }
         const int NT = 16;
         std::vector<std::thread> ths;
+        std::atomic<bool> io_err{false};
         uint64_t per = (fsz + NT - 1) / NT;
         for (int t = 0; t < NT; ++t) {
             uint64_t s = (uint64_t)t * per, e = std::min(fsz, s + per);
             if (s >= e) break;
-            ths.emplace_back([fd, base = (char*)E->h_ple, s, e]() {
+            ths.emplace_back([fd, base = (char*)E->h_ple, s, e, &io_err]() {
                 uint64_t c = s;
-                while (c < e) {
+                while (c < e && !io_err.load(std::memory_order_relaxed)) {
                     ssize_t r = pread(fd, base + c, std::min<size_t>((size_t)(e - c), 1ULL << 26), (off_t)c);
-                    if (r <= 0) { perror("pread ple"); exit(1); }
+                    if (r < 0) {
+                        if (errno == EINTR) continue;
+                        perror("pread ple");
+                        io_err.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    if (r == 0) {
+                        fprintf(stderr, "pread ple: unexpected EOF at %llu\n", (unsigned long long)c);
+                        io_err.store(true, std::memory_order_relaxed);
+                        return;
+                    }
                     c += (uint64_t)r;
                 }
             });
         }
         for (auto& th : ths) th.join();
         close(fd);
+        if (io_err.load(std::memory_order_relaxed)) {
+            q4s_destroy(E); return nullptr;
+        }
         CUdeviceptr pbase = 0; CU_CHECK(cuMemHostGetDevicePointer(&pbase, E->h_ple, 0));
         uint64_t ptrs[128];
         for (int s = 0; s < 128; ++s) ptrs[s] = (uint64_t)pbase + ple_shard_file_offsets[s];
@@ -2797,7 +3039,6 @@ Qwen4SpecEngine* q4s_create(
             E->pf_block_out = PB + chosen_layout.o_block_out;
             E->pf_shift = PB + chosen_layout.o_shift;
             E->pf_tile_counts = PB + chosen_layout.o_tile_counts;
-            E->pf_hc_zero_raw = PB + chosen_layout.o_hc_zero_raw;
             E->pf_hc_xshift = PB + chosen_layout.o_hc_xshift;
             E->pf_hc_bot = PB + chosen_layout.o_hc_bot;
             E->pf_ple_emb = PB + chosen_layout.o_ple_emb;
@@ -2984,7 +3225,9 @@ void q4s_reset(Qwen4SpecEngine* E) {
 
 int32_t q4s_prefill_ex(Qwen4SpecEngine* E, const int32_t* prompt_ids, int prompt_len,
                        bool init_mtp, float* out_prefill_ms, bool init_df) {
-    if (!E || !prompt_ids || prompt_len <= 0 || prompt_len >= E->max_seq) return -1;
+    int reserve = (init_mtp || init_df) ? SPEC_RESERVE : 0;
+    if (!E || !prompt_ids || prompt_len <= 0 || prompt_len >= E->max_seq ||
+        (int64_t)prompt_len + (int64_t)reserve > (int64_t)E->max_seq) return -1;
     for (int i = 0; i < prompt_len; ++i) {
         if (!is_valid_tok(prompt_ids[i])) return -1;
     }
@@ -3076,7 +3319,9 @@ int32_t q4s_prefill_ex(Qwen4SpecEngine* E, const int32_t* prompt_ids, int prompt
 }
 
 int32_t q4s_prefill(Qwen4SpecEngine* E, const int32_t* toks, int prompt_len, int mode) {
-    if (!E || !toks || prompt_len <= 0 || prompt_len >= E->max_seq) return -1;
+    int reserve = (mode != 0) ? SPEC_RESERVE : 0;
+    if (!E || !toks || prompt_len <= 0 || prompt_len >= E->max_seq ||
+        (int64_t)prompt_len + (int64_t)reserve > (int64_t)E->max_seq) return -1;
     bool init_mtp = (mode == 1);
     bool init_df = (mode == 3) && E->df.loaded;
     return q4s_prefill_ex(E, toks, prompt_len, init_mtp, nullptr, init_df);
@@ -3199,7 +3444,8 @@ int q4s_generate(
     int32_t* out_ids, SpecStats* stats
 ) {
     if (!E || !prompt_ids || !out_ids || prompt_len <= 0 || max_new <= 0 || prompt_len >= E->max_seq) return -1;
-    if ((int64_t)prompt_len + (int64_t)max_new > (int64_t)E->max_seq) return -1;
+    int reserve = (mode != 0) ? SPEC_RESERVE : 0;
+    if ((int64_t)prompt_len + (int64_t)max_new + (int64_t)reserve > (int64_t)E->max_seq) return -1;
     CU_CHECK(cuCtxSetCurrent(E->ctx));
     SpecStats st{};
     bool use_mtp = (mode == 1);
@@ -3264,10 +3510,6 @@ int q4s_generate(
             if (use_df && E->df_ctx_len >= E->max_seq) break;
             int max_seq_rem = E->max_seq - 1 - E->cur_pos;
             if (max_seq_rem <= 0) break;
-            if ((use_df || use_mtp) && E->cur_pos + 8 >= E->max_seq) {
-                // Near capacity boundary: keep drafts strictly within remaining KV/RoPE slots (or stop cleanly)
-                max_seq_rem = std::min(max_seq_rem, std::max(0, E->max_seq - 1 - E->cur_pos));
-            }
             int rem = std::min(max_new - n, max_seq_rem);
             int k_draft = 0;
             bool used_standalone_lookup = false;
@@ -3681,7 +3923,7 @@ float q4s_bench_verify_ms(Qwen4SpecEngine* E, const int32_t* toks, int M, int it
 }
 
 float q4s_bench_dflash_ms(Qwen4SpecEngine* E, int ctx_len, int iters) {
-    if (!E || !E->df.loaded || ctx_len < 0 || ctx_len >= E->max_seq || iters <= 0) return -1.0f;
+    if (!E || !E->df.loaded || ctx_len < 0 || (int64_t)ctx_len + (int64_t)SPEC_RESERVE > (int64_t)E->max_seq || iters <= 0) return -1.0f;
     CU_CHECK(cuCtxSetCurrent(E->ctx));
     int32_t out7[7];
     E->run_df_draft_7(100, (uint32_t)ctx_len, out7);

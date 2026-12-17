@@ -5021,14 +5021,13 @@ L_ex_63:
 ) {
     .reg .pred %p_d, %p_ge, %p_ok;
     .reg .b32 %r_N, %r_cta, %r_i, %r_ncta, %r_pos, %r_stride, %r_tid;
-    .reg .f32 %f_av, %f_hn, %f_rv, %f_tau, %f_ub;
+    .reg .f32 %f_aa, %f_av, %f_hn, %f_mag, %f_res, %f_rv, %f_tau, %f_ub;
     .reg .b64 %rd_Ap, %rd_HN, %rd_RL2, %rd_SC, %rd_SI, %rd_TO, %rd_ap, %rd_io, %rd_po, %rd_rp, %rd_sp;
     ld.param.u64 %rd_Ap, [p_Approx]; ld.param.u64 %rd_RL2, [p_RL2]; ld.param.u64 %rd_HN, [p_HNorm];
     ld.param.u64 %rd_TO, [p_TauOut]; ld.param.u64 %rd_SI, [p_SurvIds]; ld.param.u64 %rd_SC, [p_SurvCnt];
     ld.param.u32 %r_N, [p_N];
     ld.global.ca.f32 %f_hn, [%rd_HN];
     ld.global.ca.f32 %f_tau, [%rd_TO];
-    sub.f32 %f_tau, %f_tau, 0f3B03126F;
     mov.u32 %r_cta, %ctaid.x; mov.u32 %r_ncta, %nctaid.x; mov.u32 %r_tid, %tid.x;
     mad.lo.u32 %r_i, %r_cta, 256, %r_tid;
     shl.b32 %r_stride, %r_ncta, 8;
@@ -5038,7 +5037,12 @@ L_scan_64:
     mul.wide.u32 %rd_io, %r_i, 4;
     add.u64 %rd_ap, %rd_Ap, %rd_io; add.u64 %rd_rp, %rd_RL2, %rd_io;
     ld.global.f32 %f_av, [%rd_ap]; ld.global.f32 %f_rv, [%rd_rp];
-    fma.rn.f32 %f_ub, %f_rv, %f_hn, %f_av;
+    mul.rp.f32 %f_res, %f_rv, %f_hn;
+    fma.rp.f32 %f_ub, %f_res, 0f3F80418A, %f_av;
+    add.rp.f32 %f_ub, %f_ub, 0f3B03126F;
+    abs.f32 %f_aa, %f_av;
+    add.rp.f32 %f_mag, %f_aa, %f_res;
+    fma.rp.f32 %f_ub, %f_mag, 0f3A83126F, %f_ub;
     setp.ge.f32 %p_ge, %f_ub, %f_tau;
     @!%p_ge bra L_ns_66;
     atom.global.add.u32 %r_pos, [%rd_SC], 1;

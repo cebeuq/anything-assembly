@@ -98,7 +98,7 @@ def linear_w4(x, q_i8, s_bf16, gs=32):
     return F.linear(x, w)
 
 
-def partial_rope(x, positions, theta=1e7, rotary_dim=64):
+def _rotate(x, positions, theta, rotary_dim):
     # x: [T, H, D], positions: [T]. Rotates the first rotary_dim dims, half against half.
     inv_freq = 1.0 / (theta ** (torch.arange(0, rotary_dim, 2, device=x.device, dtype=torch.float32) / rotary_dim))
     freqs = positions.float().unsqueeze(-1) * inv_freq.unsqueeze(0)  # [T, 32]
@@ -110,9 +110,16 @@ def partial_rope(x, positions, theta=1e7, rotary_dim=64):
     return torch.cat([xr, xn], dim=-1)
 
 
-def apply_partial_rope(q, k, positions, theta=1e7, rotary_dim=64):
-    # q: [T, Hq, D], k: [T, Hk, D], positions: [T]
-    return partial_rope(q, positions, theta, rotary_dim), partial_rope(k, positions, theta, rotary_dim)
+def main_norm_rope(x, weight, positions, theta=1e7, rotary_dim=64, eps=1e-6):
+    """Main Q/K round once after RMSNorm, then rotate in FP32 before the BF16 store."""
+    y = gemma_rmsnorm(x.float(), weight, eps).to(torch.bfloat16)
+    return _rotate(y.float(), positions, theta, rotary_dim)
+
+
+def index_norm_rope(x, weight, positions, theta=1e7, rotary_dim=64, eps=1e-6, cos_sin_dtype=torch.bfloat16):
+    """Indexer Q/K cast the FP32 norm directly to the rotary table dtype."""
+    y = gemma_rmsnorm(x.float(), weight, eps).to(cos_sin_dtype)
+    return _rotate(y, positions, theta, rotary_dim)
 
 
 class QSAIndexer:
@@ -121,12 +128,15 @@ class QSAIndexer:
     push() takes the raw output of index_qk_proj ([T, 4 * 128 query heads + 128 key]) for the next T tokens.
     Key of block b: the FP32 mean of the 4 raw keys rounded to BF16, Gemma RMSNorm (FP32, weight 1 + w), then RoPE at
     the block's first token, 4b. Query: the same norm (its own weight) and RoPE at the token's position. RoPE turns the
-    first 64 of 128 dims with theta 1e7. The normalised vectors are BF16 when they are rotated, with the BF16 cos/sin
-    the main attention of this file uses; the released model keeps its rotary table in its own dtype, BF16.
+    first 64 of 128 dims with theta 1e7. The rotary table selects the indexer's arithmetic precision.
     Score of a block: the sum over the 4 heads of relu(q_h . k), in FP32. Ties go to the lowest block id.
     """
 
-    def __init__(self, q_norm, k_norm, budget=2048, ratio=4, n_heads=4, head_dim=128, theta=1e7, eps=1e-6):
+    def __init__(self, q_norm, k_norm, budget=2048, ratio=4, n_heads=4, head_dim=128, theta=1e7, eps=1e-6,
+                 cos_sin_dtype=torch.bfloat16):
+        if cos_sin_dtype not in (torch.bfloat16, torch.float32):
+            raise ValueError("indexer cos_sin_dtype must be torch.bfloat16 or torch.float32")
+        self.cos_sin_dtype = cos_sin_dtype
         self.q_norm, self.k_norm = q_norm, k_norm
         self.topk, self.ratio = budget // ratio, ratio
         self.n_heads, self.head_dim, self.theta, self.eps = n_heads, head_dim, theta, eps
@@ -134,7 +144,7 @@ class QSAIndexer:
 
     def reset(self):
         self.pos = 0        # tokens seen
-        self.keys = None    # [complete blocks, head_dim] BF16, normalised and rotated
+        self.keys = None    # [complete blocks, head_dim], normalised and rotated
         self.tail = None    # [pos % ratio, head_dim] raw keys of the incomplete block
 
     def push(self, qk_raw):
@@ -142,7 +152,7 @@ class QSAIndexer:
         assert qk_raw.shape == (T, (self.n_heads + 1) * D)
         q_raw, k_raw = qk_raw[:, :self.n_heads * D].reshape(T, self.n_heads, D), qk_raw[:, self.n_heads * D:]
         positions = torch.arange(self.pos, self.pos + T, device=qk_raw.device)
-        q = partial_rope(gemma_rmsnorm(q_raw, self.q_norm, self.eps), positions, self.theta, D // 2)
+        q = index_norm_rope(q_raw, self.q_norm, positions, self.theta, D // 2, self.eps, self.cos_sin_dtype)
 
         first = self.pos // self.ratio
         raw = k_raw if self.tail is None else torch.cat([self.tail, k_raw], dim=0)
@@ -150,7 +160,8 @@ class QSAIndexer:
         groups = raw[:n_new * self.ratio].float().view(n_new, self.ratio, D)
         pooled = (groups.sum(dim=1) / self.ratio).to(torch.bfloat16)
         starts = torch.arange(first, first + n_new, device=raw.device) * self.ratio
-        new = partial_rope(gemma_rmsnorm(pooled, self.k_norm, self.eps).unsqueeze(1), starts, self.theta, D // 2).squeeze(1)
+        new = index_norm_rope(pooled.unsqueeze(1), self.k_norm, starts, self.theta, D // 2,
+                              self.eps, self.cos_sin_dtype).squeeze(1)
         self.keys = new if self.keys is None else torch.cat([self.keys, new], dim=0)
         self.tail = raw[n_new * self.ratio:].clone()
         self.pos += T
@@ -200,7 +211,7 @@ def qsa_attention(q, k, v, positions, indexer=None, q_idx=None, rows=128):
 
 
 class Qwen4ReferenceModel:
-    def __init__(self, mdir=MODEL_DIR, use_w4_gdn=True, device="cuda", use_sparse=True):
+    def __init__(self, mdir=MODEL_DIR, use_w4_gdn=True, device="cuda", use_sparse=True, cos_sin_dtype=torch.bfloat16):
         """use_sparse=False attends densely at every length. That is not the released model above 2,051 tokens; it is
         there to compare with. It can be switched at any time: the indexer's keys are always kept."""
         t0 = time.time()
@@ -272,6 +283,7 @@ class Qwen4ReferenceModel:
                     budget=self.cfg["indexer_budget"], ratio=self.cfg["indexer_compress_ratio"],
                     n_heads=self.cfg["indexer_n_heads"], head_dim=self.cfg["indexer_head_dim"],
                     theta=self.cfg["rope_parameters"]["rope_theta"],
+                    cos_sin_dtype=cos_sin_dtype,
                 )
         vram = f", VRAM={torch.cuda.memory_allocated()/1e9:.2f} GB" if torch.cuda.is_available() else ""
         print(f"Loaded Qwen4ReferenceModel in {time.time()-t0:.1f}s{vram}")
@@ -447,9 +459,9 @@ class Qwen4ReferenceModel:
                 q, gate = qg[..., :256], qg[..., 256:].reshape(T, 4096)
                 k = linear_int8(h_in, self.w[f"{lp}.self_attn.k_proj.weight"], self.w[f"{lp}.self_attn.k_proj.weight_scale"]).view(T, 2, 256)
                 v = linear_int8(h_in, self.w[f"{lp}.self_attn.v_proj.weight"], self.w[f"{lp}.self_attn.v_proj.weight_scale"]).view(T, 2, 256)
-                q = gemma_rmsnorm(q, self.w[f"{lp}.self_attn.q_norm.weight"])
-                k = gemma_rmsnorm(k, self.w[f"{lp}.self_attn.k_norm.weight"])
-                q, k = apply_partial_rope(q, k, positions)
+                theta = self.cfg["rope_parameters"]["rope_theta"]
+                q = main_norm_rope(q, self.w[f"{lp}.self_attn.q_norm.weight"], positions, theta).to(torch.bfloat16)
+                k = main_norm_rope(k, self.w[f"{lp}.self_attn.k_norm.weight"], positions, theta).to(torch.bfloat16)
                 if self.kv_k[l] is None:
                     self.kv_k[l], self.kv_v[l] = k, v
                 else:
@@ -552,20 +564,29 @@ def qsa_selftest():
     qn, kn = (torch.randn(D) * 0.1).to(torch.bfloat16), (torch.randn(D) * 0.1).to(torch.bfloat16)
     raw = torch.randn(4100, (H + 1) * D).to(torch.bfloat16)
 
+    # At position one, compare the main path to an independent pairwise FP32 rotation.
+    x = raw[:1, :256].view(1, 1, 256)
+    weight = qn.repeat(2)
+    y = gemma_rmsnorm(x, weight).float()
+    angle = torch.tensor([1e7 ** (-2 * j / 64) for j in range(32)])
+    a, b = y[..., :32], y[..., 32:64]
+    expected = torch.cat([a * angle.cos() - b * angle.sin(), b * angle.cos() + a * angle.sin(), y[..., 64:]], -1)
+    torch.testing.assert_close(main_norm_rope(x, weight, torch.tensor([1])), expected, atol=1e-6, rtol=1e-6)
+
     def run(n, step, **kw):
         ix, qs = QSAIndexer(qn, kn, **kw), []
         for i in range(0, n, step):
             qs.append(ix.push(raw[i:min(i + step, n)])[0])
         return ix, torch.cat(qs)
 
-    def by_hand(n, budget=2048):
+    def by_hand(n, budget=2048, dtype=torch.bfloat16):
         """The token set of the last query of an n-token sequence, straight from the definition."""
         def norm_rope(x, w, pos):
             x = x.float()
-            y = (x * torch.rsqrt((x * x).sum() / D + 1e-6) * (1.0 + w.float())).to(torch.bfloat16)
+            y = (x * torch.rsqrt((x * x).sum() / D + 1e-6) * (1.0 + w.float())).to(dtype)
             ang = [pos / (1e7 ** (2 * j / 64)) for j in range(32)]
-            c = torch.tensor([math.cos(t) for t in ang]).to(torch.bfloat16)
-            s = torch.tensor([math.sin(t) for t in ang]).to(torch.bfloat16)
+            c = torch.tensor([math.cos(t) for t in ang]).to(dtype)
+            s = torch.tensor([math.sin(t) for t in ang]).to(dtype)
             return torch.cat([y[:32] * c - y[32:64] * s, y[32:64] * c + y[:32] * s, y[64:]])
         full = n // 4
         if full <= budget // 4:
@@ -586,6 +607,17 @@ def qsa_selftest():
         want = n if n <= 2051 else 2048 + n % 4
         assert len(keep) == want, (n, len(keep), want)
         print(f"  n={n:5d}: attends to {len(keep):4d} tokens" + ("" if n <= 2051 else f", {n // 4 - 512} blocks dropped"))
+
+    for dtype in (torch.bfloat16, torch.float32):
+        ix, qs = run(2053, 2051, cos_sin_dtype=dtype)  # finish a block from a 3-token tail
+        whole, all_q = run(2053, 2053, cos_sin_dtype=dtype)
+        assert qs.dtype == ix.keys.dtype == dtype
+        assert torch.equal(ix.keys, whole.keys) and torch.equal(qs, all_q)
+        for n in (2051, 2052, 2053):
+            pos = torch.tensor([n - 1])
+            keep = ix.allowed(qs[n - 1:n], pos)[0].nonzero().flatten().tolist()
+            assert keep == by_hand(n, dtype=dtype), (dtype, n)
+    print("  BF16 and FP32 indexers agree with their references across a partial block")
 
     ix0, q0 = run(2300, 2300)
     m0 = ix0.allowed(q0, torch.arange(2300))
@@ -622,6 +654,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--dense", action="store_true", help="dense attention at every length (not the model above 2,051)")
     ap.add_argument("--qsa-selftest", action="store_true")
+    ap.add_argument("--cos-sin-dtype", choices=("bf16", "fp32"), default="bf16", help="indexer rotary table precision")
     ap.add_argument("--compare-lengths", metavar="N,N,...", help="dense against sparse last-token logits")
     ap.add_argument("--text", help="text file for --compare-lengths")
     args = ap.parse_args()
@@ -630,7 +663,8 @@ def main():
     if args.compare_lengths and not args.text:
         ap.error("--compare-lengths needs --text FILE")
     tok = load_tokenizer()
-    model = Qwen4ReferenceModel(use_w4_gdn=True, use_sparse=not args.dense)
+    model = Qwen4ReferenceModel(use_w4_gdn=True, use_sparse=not args.dense,
+                                cos_sin_dtype=torch.float32 if args.cos_sin_dtype == "fp32" else torch.bfloat16)
     if args.compare_lengths:
         ids = tok.encode(open(args.text, encoding="utf-8").read(), allow_special_tokens=False)
         compare_dense_sparse(model, ids, [int(x) for x in args.compare_lengths.split(",")])

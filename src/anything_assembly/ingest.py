@@ -394,6 +394,8 @@ MODEL_PRESETS["qwen4-35b-a3b"] = {
     "expert_bpw": 4.5,
     "lm_head_bpw": 8.125,
     "gdn": [30, 32, 128, 128],  # layers, heads, key dim, value dim (FP32 state)
+    "indexer_budget": 2048, "indexer_compress_ratio": 4, "indexer_n_heads": 4, "indexer_kv_heads": 1,
+    "indexer_head_dim": 128, "indexer_bpw": 8.125,
     "attention": [10, 16, 2, 256],  # layers, query heads, key/value heads, head dim
 }
 
@@ -511,7 +513,7 @@ def _compute_hybrid_deltanet(spec: dict[str, Any], batch_size: int, seq_len: int
     # Recurrent FP32 DeltaNet state read + write + FA KV cache read
     gdn_state_bytes = n_gdn * gdn_heads * gdn_k_dim * gdn_v_dim * 4 * 2
     kv_bytes = n_fa * 2 * fa_kv_heads * fa_head_dim * max(1, seq_len) * 2
-    fixed_bytes = body_other * 4 + gdn_state_bytes + kv_bytes
+    fixed_bytes = body_other * 4 + batch_size * (gdn_state_bytes + kv_bytes)
 
     return {
         "total_params": total_params,
@@ -608,7 +610,7 @@ def _compute_dense_llm(spec: dict[str, Any], batch_size: int, seq_len: int) -> d
     active_flops = batch_size * (2 * active_linear + attn_flops)
 
     kv_bytes = layers * 2 * kv_heads * head_dim * max(1, seq_len) * 2
-    fixed_bytes = body_other * 2 + kv_bytes
+    fixed_bytes = body_other * 2 + batch_size * kv_bytes
 
     return {
         "total_params": total_params,
@@ -673,7 +675,7 @@ def _compute_sparse_moe(spec: dict[str, Any], batch_size: int, seq_len: int) -> 
     active_flops = batch_size * (2 * active_linear_single + attn_flops)
 
     kv_bytes = layers * 2 * kv_heads * head_dim * max(1, seq_len) * 2
-    fixed_bytes = body_other * 2 + kv_bytes
+    fixed_bytes = body_other * 2 + batch_size * kv_bytes
 
     return {
         "total_params": total_params,
@@ -712,7 +714,12 @@ def _work_groups(spec: dict[str, Any], bpw: float | None) -> list[dict[str, Any]
 
     if arch == "hybrid_deltanet_moe_transformer":
         for name, count, weights, bits in spec["linear_groups"]:
-            linear(name, count, weights, bits)
+            linear(name, count, weights, bits, last_token_only=name == "final_hyper_connection")
+        if spec.get("indexer_budget"):
+            layers = spec["attention"][0]
+            heads, dim = spec["indexer_n_heads"], spec["indexer_head_dim"]
+            linear("indexer_projection", layers, (heads + spec["indexer_kv_heads"]) * dim * d, spec["indexer_bpw"])
+            rows.append({"name": "indexer_scoring", "kind": "indexer", "count": layers, "heads": heads, "head_dim": dim})
         experts(int(spec.get("num_moe_layers", spec["num_layers"])), int(spec["moe_intermediate_size"]), 3, spec["expert_bpw"])
         n, h, k, v = spec["gdn"]
         rows.append({"name": "gdn_recurrence", "kind": "gdn", "count": n, "cells": h * k * v})
@@ -745,6 +752,25 @@ def _work_groups(spec: dict[str, Any], bpw: float | None) -> list[dict[str, Any]
     return rows
 
 
+def _attention_pairs(spec: dict[str, Any], length: int, *, decode: bool = False) -> tuple[int, int]:
+    """Visible query/key pairs and compressed blocks scored, including the partial causal tail."""
+    dense = length if decode else length * (length + 1) // 2
+    if not spec.get("indexer_budget"):
+        return dense, 0
+    ratio = spec["indexer_compress_ratio"]
+    budget = spec["indexer_budget"] // ratio
+    full, tail = divmod(length, ratio)
+    if full <= budget:
+        return dense, 0
+    if decode:
+        return budget * ratio + tail, full
+    # From the first over-budget block on, each full block count lasts ratio positions.
+    extra = full - budget
+    scored = (extra - 1) * (budget + full) * ratio // 2 + full * (tail + 1)
+    skipped = scored - budget * ((extra - 1) * ratio + tail + 1)
+    return dense - skipped * ratio, scored
+
+
 def _prefill_rows(spec: dict[str, Any], prof: dict[str, Any], seq_len: int, chunk: int, bpw: float | None,
                   scale: dict[str, Any]) -> list[dict[str, Any]]:
     """DRAM bytes, FLOPs and the binding limit of each layer kind for one prompt, read ``chunk`` tokens at a time.
@@ -768,8 +794,12 @@ def _prefill_rows(spec: dict[str, Any], prof: dict[str, Any], seq_len: int, chun
                 data, flops = n * one * len(chunks), 2.0 * n * g["weights"] * seq_len
         elif g["kind"] == "gdn":  # state read and written once per chunk; 6 FLOPs per cell and token
             data, flops, slow = n * g["cells"] * 4.0 * 2 * len(chunks), 6.0 * n * g["cells"] * seq_len, simt
-        else:  # causal: token i sees i + 1 keys; earlier chunks' keys are read back, new ones written
-            pairs = seq_len * (seq_len + 1) // 2
+        elif g["kind"] == "indexer":
+            _, scored = _attention_pairs(spec, seq_len)
+            flops = 2.0 * n * g["heads"] * g["head_dim"] * scored
+            data = n * 2 * spec["indexer_kv_heads"] * g["head_dim"] * (seq_len // spec["indexer_compress_ratio"])
+        else:  # earlier chunks' keys are read back, new ones written
+            pairs, _ = _attention_pairs(spec, seq_len)
             past = sum(chunk * i for i in range(len(chunks)))
             data = n * 2.0 * 2 * g["kv_heads"] * g["head_dim"] * (past + seq_len)
             flops = 4.0 * n * g["heads"] * g["head_dim"] * pairs
@@ -833,13 +863,17 @@ def _compute_grouped(spec: dict[str, Any], batch_size: int, seq_len: int) -> dic
     active = sum(g["count"] * g["weights"] * g.get("top_k", 1) for g in linear)
     gdn = next(g for g in rows if g["kind"] == "gdn")
     att = next(g for g in rows if g["kind"] == "attention")
-    flops = 2 * active + 6 * gdn["count"] * gdn["cells"] + 4 * att["count"] * att["heads"] * att["head_dim"] * seq_len
-    fixed = gdn["count"] * gdn["cells"] * 8 + att["count"] * 4 * att["kv_heads"] * att["head_dim"] * seq_len
+    visible, scored = _attention_pairs(spec, seq_len, decode=True)
+    flops = 2 * active + 6 * gdn["count"] * gdn["cells"] + 4 * att["count"] * att["heads"] * att["head_dim"] * visible
+    fixed = gdn["count"] * gdn["cells"] * 8 + att["count"] * 4 * att["kv_heads"] * att["head_dim"] * visible
+    if scored:
+        flops += 2 * att["count"] * spec["indexer_n_heads"] * spec["indexer_head_dim"] * scored
+        fixed += 2 * att["count"] * spec["indexer_kv_heads"] * spec["indexer_head_dim"] * scored
     embed = 0 if spec.get("tie_word_embeddings") else int(spec["vocab_size"]) * int(spec["hidden_size"])
     return {
         "total_params": total + embed, "active_params": active, "total_linear_params": total + embed,
         "active_linear_params": sum(g["count"] * g["weights"] * used[id(g)] for g in linear), "non_linear_params": 0,
-        "active_flops": batch_size * flops, "fixed_dram_bytes": fixed, "effective_seq_len": seq_len,
+        "active_flops": batch_size * flops, "fixed_dram_bytes": batch_size * fixed, "effective_seq_len": seq_len,
         "checkpoint_weight_bytes": sum(g["count"] * g["weights"] * used[id(g)] * g["bpw"] / 8 for g in linear),
     }
 
@@ -915,6 +949,12 @@ def _hybrid_moe_spec(raw: dict[str, Any], cfg: dict[str, Any], base: dict[str, A
         "num_experts_per_tok": int(cfg.get("num_experts_per_tok") or cfg.get("top_k") or 2),
         "moe_intermediate_size": int(cfg.get("moe_intermediate_size") or base["intermediate_size"]),
         "linear_groups": groups,
+        "indexer_budget": int(cfg.get("indexer_budget") or 0),
+        "indexer_compress_ratio": int(cfg.get("indexer_compress_ratio") or 4),
+        "indexer_n_heads": int(cfg.get("indexer_n_heads") or 4),
+        "indexer_kv_heads": int(cfg.get("indexer_kv_heads") or 1),
+        "indexer_head_dim": int(cfg.get("indexer_head_dim") or 128),
+        "indexer_bpw": _quantized_bits(raw, "self_attn.indexer", stored),
         "expert_bpw": _quantized_bits(raw, "mlp.experts", stored),
         "lm_head_bpw": _quantized_bits(raw, "lm_head", stored),
         "gdn": [n_gdn, base["gdn_heads"], base["gdn_k_dim"], base["gdn_v_dim"]],

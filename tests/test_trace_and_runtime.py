@@ -7,6 +7,7 @@ import json
 import math
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -311,13 +312,20 @@ class TestGuards(unittest.TestCase):
 
     def test_contract_alignment_is_enforced(self) -> None:
         program = {"contract": {"buffers": {"in": {"role": "in", "dtype": "f16", "shape": [4], "alignment": 256}}}}
-        for given, expected in (({}, 256), ({"alignment": {"in": 64}}, 64), ({"alignments": {"in": 32}}, 32)):
+        for given, expected in (({}, 256), ({"alignment": {"in": 512}}, 512)):
             pack = _pack("p", "m", **given)
             pack["targets"]["sm_86"]["program_json"] = program
             guards, _ = runtime._PatchedRegionRunner(_FakeLayer(), "m", pack, {})._effective_guards("sm_86")
             self.assertEqual(guards["alignment"], {"in": expected})
             self.assertIsNone(self.check(guards, **{"in": _x(4, ptr=expected * 3)}))
             self.assertIn("alignment:in", self.check(guards, **{"in": _x(4, ptr=expected * 3 + expected // 2)}) or "")
+
+        for bad in ({"alignment": {"in": 64}}, {"alignments": {"in": 32}}, {"dtypes": {"in": "i32"}},
+                    {"shape_ranges": {"in": [{"multiple_of": 0}]}}, {"shape_ranges": {"in": [{"multiple_of": -4}]}}):
+            pack = _pack("p", "m", **bad)
+            pack["targets"]["sm_86"]["program_json"] = program
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                runtime._PatchedRegionRunner(_FakeLayer(), "m", pack, {})
 
 
 class TestPatching(unittest.TestCase):
@@ -358,12 +366,39 @@ class TestPatching(unittest.TestCase):
         self.assertIs(getattr(model.layers, "0").mlp, before)
         self.assertFalse(runtime.patch_stats(model)["patched"])
 
-    def test_unpatch_restores_a_parent_patched_after_its_child(self) -> None:
+    def test_overlaps_are_rejected_before_any_installation(self) -> None:
+        model = _Block(m=_Block(c=_Block(d=_Block())))
+        original = model.m
+        with self.assertRaisesRegex(ValueError, "overlapping"):
+            _install(model, [_pack("parent", "m"), _pack("child", "m.c.d")])
+        self.assertIs(model.m, original)
+        self.assertFalse(runtime.patch_stats(model)["patched"])
+
+    def test_setter_failure_rolls_back_new_and_existing_targets(self) -> None:
+        class Reject(_Block):
+            def __setattr__(self, name, value):
+                if name == "b" and getattr(self, "reject", False):
+                    raise RuntimeError("setter failure")
+                super().__setattr__(name, value)
+
+        for repatch in (False, True):
+            model = Reject(a=_Block(), b=_Block())
+            if repatch:
+                _install(model, _pack("existing", "a"))
+            was, before = model.a, runtime.patch_stats(model)
+            model.reject = True
+            with self.assertRaisesRegex(RuntimeError, "setter failure"):
+                _install(model, [_pack("new", "a"), _pack("other", "b")])
+            self.assertIs(model.a, was)
+            self.assertEqual(runtime.patch_stats(model), before)
+
+    def test_parent_of_an_already_patched_child_is_rejected(self) -> None:
         model = self.tree()
         layer = getattr(model.layers, "0")
         mlp = layer.mlp
         _install(model, _pack("child", "layers.0.mlp"))
-        _install(model, _pack("parent", "layers.0"))
+        with self.assertRaisesRegex(ValueError, "overlapping"):
+            _install(model, _pack("parent", "layers.0"))
         runtime.unpatch(model)
         self.assertIs(getattr(model.layers, "0"), layer)
         self.assertIs(layer.mlp, mlp)
@@ -410,6 +445,7 @@ class _CudaTensor(_FakeTensor):
 
     def copy_(self, other: "_CudaTensor") -> None:
         self.content = other.content
+        self._version += 1
 
 
 class _FakeLib:
@@ -438,7 +474,7 @@ class _FakeLib:
 
     def aasm_enqueue_v1(self, handle, _stream):
         def launch(key=handle.value):
-            out, st, x = (_CudaTensor.memory[p] for p in self.bindings[key])  # KeyError if destroyed
+            out, st, x = (_CudaTensor.memory[p] for p in self.bindings[key][:3])  # KeyError if destroyed
             out.content, st.content = 2 * x.content, st.content + x.content
 
         (self.launches if self.recording is None else self.recording).append(launch)
@@ -464,6 +500,7 @@ def _fake_torch(lib: _FakeLib, synced: list) -> ModuleType:
     stream = SimpleNamespace(cuda_stream=7, wait_stream=lambda other: None)
     torch.is_grad_enabled = torch.is_autocast_enabled = lambda: False
     torch.float32 = "torch.float32"
+    torch.uint8 = "torch.uint8"
     torch.empty = lambda shape, dtype=None, device=None: _CudaTensor(shape if isinstance(shape, tuple) else (shape,), dtype)
     torch.nn = SimpleNamespace(Module=type("Module", (), {
         "__init__": lambda self: None, "__call__": lambda self, *a, **k: self.forward(*a, **k)}))
@@ -482,7 +519,7 @@ class TestNativeExecution(unittest.TestCase):
         _CudaTensor.memory = {}
         self.lib, self.synced = _FakeLib(), []
         self.rt = runtime.NativeRuntime.__new__(runtime.NativeRuntime)
-        self.rt._lib, self.rt._plans, self.rt._lock = self.lib, {}, contextlib.nullcontext()
+        self.rt._lib, self.rt._plans, self.rt._lock = self.lib, {}, threading.RLock()
         for patcher in (mock.patch.dict(sys.modules, {"torch": _fake_torch(self.lib, self.synced)}),
                         mock.patch.object(runtime, "find_libaasm", lambda p=None: "libaasm.so"),
                         mock.patch.object(runtime, "NativeRuntime", lambda lib: self.rt)):
@@ -512,6 +549,101 @@ class TestNativeExecution(unittest.TestCase):
         runtime.unpatch(model)
         self.assertEqual(self.lib.bindings, {})
         self.assertTrue(self.synced)
+
+    def test_graph_writable_parameters_buffers_and_arguments(self) -> None:
+        for role in ("state", "inout"):
+            for source in ("parameter", "buffer", "argument"):
+                with self.subTest(role=role, source=source):
+                    st = _CudaTensor((16, 8), content=1)
+                    block = _Block({"st": st} if source == "parameter" else {})
+                    if source == "buffer":
+                        block.named_buffers = lambda recurse=True: [("st", st)]
+                    model = _Block(mlp=block)
+                    pack = self.pack(16)
+                    pack["targets"]["sm_86"]["program_json"]["contract"]["buffers"]["st"]["role"] = role
+                    runtime.patch(model, pack, allow_unsigned=True, use_cuda_graph=True)
+                    for expected in (4, 7):
+                        result = model.mlp(_CudaTensor((16, 8), content=3), *([st] if source == "argument" else []))
+                        self.assertEqual((result.content, st.content), (6, expected))
+                    runtime.unpatch(model)
+
+    def test_step_buffers_and_bucket_misses(self) -> None:
+        model = _Block(mlp=_Block())
+        pack = self.pack(16)
+        contract = pack["targets"]["sm_86"]["program_json"]["contract"]
+        contract["steps"] = 2
+        for name in ("x", "out"):
+            contract["buffers"][name]["axis"] = "step"
+        runtime.patch(model, pack, allow_unsigned=True)
+        x, st = _CudaTensor((2, 16, 8)), _CudaTensor((16, 8))
+        self.assertEqual(model.mlp(x), "orig")
+        self.assertEqual(runtime.patch_stats(model)["regions"]["mlp"]["fallbacks"], {"missing_buffer:st": 1})
+        st.device = "cuda:1"
+        self.assertEqual(model.mlp(x, st), "orig")
+        self.assertFalse(self.lib.bindings)
+        st.device = _FakeDevice()
+        self.assertEqual(model.mlp(x, st).shape, (2, 16, 8))
+        runtime.unpatch(model)
+
+    def test_private_storage_per_stream_and_failed_capture_cleanup(self) -> None:
+        model = _Block(mlp=_Block())
+        pack = self.pack(16)
+        pack["targets"]["sm_86"]["program_json"]["plan"]["scratch"] = {"temp": 64}
+        runtime.patch(model, pack, allow_unsigned=True, use_cuda_graph=True)
+        cuda = sys.modules["torch"].cuda
+        args = _CudaTensor((16, 8), content=1), _CudaTensor((16, 8))
+        with mock.patch.object(cuda, "graph", side_effect=RuntimeError("capture error")):
+            with self.assertRaisesRegex(RuntimeError, "capture error"):
+                model.mlp(*args)
+        self.assertFalse(self.lib.bindings)
+        self.assertEqual(args[1].content, 0)
+        for stream in (7, 9, 7):
+            cuda.current_stream().cuda_stream = stream
+            model.mlp(*args)
+        a, b = self.lib.bindings.values()
+        self.assertTrue(set(a).isdisjoint(b))
+        self.assertEqual(args[1].content, 3)
+        with mock.patch.object(cuda, "is_current_stream_capturing", return_value=True):
+            self.assertEqual(model.mlp(*args), "orig")
+        runtime.unpatch(model)
+        self.assertFalse(self.lib.bindings)
+
+    def test_eviction_cannot_cross_bind_and_enqueue(self) -> None:
+        model = _Block(mlp=_Block())
+        runtime.patch(model, self.pack(16), allow_unsigned=True)
+        entered, release, attempted = threading.Event(), threading.Event(), threading.Event()
+        real = runtime.NativeBinding.enqueue
+        errors = []
+
+        def delayed(binding, stream):
+            entered.set()
+            if not release.wait(2):
+                raise RuntimeError("blocked enqueue")
+            return real(binding, stream)
+
+        def execute():
+            try:
+                model.mlp(_CudaTensor((16, 8)), _CudaTensor((16, 8)))
+            except Exception as exc:
+                errors.append(exc)
+
+        def evict():
+            attempted.set()
+            execute()
+
+        with mock.patch.object(runtime, "MAX_CACHED_BINDINGS", 1), mock.patch.object(runtime.NativeBinding, "enqueue", delayed):
+            a, b = threading.Thread(target=execute), threading.Thread(target=evict)
+            a.start()
+            self.assertTrue(entered.wait(2))
+            b.start()
+            self.assertTrue(attempted.wait(2))
+            self.assertFalse(self.rt._lock.acquire(blocking=False))
+            release.set()
+            a.join(2)
+            b.join(2)
+        self.assertFalse(errors)
+        self.assertEqual(len(self.lib.launches), 2)
+        runtime.unpatch(model)
 
     def test_a_range_never_runs_a_plan_built_for_another_size(self) -> None:
         wide = [{"min": 1, "max": 64}, 8]

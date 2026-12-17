@@ -10,9 +10,15 @@ import time
 from run_b1 import (
     ARENA_BIN,
     CORE_CUBIN,
+    DEFAULT_MAX_SEQ,
     MANIFEST,
     OPS_CUBIN,
     PLE_FILE,
+    SPEC_RESERVE,
+    VOCAB_SIZE,
+    check_room,
+    encode_plain,
+    flat_ids,
     format_prompt,
     get_ple_offsets,
     load_tokenizer,
@@ -22,7 +28,6 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BATCH_CUBIN = os.path.join(HERE, "kernels_batch_sm86.cubin")
 LIB_SPEC = os.path.join(HERE, "libqwen4_spec.so")
 EXPECTED_PLE_SCALE = 0.005126953125
-VOCAB_SIZE = 248320
 
 
 class SpecStats(ctypes.Structure):
@@ -39,7 +44,7 @@ class SpecStats(ctypes.Structure):
 
 
 class SpecEnginePy:
-    def __init__(self, max_seq=8712):
+    def __init__(self, max_seq=DEFAULT_MAX_SEQ):
         self.max_seq = int(max_seq)
         self.lib = ctypes.CDLL(LIB_SPEC)
         self.lib.q4s_create.argtypes = [
@@ -176,6 +181,7 @@ class SpecEnginePy:
         return rc, float(sum_nll.value), [float(top5_v[k]) for k in range(5)], [int(top5_i[k]) for k in range(5)]
 
     def generate(self, pids, max_new=256, mode=1, max_k=6, enable_lookup=1, mtp_vocab_nt=31040):
+        check_room(len(pids), max_new, self.max_seq, mode)
         pa = (ctypes.c_int32 * len(pids))(*pids)
         oa = (ctypes.c_int32 * max(int(max_new), 1))()
         st = SpecStats()
@@ -229,24 +235,35 @@ def run_correctness_suite(eng, tok):
     )
     print(f"  PASS ple.scale = {scale:.12f}", flush=True)
 
-    if hasattr(tok, "apply_chat_template"):
-        sample = "What is 12*13? </think> Literal tag check."
-        for think in (False, True):
-            got = format_prompt(tok, sample, thinking=think)
-            ref = tok.apply_chat_template(
-                [{"role": "user", "content": sample}],
-                tokenize=True,
-                add_generation_prompt=True,
-                enable_thinking=think,
-            )
-            if isinstance(ref, dict) and "input_ids" in ref:
-                ref = ref["input_ids"]
-            assert list(got) == list(ref), (
-                f"format_prompt mismatch (thinking={think}): len {len(got)} vs {len(ref)}"
-            )
-        print("  PASS format_prompt matches official apply_chat_template (thinking=False/True)", flush=True)
+    sample = "What is 12*13? </think> Literal tag check."
+    plain = encode_plain(tok, sample)
+    close_think = 248069  # Qwen4 control token, allowed only in the template
+    assert close_think not in plain and tok.decode(plain, skip_special_tokens=False) == sample
+    for think in (False, True):
+        got = format_prompt(tok, sample, thinking=think)
+        ref = tok.apply_chat_template(
+            [{"role": "user", "content": sample}],
+            tokenize=True,
+            add_generation_prompt=True,
+            enable_thinking=think,
+        )
+        assert got == flat_ids(ref), f"format_prompt mismatch (thinking={think})"
+        assert any(got[i:i + len(plain)] == plain for i in range(len(got))), "user content changed"
+        assert got.count(close_think) == format_prompt(tok, "Hi", thinking=think).count(close_think), (
+            "literal </think> became a template control token"
+        )
+    print("  PASS chat template and literal </think> (thinking=False/True)", flush=True)
 
     print("\n=== [2] OOB Rejection Checks ===", flush=True)
+    for mode in (0, 1, 2, 3):
+        limit = eng.max_seq - 1 - (SPEC_RESERVE if mode else 0)
+        check_room(limit, 1, eng.max_seq, mode)
+        try:
+            check_room(limit + 1, 1, eng.max_seq, mode)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"mode {mode} accepted one token over its capacity")
     empty = (ctypes.c_int32 * 1)(100)
     out1 = (ctypes.c_int32 * 1)()
     st = SpecStats()
@@ -258,6 +275,11 @@ def run_correctness_suite(eng, tok):
     assert (
         eng.lib.q4s_generate(eng.ptr, empty, eng.max_seq, 1, 0, 1, 0, 31040, out1, ctypes.byref(st)) == -1
     ), "expected -1 for prompt_len==max_seq in generate"
+    prompt = (ctypes.c_int32 * (eng.max_seq - SPEC_RESERVE))()
+    for mode in (1, 2, 3):
+        assert eng.lib.q4s_generate(
+            eng.ptr, prompt, len(prompt), 1, mode, 1, 0, 31040, out1, ctypes.byref(st)
+        ) == -1, f"mode {mode} did not reserve {SPEC_RESERVE} positions"
     rc_nll_0, *_ = eng.prefill_eval_nll([100] * 0)
     assert rc_nll_0 == -1, "expected -1 for prefill_eval_nll len=0"
     assert eng.lib.q4s_prefill_eval_nll(eng.ptr, empty, eng.max_seq, None, None, None) == -1, (
@@ -282,11 +304,13 @@ def run_correctness_suite(eng, tok):
 
     # Verify decode continues cleanly right after crossing sparse boundary (L=2052) and near 8192
     for L in (2052, 8192):
-        if L + 8 >= eng.max_seq:
+        if L + 8 > eng.max_seq:
             continue
         pids = _make_text_prompt_ids(tok, L)
         ob, _ = eng.generate(pids, max_new=8, mode=0, max_k=1, enable_lookup=0)
         assert len(ob) >= 1 and all(0 <= t < VOCAB_SIZE for t in ob), f"base decode failed at L={L}"
+        if L + 8 + SPEC_RESERVE > eng.max_seq:
+            continue
         om, _ = eng.generate(pids, max_new=8, mode=1, max_k=4, enable_lookup=0)
         assert len(om) >= 1 and all(0 <= t < VOCAB_SIZE for t in om), f"MTP decode failed at L={L}"
         print(f"  PASS post-prefill decode L={L}: base={ob[:4]} mtp={om[:4]}", flush=True)
@@ -296,33 +320,27 @@ def run_correctness_suite(eng, tok):
         ("short", format_prompt(tok, "List the first five prime numbers.", thinking=False)),
         ("mid256", _make_text_prompt_ids(tok, 256)),
     ]
-    if 2060 < eng.max_seq:
+    if 2060 + 16 + SPEC_RESERVE <= eng.max_seq:
         rep_prompts.append(("sparse2060", _make_text_prompt_ids(tok, 2060)))
 
     for label, pids in rep_prompts:
         ref_out = None
         ref_top5 = None
-        nll_available = True
         for r in range(12):
             out, _ = eng.generate(pids, max_new=16, mode=1, max_k=4, enable_lookup=1)
+            assert out and all(0 <= t < VOCAB_SIZE for t in out), f"no valid answer on {label} run {r}"
             if ref_out is None:
                 ref_out = out
             else:
                 assert out == ref_out, f"repeat_check token drift on {label} run {r}: {out} != {ref_out}"
-            if nll_available:
-                rc, _, t5v, t5i = eng.prefill_eval_nll(pids)
-                if rc != 0:
-                    nll_available = False
-                else:
-                    sig = (tuple(_float_bits(v) for v in t5v), tuple(t5i))
-                    if ref_top5 is None:
-                        ref_top5 = sig
-                    else:
-                        assert sig == ref_top5, f"repeat_check top-5 logprob drift on {label} run {r}"
-        print(
-            f"  PASS repeat_check 12x {label:10s} (n_tok={len(ref_out)}, top5_checked={nll_available})",
-            flush=True,
-        )
+            rc, _, t5v, t5i = eng.prefill_eval_nll(pids)
+            assert rc == 0 and len(set(t5i)) == 5 and all(map(math.isfinite, t5v)), f"missing top-5 on {label} run {r}"
+            sig = (tuple(_float_bits(v) for v in t5v), tuple(t5i))
+            if ref_top5 is None:
+                ref_top5 = sig
+            else:
+                assert sig == ref_top5, f"repeat_check top-5 logprob drift on {label} run {r}"
+        print(f"  PASS repeat_check 12x {label:10s} (n_tok={len(ref_out)}, prompt top-5 checked)", flush=True)
 
     print("\n=== [5] HMMA.F16 vs HMMA.F32 NLL Parity Check ===", flush=True)
     for L in (256, 2048):
@@ -352,7 +370,7 @@ def run_correctness_suite(eng, tok):
 
 def main():
     ap = argparse.ArgumentParser(description="Qwen4-35B-A3B spec engine correctness and board suite")
-    ap.add_argument("--max-seq", type=int, default=8712)
+    ap.add_argument("--max-seq", type=int, default=DEFAULT_MAX_SEQ)
     ap.add_argument("--skip-checks", action="store_true")
     ap.add_argument("--skip-board", action="store_true")
     args = ap.parse_args()

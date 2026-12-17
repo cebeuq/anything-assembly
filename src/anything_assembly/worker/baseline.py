@@ -13,10 +13,16 @@ baseline follows the same rule.
 
 from __future__ import annotations
 
+import math
 import random
 import statistics
 import time
 from typing import Any, Callable, Sequence
+
+if __package__:
+    from . import physics
+else:
+    import physics  # type: ignore[no-redef]
 
 PROMOTE_THRESHOLD = 1.02
 PATTERNS: tuple[str, ...] = ("ABAB", "ABBA")
@@ -130,11 +136,13 @@ def same_conditions(a_starts: Sequence[dict[str, Any]], b_starts: Sequence[dict[
     temps = [[s.get("temp_c") for s in side] for side in (a_starts, b_starts)]
     limits = [s.get("enforced_power_limit_w") for s in (*a_starts, *b_starts)]
     out: dict[str, Any] = {"ok": False, "reason": None, "start_temp_delta_c": None, "enforced_w": None}
-    if any(t is None for side in temps for t in side) or None in limits:
+    if (not all(temps) or any(type(t) not in (int, float) or not math.isfinite(t) for side in temps for t in side)
+            or any(physics.check_power_limit(s, None) for s in (*a_starts, *b_starts))):
         return {**out, "reason": "telemetry_unreadable"}
     out.update(start_temp_delta_c=round(abs(statistics.median(temps[0]) - statistics.median(temps[1])), 2),
                enforced_w=[min(limits), max(limits)])
-    if max(limits) - min(limits) > 0.5 or (required_w is not None and max(limits) > required_w + 0.5):
+    if (max(limits) - min(limits) > physics.POWER_TOLERANCE_W
+            or any(physics.check_power_limit(s, required_w) for s in (*a_starts, *b_starts))):
         return {**out, "reason": "power_limit_changed"}
     if out["start_temp_delta_c"] > max_delta_c:
         return {**out, "reason": "unequal_start_temperature"}

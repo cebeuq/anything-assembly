@@ -226,22 +226,26 @@ class PTXBuilder:
         self.emit("    shl.b32 %r_rb, %r_K, 1; mul.wide.u32 %rd_mo, %r_m, %r_rb;")
         self.emit("    add.u64 %rd_ri, %rd_Xi, %rd_mo; add.u64 %rd_ro, %rd_Xo, %rd_mo;")
 
-        self.emit("    mov.f32 %f_amx, 0f00000000; shl.b32 %r_k, %r_tid, 1;")
-        self.emit("    and.b32 %r_ke, %r_K, 0xFFFFFFFE;")
-        l_l1 = self.lbl("l1"); l_d1 = self.lbl("d1")
+        self.emit("    mov.f32 %f_amx, 0f00000000; setp.eq.u32 %p_t0, %r_tid, 0;")
+        self.emit("    cvt.u32.u64 %r_ari, %rd_ri; cvt.u32.u64 %r_aro, %rd_ro;")
+        self.emit("    or.b32 %r_am, %r_ari, %r_aro; and.b32 %r_am, %r_am, 3;")
+        self.emit("    and.b32 %r_ko, %r_K, 1; or.b32 %r_am, %r_am, %r_ko; setp.eq.u32 %p_al4, %r_am, 0;")
+        l_s1 = self.lbl("s1"); l_s1l = self.lbl("s1l"); l_l1 = self.lbl("l1"); l_d1 = self.lbl("d1")
+        self.emit(f"    @!%p_al4 bra {l_s1};")
+        self.emit("    shl.b32 %r_k, %r_tid, 1;")
         self.emit(f"{l_l1}:")
-        self.emit(f"    setp.ge.u32 %p_d, %r_k, %r_ke; @%p_d bra {l_d1};")
+        self.emit(f"    setp.ge.u32 %p_d, %r_k, %r_K; @%p_d bra {l_d1};")
         self.emit("    mul.wide.u32 %rd_ko, %r_k, 2; add.u64 %rd_p, %rd_ri, %rd_ko; ld.global.ca.u32 %r_v, [%rd_p];")
         self.emit("    mov.b32 {%h_0, %h_1}, %r_v; cvt.f32.f16 %f_0, %h_0; cvt.f32.f16 %f_1, %h_1;")
         self.emit("    abs.f32 %f_0, %f_0; abs.f32 %f_1, %f_1; max.f32 %f_amx, %f_amx, %f_0; max.f32 %f_amx, %f_amx, %f_1;")
         self.emit(f"    add.u32 %r_k, %r_k, 512; bra {l_l1};")
-        self.emit(f"{l_d1}:")
-        l_no1 = self.lbl("no1")
-        self.emit("    setp.eq.u32 %p_t0, %r_tid, 0; setp.lt.and.u32 %p_od, %r_ke, %r_K, %p_t0;")
-        self.emit(f"    @!%p_od bra {l_no1};")
-        self.emit("    mul.wide.u32 %rd_ko, %r_ke, 2; add.u64 %rd_p, %rd_ri, %rd_ko; ld.global.ca.b16 %h_0, [%rd_p];")
+        self.emit(f"{l_s1}: mov.u32 %r_k, %r_tid;")
+        self.emit(f"{l_s1l}:")
+        self.emit(f"    setp.ge.u32 %p_d, %r_k, %r_K; @%p_d bra {l_d1};")
+        self.emit("    mul.wide.u32 %rd_ko, %r_k, 2; add.u64 %rd_p, %rd_ri, %rd_ko; ld.global.ca.b16 %h_0, [%rd_p];")
         self.emit("    cvt.f32.f16 %f_0, %h_0; abs.f32 %f_0, %f_0; max.f32 %f_amx, %f_amx, %f_0;")
-        self.emit(f"{l_no1}:")
+        self.emit(f"    add.u32 %r_k, %r_k, 256; bra {l_s1l};")
+        self.emit(f"{l_d1}:")
 
         for off in (16, 8, 4, 2, 1):
             self.emit(f"    shfl.sync.bfly.b32 %f_sh, %f_amx, {off}, 31, 0xffffffff; max.f32 %f_amx, %f_amx, %f_sh;")
@@ -275,23 +279,27 @@ class PTXBuilder:
         self.emit("    setp.eq.u32 %p_z, %r_sh, 0; setp.eq.u64 %p_ip, %rd_Xi, %rd_Xo; and.pred %p_done, %p_z, %p_ip;")
         self.emit(f"    @%p_done bra {l_ex};")
 
+        l_s2 = self.lbl("s2"); l_s2l = self.lbl("s2l"); l_s2c = self.lbl("s2c")
+        l_l2 = self.lbl("l2"); l_cp = self.lbl("cp")
+        self.emit(f"    @!%p_al4 bra {l_s2};")
         self.emit("    shl.b32 %r_k, %r_tid, 1;")
-        l_l2 = self.lbl("l2"); l_d2 = self.lbl("d2")
         self.emit(f"{l_l2}:")
-        self.emit(f"    setp.ge.u32 %p_d, %r_k, %r_ke; @%p_d bra {l_d2};")
+        self.emit(f"    setp.ge.u32 %p_d, %r_k, %r_K; @%p_d bra {l_ex};")
         self.emit("    mul.wide.u32 %rd_ko, %r_k, 2; add.u64 %rd_pi, %rd_ri, %rd_ko; add.u64 %rd_po, %rd_ro, %rd_ko;")
         self.emit("    ld.global.ca.u32 %r_v, [%rd_pi];")
-        l_cp = self.lbl("cp")
         self.emit(f"    @%p_z bra {l_cp};")
         self.emit("    mov.b32 {%h_0, %h_1}, %r_v; cvt.f32.f16 %f_0, %h_0; cvt.f32.f16 %f_1, %h_1;")
         self.emit("    mul.rn.f32 %f_0, %f_0, %f_sc; mul.rn.f32 %f_1, %f_1, %f_sc;")
         self.emit("    cvt.rn.f16.f32 %h_0, %f_0; cvt.rn.f16.f32 %h_1, %f_1; mov.b32 %r_v, {%h_0, %h_1};")
         self.emit(f"{l_cp}: st.global.u32 [%rd_po], %r_v; add.u32 %r_k, %r_k, 512; bra {l_l2};")
-        self.emit(f"{l_d2}:")
-        self.emit(f"    @!%p_od bra {l_ex};")
-        self.emit("    mul.wide.u32 %rd_ko, %r_ke, 2; add.u64 %rd_pi, %rd_ri, %rd_ko; add.u64 %rd_po, %rd_ro, %rd_ko;")
-        self.emit("    ld.global.ca.b16 %h_0, [%rd_pi]; cvt.f32.f16 %f_0, %h_0; mul.rn.f32 %f_0, %f_0, %f_sc;")
-        self.emit("    cvt.rn.f16.f32 %h_1, %f_0; selp.b16 %h_0, %h_0, %h_1, %p_z; st.global.b16 [%rd_po], %h_0;")
+        self.emit(f"{l_s2}: mov.u32 %r_k, %r_tid;")
+        self.emit(f"{l_s2l}:")
+        self.emit(f"    setp.ge.u32 %p_d, %r_k, %r_K; @%p_d bra {l_ex};")
+        self.emit("    mul.wide.u32 %rd_ko, %r_k, 2; add.u64 %rd_pi, %rd_ri, %rd_ko; add.u64 %rd_po, %rd_ro, %rd_ko;")
+        self.emit("    ld.global.ca.b16 %h_0, [%rd_pi];")
+        self.emit(f"    @%p_z bra {l_s2c};")
+        self.emit("    cvt.f32.f16 %f_0, %h_0; mul.rn.f32 %f_0, %f_0, %f_sc; cvt.rn.f16.f32 %h_0, %f_0;")
+        self.emit(f"{l_s2c}: st.global.b16 [%rd_po], %h_0; add.u32 %r_k, %r_k, 256; bra {l_s2l};")
         self.emit(f"{l_ex}: ret;")
         self.end_kernel()
 
@@ -558,7 +566,8 @@ class PTXBuilder:
         self.begin_kernel([
             f".visible .entry {name}(",
             "    .param .u64 p_W, .param .u64 p_S, .param .u64 p_Bot,",
-            "    .param .u64 p_Xn, .param .u64 p_Mixed, .param .u32 p_M",
+            "    .param .u64 p_Xn, .param .u64 p_Mixed, .param .u32 p_M,",
+            "    .param .u64 p_Shift",
             ")",
             ".reqntid 256, 1, 1",
             ".maxnreg 128",
@@ -663,6 +672,8 @@ class PTXBuilder:
                 l_sk = self.lbl("msk")
                 self.emit(f"    add.u32 %r_rl, %r_gid, {r_off}; add.u32 %r_mg, %r_m0, %r_rl; add.u32 %r_mg, %r_mg, {mi*16};")
                 self.emit(f"    setp.ge.u32 %p_o, %r_mg, %r_M; @%p_o bra {l_sk};")
+                self.emit("    ld.param.u64 %rd_Sh, [p_Shift];")
+                self.emit_load_row_shift("%rd_Sh", "%r_mg", "%f_rsh")
                 self.emit("    mul.wide.u32 %rd_xm, %r_mg, 16384; add.u64 %rd_xb, %rd_Xn, %rd_xm; add.u64 %rd_xb, %rd_xb, %rd_xs;")
                 self.emit("    shl.b32 %r_sro, %r_rl, 7; add.u32 %r_sro, %r_sb, %r_sro;")
                 for ni in (0, 1):
@@ -671,8 +682,9 @@ class PTXBuilder:
                     self.emit(f"    shl.b32 %r_cl, %r_sub, 4; add.u32 %r_cl, %r_cl, %r_t2; add.u32 %r_cl, %r_cl, {ni*8};")
                     self.emit("    add.u32 %r_dg, %r_d0, %r_cl; mul.wide.u32 %rd_do, %r_dg, 2; add.u64 %rd_xp, %rd_xb, %rd_do;")
                     self.emit("    ld.global.ca.u32 %r_x01, [%rd_xp]; mov.b32 {%h_0, %h_1}, %r_x01; cvt.f32.f16 %f_x0, %h_0; cvt.f32.f16 %f_x1, %h_1;")
-                    self.emit_fast_sigmoid("%f_sg0", f0)
-                    self.emit_fast_sigmoid("%f_sg1", f1)
+                    self.emit(f"    mul.rn.f32 %f_u0, {f0}, %f_rsh; mul.rn.f32 %f_u1, {f1}, %f_rsh;")
+                    self.emit_fast_sigmoid("%f_sg0", "%f_u0")
+                    self.emit_fast_sigmoid("%f_sg1", "%f_u1")
                     self.emit("    mul.f32 %f_p0, %f_sg0, %f_x0; mul.f32 %f_p1, %f_sg1, %f_x1;")
                     self.emit("    shl.b32 %r_clo, %r_cl, 2; add.u32 %r_sp, %r_sro, %r_clo; st.shared.v2.f32 [%r_sp+32768], {%f_p0, %f_p1};")
                 self.emit(f"{l_sk}:")
@@ -929,6 +941,9 @@ class PTXBuilder:
             ".reqntid 256, 1, 1",
             "{",
         ], smem_bytes=2304)
+        l_sd = self.lbl("sd")
+        self.emit("    mov.u32 %r_bx, %ctaid.x; setp.ne.u32 %p_nb0, %r_bx, 0;")
+        self.emit(f"    @%p_nb0 bra {l_sd};")
         self.emit("    ld.param.u64 %rd_Ids, [p_TopkIds]; ld.param.u64 %rd_LR, [p_LocalRank]; ld.param.u64 %rd_Cnt, [p_Counts];")
         self.emit("    ld.param.u64 %rd_SR, [p_SortedRoute]; ld.param.u64 %rd_T64, [p_Tiles64]; ld.param.u64 %rd_T32, [p_Tiles32];")
         self.emit("    ld.param.u64 %rd_T16, [p_Tiles16]; ld.param.u64 %rd_TC, [p_TileCounts];")
@@ -1009,7 +1024,7 @@ class PTXBuilder:
 
         # 5. Deterministic scatter SortedRoute[base[e] + Counts[c,e] + LocalRank[r]] = r
         self.emit("    mov.u32 %r_c, 0;")
-        l_sl = self.lbl("sl"); l_sd = self.lbl("sd"); l_sk = self.lbl("ssk")
+        l_sl = self.lbl("sl"); l_sk = self.lbl("ssk")
         self.emit(f"{l_sl}: setp.ge.u32 %p_d, %r_c, %r_NC; @%p_d bra {l_sd};")
         self.emit("    shl.b32 %r_r, %r_c, 8; add.u32 %r_r, %r_r, %r_e;")
         self.emit("    mul.wide.u32 %rd_o, %r_r, 4; add.u64 %rd_p, %rd_Cnt, %rd_o; ld.global.ca.u32 %r_cv, [%rd_p];")
@@ -1043,9 +1058,9 @@ class PTXBuilder:
             ab = "a" if p < 2 else "b"
             emit_e2m1_lut_pair_hi(self, f"%r_w0_{p}", "%r_hiL0", "%r_hiH0")
             emit_e2m1_lut_pair_hi(self, f"%r_w1_{p}", "%r_hiL1", "%r_hiH1")
-            # Pair E4M3FN scales for the 2 slices of p (mul-free shl 7 -> scale / 256.0)
-            self.emit(f"    prmt.b32 %r_sp0, %r_s0{ab}_0, %r_s0{ab}_1, {psel};")
-            self.emit(f"    prmt.b32 %r_sp1, %r_s1{ab}_0, %r_s1{ab}_1, {psel};")
+            # Pair E4M3FN scales for the 2 slices of p (mask bit 7 so -0.0 cannot bleed on shl 7 -> scale / 256.0)
+            self.emit(f"    prmt.b32 %r_sp0, %r_s0{ab}_0, %r_s0{ab}_1, {psel}; and.b32 %r_sp0, %r_sp0, 0x7F7F7F7F;")
+            self.emit(f"    prmt.b32 %r_sp1, %r_s1{ab}_0, %r_s1{ab}_1, {psel}; and.b32 %r_sp1, %r_sp1, 0x7F7F7F7F;")
             for sub in (0, 1):
                 ks = 2 * p + sub
                 ssel = "0x4140" if sub == 0 else "0x4342"
@@ -1445,7 +1460,8 @@ class PTXBuilder:
                 self.emit("    fma.rn.f32 %f_dot, %f_qa, %f_ka, %f_dot;")
         self.emit_cta_sum_256("%f_dot", 0)
         self.emit("    mul.f32 %f_g, %f_dot, 0f3CB504F3; abs.f32 %f_ga, %f_g; max.f32 %f_ga, %f_ga, 0f358637BD; sqrt.approx.f32 %f_gsq, %f_ga;")
-        self.emit("    setp.lt.f32 %p_gn, %f_g, 0f00000000; neg.f32 %f_gsqn, %f_gsq; selp.f32 %f_g, %f_gsqn, %f_gsq, %p_gn;")
+        self.emit("    setp.eq.f32 %p_gz, %f_g, 0f00000000; setp.lt.f32 %p_gn, %f_g, 0f00000000; neg.f32 %f_gsqn, %f_gsq;")
+        self.emit("    selp.f32 %f_g, %f_gsqn, %f_gsq, %p_gn; selp.f32 %f_g, 0f00000000, %f_g, %p_gz;")
         self.emit_fast_sigmoid("%f_gate", "%f_g")
 
         self.emit("    mov.f32 %f_vs, 0f00000000;")

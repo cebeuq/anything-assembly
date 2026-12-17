@@ -28,8 +28,10 @@ BATCH_CUBIN = os.path.join(HERE, "kernels_batch_sm86.cubin")
 LIB_PATH = os.path.join(HERE, "libqwen4_engine.so")
 LIB_SPEC = os.path.join(HERE, "libqwen4_spec.so")
 
-DEFAULT_MAX_SEQ = 8712        # an 8,192-token prompt, 512 new tokens and 8 to spare
+SPEC_RESERVE = 8             # q4s_generate reserves space for speculative verification
+DEFAULT_MAX_SEQ = 8192 + 512 + SPEC_RESERVE
 EOS_IDS = (248044, 248046)    # <|endoftext|>, <|im_end|>
+VOCAB_SIZE = 248320
 
 
 # ---------------------------------------------------------------- tokenizer and prompts
@@ -116,11 +118,12 @@ def arena_args(manifest):
     return (ctypes.c_char_p * len(names))(*names), (ctypes.c_uint64 * len(offs))(*offs), len(names)
 
 
-def check_room(prompt_len, max_new, max_seq):
-    """The engine keeps max_seq positions and does not check every path itself."""
-    if prompt_len < 1 or max_new < 1 or prompt_len + max_new >= max_seq:
-        raise ValueError(f"prompt of {prompt_len} tokens + {max_new} new does not fit max_seq={max_seq} "
-                         "(at least 1 of each, and the sum has to stay below max_seq)")
+def check_room(prompt_len, max_new, max_seq, mode=0):
+    """Check the same capacity bound as q4s_generate, including the speculative reserve."""
+    reserve = SPEC_RESERVE if mode != 0 else 0
+    if prompt_len < 1 or max_new < 1 or prompt_len + max_new + reserve > max_seq:
+        raise ValueError(f"need a positive prompt and generation length with {prompt_len} prompt + "
+                         f"{max_new} new + {reserve} reserved <= max_seq={max_seq}")
 
 
 def int32s(ids):
@@ -222,7 +225,7 @@ class SpecEngine:
 
     def generate(self, prompt_ids, max_new=256, mode=0, max_k=6, enable_lookup=1, mtp_vocab_nt=31040):
         """Greedy. Returns (token ids, SpecStats); the first id comes from the prefill, not from a decode step."""
-        check_room(len(prompt_ids), max_new, self.max_seq)
+        check_room(len(prompt_ids), max_new, self.max_seq, mode)
         out, st = (ctypes.c_int32 * max_new)(), SpecStats()
         n = self.lib.q4s_generate(self.ptr, int32s(prompt_ids), len(prompt_ids), max_new, mode, max_k, enable_lookup,
                                   mtp_vocab_nt, out, ctypes.byref(st))

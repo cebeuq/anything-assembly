@@ -1,4 +1,4 @@
-"""Direct raw ELF64 .cubin arch detector, 23-bit Ampere/Ada control-code decoder & HMMA/IMMA scheduler."""
+"""Direct raw ELF64 .cubin arch detector, 21-bit Ampere/Ada control-code decoder & HMMA/IMMA scheduler."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ def detect_cubin_arch(cubin_bytes: bytes) -> dict[str, Any]:
       - CUDA ELF ABI <= 7 (SM 70..90): sm_num = e_flags & 0xFF; arch-specific 'a' = bool(e_flags & 0x800).
       - CUDA ELF ABI >= 8 (Blackwell SM 100/120+): sm_num = (e_flags >> 8) & 0xFF; 'a' = bool(e_flags & 0x08).
 
-    Ampere (SM80/SM86) and Ada Lovelace (SM89) share the verified 23-bit control-word layout
+    Ampere (SM80/SM86) and Ada Lovelace (SM89) share the verified 21-bit control-word layout
     at bits [41:61] of hi64. Hopper (SM90) and Blackwell (SM100/SM120) are flagged so binary
     schedule patching never corrupts an unverified control-word layout.
     """
@@ -62,7 +62,7 @@ def detect_cubin_arch(cubin_bytes: bytes) -> dict[str, Any]:
 
 
 def decode_ampere_ctrl(hi64: int) -> dict[str, int]:
-    """Decode Ampere/Ada (SM80/SM86/SM89) 23-bit scheduling control word from hi64 of a 128-bit SASS word."""
+    """Decode Ampere/Ada (SM80/SM86/SM89) 21-bit scheduling control word from hi64 of a 128-bit SASS word."""
     return {
         "stall": (hi64 >> 41) & 0xF,
         "yield": (hi64 >> 45) & 0x1,
@@ -153,7 +153,9 @@ def disassemble_cubin_kernels(cubin_path: Path) -> dict[str, list[dict[str, Any]
             toks = asm.split()
             op = toks[1] if (toks and toks[0].startswith("@")) else (toks[0] if toks else "UNK")
             op_fam = op.split(".")[0]
-            regs = [int(r) for r in re.findall(r"\bR(\d+)\b", asm)]
+            operands = asm.split(op, 1)[1].strip().split(",")
+            regs = [int(m[1]) if (m := re.fullmatch(r"R(\d+)(?:\.reuse)?", arg.strip())) else None
+                    for arg in operands]
             kernels[cur_sec].append({
                 "pc": pc, "idx": pc // 16, "asm": asm, "op": op, "fam": op_fam,
                 "lo": lo, "hi": hi, "ctrl": decode_ampere_ctrl(hi), "regs": regs,
@@ -199,13 +201,13 @@ def patch_cubin_hmma_schedule(
     target_substrs: tuple[str, ...] = ("gemm", "flash_attn", "moe_", "gdn_", "qsa_", "hc_", "pf_"),
     force_unverified_arch: bool = False,
 ) -> tuple[bytes, int]:
-    """Patch Ampere/Ada 23-bit scheduling control words in-place inside ELF .text.* sections."""
+    """Patch Ampere/Ada 21-bit scheduling control words in-place inside ELF .text.* sections."""
     arch_info = detect_cubin_arch(orig_bytes)
     if arch_info["sm_num"] is None:
         raise ValueError("Unknown SM architecture cannot be patched")
     if not arch_info["ctrl_word_patchable"] and not force_unverified_arch:
         raise ValueError(
-            f"Refusing to apply Ampere/Ada 23-bit control-word patch to {arch_info['arch']} cubin "
+            f"Refusing to apply Ampere/Ada 21-bit control-word patch to {arch_info['arch']} cubin "
             f"(format={arch_info['ctrl_word_format']}); verify encoding via nvdisasm first or pass force_unverified_arch=True."
         )
     out = bytearray(orig_bytes)
@@ -240,19 +242,21 @@ def patch_cubin_hmma_schedule(
                     # Conservatively model four-register ranges including A, B and C.
                     regs, following = ins["regs"], insns[k + 1]["regs"]
                     if (len(regs) >= 3 and len(following) >= 3
-                            and all(abs(regs[0] - r) >= 4 for r in following)
+                            and regs[0] is not None and all(r is not None and abs(regs[0] - r) >= 4 for r in following)
                             and ctrl["wr_bar"] == ctrl["rd_bar"] == 7 and not ctrl["wait"]):
                         hi_new = encode_ampere_ctrl(hi_cur, stall=st, yld=1)
-            elif policy == "hmma_reuse_rb":
-                if pair:
-                    if len(ins["regs"]) >= 3 and len(insns[k + 1]["regs"]) >= 3:
-                        new_r = ctrl["reuse"]
-                        if ins["regs"][1] == insns[k + 1]["regs"][1]:
-                            new_r |= 0x1
-                        if ins["regs"][2] == insns[k + 1]["regs"][2]:
-                            new_r |= 0x2
-                        if new_r != ctrl["reuse"]:
-                            hi_new = encode_ampere_ctrl(hi_cur, reuse=new_r)
+            elif policy == "hmma_reuse_rb" and pair:
+                following = insns[k + 1]
+                regs, nxt = ins["regs"], following["regs"]
+                if (any(i.get("asm", "").lstrip().startswith("@") for i in (ins, following))
+                        or min(len(regs), len(nxt)) < 3 or any(type(r) is not int for r in regs[:3] + nxt[:3])
+                        or any(abs(regs[0] - src) < 4 for src in regs[1:3])):
+                    continue
+                reuse = ctrl["reuse"]
+                for pos in (1, 2):
+                    if regs[pos] == nxt[pos]:
+                        reuse |= 1 << (pos - 1)
+                hi_new = encode_ampere_ctrl(hi_cur, reuse=reuse)
 
             if hi_new != hi_cur:
                 out[hi_off : hi_off + 8] = hi_new.to_bytes(8, "little")

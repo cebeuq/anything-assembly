@@ -92,6 +92,13 @@ _PROPERTIES = re.compile(r"Function properties for '?([\w$.]+)'?")
 _SPILL = re.compile(r"(\d+) bytes spill stores, (\d+) bytes spill loads")
 _REGS = re.compile(r"Used (\d+) registers")
 _SMEM = re.compile(r"(\d+) bytes smem")
+_ENTRY = re.compile(r"\.visible\s+\.entry\s+([\w$.%]+)")
+_SPILL_WARNING = re.compile(r"warning\b.*\bspill\w*\b", re.IGNORECASE)
+
+
+def visible_entries(source):
+    source = re.sub(r"//[^\n]*|/\*.*?\*/", " ", source, flags=re.S)
+    return set(_ENTRY.findall(source))
 
 
 def parse_ptxas(log):
@@ -113,7 +120,7 @@ def parse_ptxas(log):
     return kernels
 
 
-def assemble(ptxas, ptx_name):
+def assemble(ptxas, ptx_name, check_zero_spills=False):
     """Assemble one PTX file. Returns a dict with ok, kernels, seconds, error."""
     ptx = HERE / ptx_name
     cubin = ptx.with_suffix(".cubin")
@@ -122,15 +129,25 @@ def assemble(ptxas, ptx_name):
         return {"ok": False, "error": f"{ptx_name} does not exist"}
     t0 = time.perf_counter()
     try:
+        expected = visible_entries(ptx.read_text())
         r = subprocess.run([ptxas, f"-arch={ARCH}", "-O3", "-v", "-warn-spills", str(ptx), "-o", str(tmp)],
                            capture_output=True, text=True)
-        log = r.stdout + r.stderr
+        log = r.stdout + "\n" + r.stderr
         if r.returncode != 0:
             return {"ok": False, "error": f"ptxas failed on {ptx_name} (exit code {r.returncode}):\n{log.strip()}"}
         kernels = parse_ptxas(log)
+        missing = sorted(expected - kernels.keys())
+        if not expected or missing:
+            return {"ok": False, "error": f"{ptx_name}: missing ptxas entries: {', '.join(missing) or 'no visible entries'}"}
         unread = [k for k, v in kernels.items() if v["registers"] is None or v["spill_store_bytes"] is None]
         if not kernels or unread:
             return {"ok": False, "error": f"cannot read ptxas's register or spill report for {ptx_name}: {unread or 'no kernels'}"}
+        if check_zero_spills:
+            spills = spilling(kernels)
+            warnings = [line.strip() for line in log.splitlines() if _SPILL_WARNING.search(line)]
+            if spills or warnings:
+                why = f"{', '.join(spills)} spill registers" if spills else "\n".join(warnings)
+                return {"ok": False, "error": f"{ptx_name}: {why}", "kernels": kernels, "spill_warnings": warnings}
         os.replace(tmp, cubin)
     finally:
         tmp.unlink(missing_ok=True)
@@ -182,7 +199,7 @@ def compile_engine():
     cxx = shutil.which(os.environ.get("CXX") or "g++")
     if cxx is None:
         return {"ok": False, "error": "no C++ compiler: install g++ or set CXX"}
-    cmd = [cxx, "-O3", "-std=c++17", "-shared", "-fPIC", "-Wall", "-Wno-unused-result"]
+    cmd = [cxx, "-O3", "-std=c++17", "-shared", "-fPIC", "-pthread", "-Wall", "-Wno-unused-result"]
     cmd += [f"-I{d / 'include'}" for d in cuda_dirs() if (d / "include" / "cuda.h").is_file()][:1]
     cmd += [str(src), "-o", str(tmp)]
     # libcuda.so comes with the driver; the toolkit has a stub to link against on hosts without one
@@ -238,7 +255,7 @@ def main(argv=None):
             if ptxas is None:
                 fail("ptxas not found: install the CUDA toolkit or the nvidia-cuda-nvcc-cu12 wheel, or set AASM_PTXAS_BIN. No cubin was built.")
                 todo = []
-            for ptx, res in zip(todo, pool.map(lambda p: assemble(ptxas, p), todo)):
+            for ptx, res in zip(todo, pool.map(lambda p: assemble(ptxas, p, args.check_zero_spills), todo)):
                 report["cubins"][ptx] = res
                 if not res["ok"]:
                     fail(res["error"])
@@ -249,8 +266,6 @@ def main(argv=None):
                       f"{len(spills)} spilling", flush=True)
                 for k, v in spills.items():
                     print(f"  SPILL {k}: {v['spill_store_bytes']} bytes stored, {v['spill_load_bytes']} bytes loaded, {v['registers']} registers")
-                if spills and args.check_zero_spills:
-                    fail(f"{res['cubin']}: {', '.join(spills)} spill registers")
                 prof = res["profile"] = profile_summary(HERE / res["cubin"])
                 if prof is None:
                     print("  no SASS profile: anything_assembly and the aasm command are not installed")

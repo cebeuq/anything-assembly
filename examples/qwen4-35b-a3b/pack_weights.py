@@ -38,7 +38,7 @@ Formats:
      - hi4_packed: [N/8, K/128, 32 lanes, 4 uint32] (SAME bit packing as W4_GPTQ!)
      - lo4_packed: [N/8, K/128, 32 lanes, 4 uint32]
      - S_packed:   [N/8, K/128, 8 rows] uint16 BF16
-     - r_l2:       [N] float32 = ||((lo4 - 7.5) * s)||_2 per row (for 100% exact Cauchy-Schwarz screen!)
+     - r_l2:       [N] float32 = ||((lo4 - 7.5) * s)||_2 per row (low-nibble residual only)
 
 Usage:
     python pack_weights.py                  # self-test, then pack the arena and its manifest
@@ -54,7 +54,9 @@ import hashlib
 import json
 import math
 import os
+import tempfile
 import time
+from pathlib import Path
 
 import safetensors
 import torch
@@ -283,8 +285,7 @@ def test_nvfp4():
 
 
 def test_lm_split():
-    """The LM head's 4+4 split is exact, and rl2 bounds what the hi4 screen leaves out (the screen must never drop
-    the best row: lm_head_rescore_scan82_m1 and _scan_b keep a row while approx + rl2 * |x| >= tau - 0.002)."""
+    """Check the lossless split and low-nibble bound. This does not bound FP16 accumulation error."""
     N, K = 64, 2048
     q = torch.randint(-128, 128, (N, K), dtype=torch.int8, device=DEVICE)
     q[0], q[1], q[2, :], q[3, ::2] = 127, -128, 0, -127
@@ -312,7 +313,6 @@ def test_lm_split():
 
 def test_ple_scale():
     """ple.scale goes through ArenaWriter as one finite positive float32, readable from the manifest alone."""
-    import tempfile
     with tempfile.TemporaryDirectory(prefix="qwen4_pack_") as d:
         path = os.path.join(d, "arena.bin")
         aw = ArenaWriter(path)
@@ -352,7 +352,8 @@ def check_ple_scale(t):
 def read_ple_scale(arena_path, manifest):
     """ple.scale as the engine will read it: one float32 at the offset the manifest gives."""
     e = manifest["entries"]["ple.scale"]
-    assert e["nbytes"] == 4 and e["dtype"] == "float32", e
+    if e["nbytes"] != 4 or e["dtype"] != "float32":
+        raise ValueError(f"invalid ple.scale layout: {e}")
     with open(arena_path, "rb") as f:
         f.seek(e["offset"])
         return check_ple_scale(torch.frombuffer(bytearray(f.read(4)), dtype=torch.float32)).item()
@@ -384,11 +385,34 @@ def hash_model():
     return out
 
 
-def write_manifest(meta):
-    tmp = OUT_META + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(meta, f)
-    os.replace(tmp, OUT_META)
+def write_manifest(meta, *, arena_tmp=None):
+    """Stage both files before publishing either. Retain the current inode until both renames succeed."""
+    tmp = Path(f"{OUT_META}.tmp")
+    f = tmp.open("x")
+    try:
+        with f:
+            json.dump(meta, f, allow_nan=False)
+            f.flush()
+            os.fsync(f.fileno())
+        if arena_tmp is None:
+            os.replace(tmp, OUT_META)
+            return
+        with tempfile.TemporaryDirectory(dir=Path(OUT_BIN).parent) as d:
+            current = Path(d) / "arena"
+            if os.path.lexists(OUT_BIN):
+                os.link(OUT_BIN, current, follow_symlinks=False)  # no second copy of the weights
+            try:
+                os.replace(arena_tmp, OUT_BIN)
+                os.replace(tmp, OUT_META)
+            except BaseException:
+                if tmp.exists() and not os.path.exists(arena_tmp):
+                    if os.path.lexists(current):
+                        os.replace(current, OUT_BIN)
+                    else:
+                        os.replace(OUT_BIN, arena_tmp)
+                raise
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def check_hashes():
@@ -432,12 +456,14 @@ def record_hashes():
 
 class ArenaWriter:
     def __init__(self, path):
-        self.f = open(path, "wb")
+        self.f = open(path, "xb")
         self.offset = 0
         self.entries = {}
         self.sha256 = hashlib.sha256()
 
     def add(self, name: str, tensor: torch.Tensor):
+        if name in self.entries:
+            raise ValueError(f"duplicate arena entry {name}")
         t = tensor.detach().cpu().contiguous()
         # Align to 256 bytes for optimal GPU memory alignment
         pad = (256 - (self.offset % 256)) % 256
@@ -462,10 +488,44 @@ class ArenaWriter:
         self.f.close()
 
 
+def verify_arena(path, aw):
+    """Validate the staged bytes against the writer's layout and incremental digest."""
+    end = 0
+    for name, e in aw.entries.items():
+        size = math.prod(e["shape"]) * getattr(torch, e["dtype"]).itemsize
+        if e["offset"] != (end + 255) // 256 * 256 or e["nbytes"] != size or size <= 0:
+            raise ValueError(f"invalid arena layout at {name}: {e}")
+        end = e["offset"] + size
+    if not end == aw.offset == os.path.getsize(path) == ARENA_BYTES:
+        raise ValueError(f"arena size or layout mismatch, expected {ARENA_BYTES:,} bytes for format {FORMAT_VERSION}")
+    meta = {"format_version": FORMAT_VERSION, "total_bytes": end, "entries": aw.entries,
+            "arena_sha256": aw.sha256.hexdigest()}
+    print(f"ple.scale = {read_ple_scale(path, meta)!r}")
+    if sha256_file(path) != meta["arena_sha256"]:
+        raise ValueError("staged arena SHA-256 mismatch")
+    return meta
+
+
 def pack():
     t0 = time.time()
     self_test()
+    tmp = Path(f"{OUT_BIN}.tmp")
+    aw = ArenaWriter(tmp)
+    try:
+        with aw.f:
+            pack_tensors(aw, t0)
+            aw.f.flush()
+            os.fsync(aw.f.fileno())
+        meta = verify_arena(tmp, aw)
+        print(f"Hashing the checkpoint ({time.time()-t0:.1f}s)...")
+        meta["model_sha256"] = hash_model()
+        write_manifest(meta, arena_tmp=tmp)
+    finally:
+        tmp.unlink(missing_ok=True)
+    print(f"DONE packing arena: {aw.offset/1e9:.3f} GB ({aw.offset/1024**3:.3f} GiB), {len(aw.entries)} tensors in {time.time()-t0:.1f}s!")
 
+
+def pack_tensors(aw, t0):
     idx = json.load(open(f"{MODEL_DIR}/model.safetensors.index.json"))
     wm = idx["weight_map"]
     shards = {}
@@ -479,8 +539,6 @@ def pack():
 
     def get(k):
         return shards[wm[k]].get_tensor(k)
-
-    aw = ArenaWriter(OUT_BIN)
 
     # 1. Embed tokens (NVFP4 row-major as-is: [248320, 1024] u8 + [248320, 128] u8 + s2 f32)
     aw.add("embed.w", get("model.language_model.embed_tokens.weight"))
@@ -734,17 +792,6 @@ def pack():
         qd, sd = quant_bf16_to_w8_g128(df_sf.get_tensor(f"{dp}.mlp.down_proj.weight").to(DEVICE))
         Wd, Sd = pack_w8_g128_mma(qd, sd)
         aw.add(f"{op}.d_w", Wd); aw.add(f"{op}.d_s", Sd)
-
-    aw.close()
-    if aw.offset != ARENA_BYTES:
-        raise SystemExit(f"the arena has {aw.offset:,} B, format {FORMAT_VERSION} has {ARENA_BYTES:,}: wrong checkpoint, or a "
-                         "changed layout that needs a new FORMAT_VERSION. No manifest written.")
-    meta = {"total_bytes": aw.offset, "entries": aw.entries}
-    print(f"ple.scale = {read_ple_scale(OUT_BIN, meta)!r}")
-    print(f"Hashing the checkpoint ({time.time()-t0:.1f}s)...")
-    meta.update(format_version=FORMAT_VERSION, arena_sha256=aw.sha256.hexdigest(), model_sha256=hash_model())
-    write_manifest(meta)
-    print(f"DONE packing arena: {aw.offset/1e9:.3f} GB ({aw.offset/1024**3:.3f} GiB), {len(aw.entries)} tensors in {time.time()-t0:.1f}s!")
 
 
 def main():

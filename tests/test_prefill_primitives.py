@@ -12,6 +12,7 @@ import sys
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 from anything_assembly.contracts import Contract, scalar_value
 from anything_assembly.primitives import prefill as pf
@@ -497,6 +498,27 @@ class PrefillTests(unittest.TestCase):
             self.assertNotIn("mma.sync", solve)
             self.assertEqual(carry.count("mma.sync"), (3 + math.ceil(s.dk / s.chunk)) * {"fp32": 0, "tc": 1, "tc_split": 4}[mode])
             self.assertNotIn("atom.", b.ptx[0])
+
+    def test_quant_store_loop_covers_k_padding(self):
+        for k in (33, 63, 127, 129, 145, 257):
+            code = pf.emit_dynamic_quant_s8(1, k, dtype="f16", group=0).ptx[0]
+            bounds = re.findall(r"setp.lt.u32 %\w+, %\w+, (\d+);\s+@%\w+ bra pass_", code)
+            self.assertEqual(list(map(int, bounds)), [k, math.ceil(k / 32) * 32])
+
+    def test_sass_reuse_keeps_register_positions_and_rejects_hazards(self):
+        data = bytearray(96)
+        data[:6], data[48] = b"\x7fELF\x02\x01", 86
+        sec = ".text.pf_test"
+        for prefix, a, b, expected in (("", "R12", "R16", 3), ("", "RZ", "R16", 0), ("", "R12", "UR4", 0),
+                                       ("@!P0 ", "R12", "R16", 0), ("", "R5", "R16", 0), ("", "R12", "R8", 0)):
+            text = (f".section {sec},x\n/*0000*/ {prefix}HMMA.16816 R8, {a}, {b}, RZ; /* 0x0 */\n"
+                    f"/*0010*/ HMMA.16816 R20, {a}, {b}, RZ; /* 0x0 */\n")
+            with mock.patch.object(sass.subprocess, "run", return_value=mock.Mock(stdout=text)):
+                kernels = sass.disassemble_cubin_kernels(Path("fixture"))
+            self.assertEqual(len(kernels[sec][0]["regs"]), 4)
+            patched, count = sass.patch_cubin_hmma_schedule(data, {sec: (64, 32)}, kernels, "hmma_reuse_rb")
+            self.assertEqual(count, int(bool(expected)))
+            self.assertEqual(sass.decode_ampere_ctrl(int.from_bytes(patched[72:80], "little"))["reuse"], expected)
 
     def test_sass_imma_and_arch0(self):
         data = bytearray(96)

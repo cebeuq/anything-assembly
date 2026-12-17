@@ -122,7 +122,8 @@ def _row_transform(module, name, src, dst, scales, m, k, dtype, group, shift=Fal
             q = e.op("min.s32", 127, e.op("max.s32", -127, q))
             e.store(dst_row, c, q, "u8", e.test("lt", c, padded))
         e.op("add.u32", j, threads, dst=j)
-        e.emit(f"@{e.test('lt', j, width)} bra {label};")
+        loop_end = ceildiv(width, 32) * 32 if i and not shift else width
+        e.emit(f"@{e.test('lt', j, loop_end)} bra {label};")
         if i:
             break
         mx = e.reduce(maximum, "max")

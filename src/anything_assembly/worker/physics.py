@@ -17,11 +17,13 @@ and nothing is claimed about it.
 from __future__ import annotations
 
 import contextvars
+import ctypes
 import functools
 import glob
 import hashlib
 import importlib.metadata
 import json
+import math
 import os
 import re
 import shutil
@@ -34,9 +36,9 @@ from pathlib import Path
 from typing import Any, Iterator
 
 # Per-GPU probe results ({"measured": {...}, "l2_bytes": ...}), filled by probe_gpu().
-HW_PROFILES: dict[int, dict[str, Any]] = {}
+HW_PROFILES: dict[str, dict[str, Any]] = {}
 _GPU_LOCKS_GUARD = threading.Lock()
-GPU_LOCKS: dict[int, threading.Lock] = {}
+GPU_LOCKS: dict[str, threading.RLock] = {}
 QUARANTINED_GPUS: set[int] = set()
 
 # Optional allow-list of GPU indices this worker may use, e.g. "0,2".
@@ -77,7 +79,7 @@ def use_host(host: Any) -> Iterator[Any]:
         _HOST.reset(token)
 
 
-def _profiles() -> dict[int, dict[str, Any]]:
+def _profiles() -> dict[str, dict[str, Any]]:
     host = _HOST.get()
     return host.hw_profiles if host is not None else HW_PROFILES
 
@@ -113,13 +115,10 @@ def parse_last_json(stdout: str) -> dict[str, Any]:
     return {"ok": False, "raw_stdout": stdout[-500:]}
 
 
-def get_gpu_lock(dev_idx: int) -> threading.Lock:
+def get_gpu_lock(dev_idx: int) -> threading.RLock:
+    key = smi_target(dev_idx) or f"unmapped:{dev_idx}"
     with _GPU_LOCKS_GUARD:
-        lock = GPU_LOCKS.get(dev_idx)
-        if lock is None:
-            lock = threading.Lock()
-            GPU_LOCKS[dev_idx] = lock
-        return lock
+        return GPU_LOCKS.setdefault(key, threading.RLock())
 
 
 # ---- locating tools and the runner -------------------------------------------------------
@@ -222,6 +221,7 @@ def _resolve_probes_ptx(run_bin: Path | None = None) -> Path | None:
     for cand in (
         rb.parent / "probes.ptx",
         rb.parent / "runner" / "probes.ptx",
+        Path(__file__).resolve().parents[1] / "runner" / "probes.ptx",
         Path(__file__).resolve().parents[3] / "runner" / "probes.ptx",
         Path("/opt/aasm/runner/probes.ptx"),
     ):
@@ -242,19 +242,12 @@ def _ptx_version_for_arch(arch: str) -> str:
 def detect_device_arch(dev_idx: int | None = None) -> str:
     """Detect the SM target (e.g. sm_86, sm_89, sm_90, sm_100, sm_120) for a live GPU."""
     env_arch = os.environ.get("AASM_CUDA_ARCH")
-    gpus = discover_gpus(timeout=5.0)
-    if gpus:
-        target_gpu = gpus[0]
-        if dev_idx is not None:
-            for g in gpus:
-                if g["index"] == dev_idx:
-                    target_gpu = g
-                    break
-        cc = str(target_gpu.get("compute_cap") or "").strip()
-        if "." in cc:
-            maj, min_s = cc.split(".", 1)
-            if maj.isdigit() and min_s.isdigit():
-                return f"sm_{int(maj)}{int(min_s)}"
+    target = smi_target(dev_idx if dev_idx is not None else resolve_default_device())
+    for gpu in discover_gpus(timeout=5.0):
+        if target and _uuid(gpu["uuid"]) == target:
+            cc = str(gpu.get("compute_cap") or "").strip()
+            if re.fullmatch(r"[0-9]+[.][0-9]+", cc):
+                return "sm_" + cc.replace(".", "")
     return env_arch or "sm_86"
 
 
@@ -324,7 +317,7 @@ DONE_FP8:
 """
 
 
-def _compile_probes(probes_ptx: Path, arch: str, ptxas: str) -> Path | None:
+def _compile_probes(probes_ptx: Path, arch: str, ptxas: str) -> Path:
     """Assemble ``probes.ptx`` for ``arch``. The file name carries the hash of the exact source, so an edited
     ``probes.ptx`` can never be answered with an older cubin."""
     src = probes_ptx.read_text(encoding="utf-8")
@@ -338,28 +331,30 @@ def _compile_probes(probes_ptx: Path, arch: str, ptxas: str) -> Path | None:
     with tempfile.TemporaryDirectory(dir=cache, prefix="probes_") as td:  # same filesystem, so the rename is atomic
         ptx, built = Path(td) / "probes.ptx", Path(td) / "probes.cubin"
         ptx.write_text(src, encoding="utf-8")
-        rc, _, _, _ = run_cmd([ptxas, f"-arch={arch}", "-O3", str(ptx), "-o", str(built)], timeout=30.0)
+        rc, out, err, _ = run_cmd([ptxas, f"-arch={arch}", "-O3", str(ptx), "-o", str(built)], timeout=30.0)
         if rc != 0 or not built.exists():
-            return None
+            raise RuntimeError(f"probe_assembly_failed: {(err or out)[-500:]}")
         os.replace(built, cubin)
     return cubin
 
 
 def _resolve_probes_cubin(run_bin: Path | None = None, dev_idx: int | None = None) -> Path:
-    """``AASM_PROBES_CUBIN``, else a cubin of the current ``probes.ptx``, else (no ptxas) a prebuilt one."""
+    """``AASM_PROBES_CUBIN``, else a cubin of the current ``probes.ptx``, else (no source) a prebuilt one."""
     host = _HOST.get()
     if host is not None:
         return Path(host.probes_cubin)
     env_val = os.environ.get("AASM_PROBES_CUBIN")
-    if env_val and Path(env_val).exists():
+    if env_val:
+        if not Path(env_val).is_file():
+            raise FileNotFoundError(env_val)
         return Path(env_val)
     arch = detect_device_arch(dev_idx)
     rb = run_bin or _resolve_run_bin()
     probes_ptx, ptxas = _resolve_probes_ptx(rb), find_tool("ptxas")
-    if probes_ptx is not None and ptxas:
-        built = _compile_probes(probes_ptx, arch, ptxas)
-        if built is not None:
-            return built
+    if probes_ptx is not None:
+        if not ptxas:
+            raise RuntimeError("probe_assembly_failed: ptxas unavailable")
+        return _compile_probes(probes_ptx, arch, ptxas)
     for cand in (rb.parent / f"probes_{arch}.cubin", Path(f"/opt/aasm/probes_{arch}.cubin")):
         if cand.exists():
             return cand
@@ -435,9 +430,10 @@ def discover_gpus(timeout: float = 5.0) -> list[dict[str, Any]]:
             "memory_mb": mem_mb,
         })
     allowed = allowed_devices()
-    if allowed is not None:
-        gpus = [g for g in gpus if g["index"] in allowed]
-    return gpus
+    # Apply the worker allow-list to CUDA ordinals, even under CUDA_VISIBLE_DEVICES.
+    by_uuid = {_uuid(g["uuid"]): g for g in gpus}
+    mapped = [(idx, smi_target(idx)) for idx in range(len(gpus)) if allowed is None or idx in allowed]
+    return [dict(by_uuid[target], index=idx) for idx, target in mapped if target and target in by_uuid]
 
 
 def discover_gpu_indices(exclude_quarantined: bool = False) -> list[int]:
@@ -480,14 +476,15 @@ def gpu_identity(dev_idx: int) -> dict[str, Any]:
         return ident
     for line in out.strip().splitlines():
         parts = [p.strip() for p in line.split(",")]
-        if len(parts) >= 4 and target in (parts[0], parts[1].lower().replace("gpu-", "GPU-", 1)):
-            ident.update(uuid=parts[1], name=parts[2], driver=parts[3], compute_cap=parts[4] if len(parts) > 4 else None)
+        if len(parts) >= 4 and target and target == _uuid(parts[1]):
+            ident.update(uuid=target, name=parts[2], driver=parts[3], compute_cap=parts[4] if len(parts) > 4 else None)
     return ident
 
 
 def _num(text: str) -> float | None:
     try:
-        return float(text.split()[0])
+        value = float(text.split()[0])
+        return value if math.isfinite(value) else None
     except (ValueError, IndexError):
         return None
 
@@ -510,22 +507,46 @@ TELEMETRY_FIELDS: dict[str, tuple[str, ...]] = {
 }
 EVENT_BITS = {"power_capped": 0x4, "hw_slowdown": 0x8, "sw_thermal": 0x20, "hw_thermal": 0x40, "power_brake": 0x80}
 POWER_TOLERANCE_W = 0.5
-REPROBE_POWER_DELTA_W = 2.0  # a probe made at a limit further away than this says nothing about the card now
+MAX_SAMPLE_GAP_S = 0.1  # five nominal 20 ms sampling periods
 MAX_SOAK_MS = 60_000
 _BAD_FIELD = re.compile(r'Field "([^"]+)" is not a valid field')
 _FIELD_CACHE: dict[str, dict[str, str]] = {}
 
 
-def smi_target(dev_idx: int) -> str:
-    """How to name this CUDA device to nvidia-smi: by the UUID the runner reported, else by index.
+def _uuid(value: Any) -> str:
+    raw = str(value).lower().removeprefix("gpu-").replace("-", "")
+    if not re.fullmatch("[0-9a-f]{32}", raw) or not int(raw, 16):
+        return ""
+    return f"GPU-{raw[:8]}-{raw[8:12]}-{raw[12:16]}-{raw[16:20]}-{raw[20:]}"
 
-    CUDA may order GPUs by speed and nvidia-smi orders them by PCI address, so the same
-    number can mean two different cards.
-    """
-    raw = str((_profiles().get(dev_idx) or {}).get("uuid") or "").lower()
-    if re.fullmatch(r"[0-9a-f]{32}", raw):
-        return f"GPU-{raw[:8]}-{raw[8:12]}-{raw[12:16]}-{raw[16:20]}-{raw[20:]}"
-    return str(dev_idx)
+
+@functools.lru_cache(maxsize=1)
+def _cuda_driver() -> Any:
+    lib = ctypes.CDLL("libcuda.so.1")
+    if lib.cuInit(0):
+        raise OSError("cuInit failed")
+    return lib
+
+
+def cuda_uuid(dev_idx: int) -> str | None:
+    """Resolve a CUDA ordinal without probing, sampling or assuming PCI order."""
+    host = _HOST.get()
+    if host is not None:
+        resolve = getattr(host, "cuda_uuid", None)
+        return resolve(dev_idx) if resolve else None
+    try:
+        lib = _cuda_driver()
+        dev, raw = ctypes.c_int(), ctypes.create_string_buffer(16)
+        if lib.cuDeviceGet(ctypes.byref(dev), dev_idx) or lib.cuDeviceGetUuid_v2(ctypes.byref(raw), dev):
+            return None
+        return raw.raw.hex()
+    except (OSError, AttributeError):
+        return None
+
+
+def smi_target(dev_idx: int) -> str:
+    """An unresolved CUDA device has no safe nvidia-smi target."""
+    return _uuid(cuda_uuid(dev_idx))
 
 
 def _smi_query(target: str, fields: list[str]) -> list[str]:
@@ -534,6 +555,8 @@ def _smi_query(target: str, fields: list[str]) -> list[str]:
 
 def telemetry_fields(target: str) -> dict[str, str]:
     """The field names this driver accepts: ask, and replace or drop each one it rejects."""
+    if not target:
+        return {}
     cached = _FIELD_CACHE.get(target) if _HOST.get() is None else None
     if cached:
         return cached
@@ -578,30 +601,92 @@ def capture_telemetry(dev_idx: int) -> dict[str, Any]:
     return snap
 
 
-def check_power_limit(snap: dict[str, Any], required_w: float) -> str | None:
-    """None if the enforced limit is at or below ``required_w``. An unreadable limit is a refusal."""
-    enforced = snap.get("enforced_power_limit_w")
-    if enforced is None:
+def positive(value: Any) -> bool:
+    return type(value) in (int, float) and 0 < value < math.inf
+
+
+def check_power_limit(snap: dict[str, Any], required_w: float | None) -> str | None:
+    """Check one enforced limit. Power draw is a separate, optional sensor."""
+    enforced = snap.get("enforced_power_limit_w") if isinstance(snap, dict) else None
+    if not positive(enforced) or (required_w is not None and not positive(required_w)):
         return "power_limit_unreadable"
-    return "power_limit_above_required" if enforced > required_w + POWER_TOLERANCE_W else None
+    if required_w is not None and enforced > required_w + POWER_TOLERANCE_W:
+        return "power_limit_above_required"
+    return None
+
+
+def cap_evidence(before: dict[str, Any], after: dict[str, Any], rows: list[tuple[float, dict[str, Any]]],
+                 required_w: float | None, begin: float, end: float,
+                 window: tuple[float, float] | None = None) -> dict[str, Any]:
+    """Require a sampled interval bracketing the runner, with no blind spots."""
+    result: dict[str, Any] = {"coverage_verified": False, "samples": len(rows), "begin_unix": begin, "end_unix": end}
+    snapshots = [before, *(snap for _, snap in rows), after]
+    for snap in snapshots:
+        error = check_power_limit(snap, required_w)
+        if error:
+            return {**result, "error": "power_limit_raised_during_run" if error == "power_limit_above_required" else error}
+    seen = [snap["enforced_power_limit_w"] for snap in snapshots]
+    result.update(enforced_w=seen[0], enforced_min_w=min(seen), enforced_max_w=max(seen))
+    times = [stamp for stamp, _ in rows]
+    if (len(times) < 2 or not all(positive(t) for t in (begin, end, *times))
+            or not times[0] <= begin < end <= times[-1]):
+        return {**result, "error": "power_limit_coverage_missing"}
+    start, finish = window or (begin, end)
+    inside = sum(start <= t <= finish for t in times)
+    if not inside or not begin <= start < finish <= end:
+        return {**result, "error": "power_limit_coverage_missing"}
+    result["inside_samples"] = inside
+    gaps = [b - a for a, b in zip(times, times[1:])]
+    result.update(max_gap_ms=round(1000 * max(gaps), 3), first_unix=times[0], last_unix=times[-1])
+    if min(gaps) <= 0 or result["max_gap_ms"] > MAX_SAMPLE_GAP_S * 1000:
+        return {**result, "error": "power_limit_coverage_gap"}
+    return {**result, "coverage_verified": True}
+
+
+def _write_limit(dev_idx: int, target: str, watts: float) -> str | None:
+    if not target or smi_target(dev_idx) != target or _uuid(gpu_identity(dev_idx)["uuid"]) != target:
+        return "power_device_unmapped"
+    rc, out, err, _ = run_cmd(["nvidia-smi", "-i", target, "-pl", str(watts)], timeout=15.0)
+    if rc != 0:
+        text = (out + err).strip()
+        code = "power_limit_permission_denied" if "permission" in text.lower() else "power_limit_rejected"
+        return f"{code}: {text[-200:]}"
+    return None
 
 
 def set_power_limit(dev_idx: int, watts: float) -> str | None:
-    """Set the limit (needs root) and read it back. Returns an error string, or None once enforced."""
+    """Set an at-most-default limit and verify enforcement."""
+    target = smi_target(dev_idx)
+    if not target:
+        return "power_device_unmapped"
     before = capture_telemetry(dev_idx)
     default = before.get("default_power_limit_w")
-    if default is None or before.get("power_limit_w") is None:
+    if not all(positive(v) for v in (default, watts, before.get("power_limit_w"))):
         return "power_limit_unreadable"
     if watts > default + POWER_TOLERANCE_W:
         return f"power_limit_above_default: {watts:g} W asked, default is {default:g} W"
-    rc, out, err, _ = run_cmd(["nvidia-smi", "-i", smi_target(dev_idx), "-pl", f"{watts:g}"], timeout=15.0)
-    text = (out + err).strip()
-    if rc != 0:
-        code = "power_limit_permission_denied" if "permission" in text.lower() else "power_limit_rejected"
-        return f"{code}: {text[-200:]}"
+    error = _write_limit(dev_idx, target, watts)
+    if error:
+        return error
     got = capture_telemetry(dev_idx).get("enforced_power_limit_w")
-    if got is None or abs(got - watts) > POWER_TOLERANCE_W:
+    if not positive(got) or abs(got - watts) > POWER_TOLERANCE_W:
         return f"power_limit_not_enforced: asked {watts:g} W, driver enforces {got} W"
+    return None
+
+
+def _restore_power_limit(dev_idx: int, target: str, original: dict[str, Any]) -> str | None:
+    """Only restore the captured setting, including a pre-existing above-default limit."""
+    previous = original["power_limit_w"]
+    if not positive(previous) or smi_target(dev_idx) != target:
+        return "original setting or identity unavailable"
+    now = capture_telemetry(dev_idx)
+    if now["power_limit_w"] != previous:
+        error = _write_limit(dev_idx, target, previous)
+        if error:
+            return error
+        now = capture_telemetry(dev_idx)
+    if now["power_limit_w"] != previous or now["enforced_power_limit_w"] != original["enforced_power_limit_w"]:
+        return "power limit readback mismatch"
     return None
 
 
@@ -611,14 +696,20 @@ class PowerSampler:
 
     def __init__(self, dev_idx: int, period_ms: int = 20) -> None:
         self.rows: list[tuple[float, dict[str, Any]]] = []
+        self._changed = threading.Condition()
+        self._stopped = False
         self._proc: subprocess.Popen[str] | None = None
         host = _HOST.get()
         self._host_rows = getattr(host, "power_rows", None)
+        if self._host_rows:
+            host.sample_started = time.time()
         target = smi_target(dev_idx)
         self.fields = telemetry_fields(target)
         if host is not None or not self.fields:
             return
         cmd = _smi_query(target, ["timestamp", *self.fields.values()]) + [f"--loop-ms={period_ms}"]
+        if stdbuf := shutil.which("stdbuf"):
+            cmd = [stdbuf, "-oL", *cmd]
         try:
             self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         except OSError:
@@ -633,9 +724,19 @@ class PowerSampler:
             try:
                 whole, frac = stamp.strip().rsplit(".", 1)
                 at = time.mktime(time.strptime(whole, "%Y/%m/%d %H:%M:%S")) + float("0." + frac)
-            except ValueError:
-                continue
-            self.rows.append((at, _parse_telemetry(self.fields, rest)))
+            except (OverflowError, ValueError):
+                at = 0.0  # malformed lines invalidate coverage
+            with self._changed:
+                self.rows.append((at, _parse_telemetry(self.fields, rest)))
+                self._changed.notify_all()
+
+    def wait_ready(self) -> bool:
+        if self._host_rows:
+            return True  # simulated rows are synthesized from runner timestamps
+        if self._proc is None:
+            return False
+        with self._changed:
+            return self._changed.wait_for(lambda: bool(self.rows), timeout=1.0)
 
     def __enter__(self) -> "PowerSampler":
         return self
@@ -644,14 +745,25 @@ class PowerSampler:
         self.stop()
 
     def stop(self) -> list[tuple[float, dict[str, Any]]]:
+        if self._stopped:
+            return self.rows
+        self._stopped = True
         if self._proc is not None:
+            end = time.time()
+            with self._changed:
+                self._changed.wait_for(lambda: bool(self.rows and self.rows[-1][0] >= end), timeout=0.5)
             self._proc.terminate()
             try:
                 self._proc.wait(5)
             except subprocess.TimeoutExpired:
                 self._proc.kill()
+                self._proc.wait()
             self._thread.join(5)
-        return self._host_rows() if self._host_rows else self.rows
+            if self._proc.stdout:
+                self._proc.stdout.close()
+        elif self._host_rows:
+            self.rows = self._host_rows()
+        return self.rows
 
 
 PowerTelemetryMonitor = PowerSampler  # the name used by benchmark scripts outside the referee
@@ -662,8 +774,8 @@ def power_metrics(rows: list[tuple[float, dict[str, Any]]], hot: dict[str, Any],
     """Power, clock and energy over the runner's hot window. ``status`` says whether to trust them."""
     begin, end, calls = hot["begin_unix"], hot["end_unix"], hot["calls"]
     inside = [s for at, s in rows if begin <= at <= end]
-    key = "power_instant_w" if any(s["power_instant_w"] is not None for s in inside) else "power_w"
-    watts = [s[key] for s in inside if s[key] is not None]
+    key = "power_instant_w" if any(s.get("power_instant_w") is not None for s in inside) else "power_w"
+    watts = [s[key] for s in inside if type(s.get(key)) in (int, float)]
     out: dict[str, Any] = {"status": "ok", "sensor": "instant" if key == "power_instant_w" else "averaged", "samples": len(watts)}
     if len(watts) < 5 or end <= begin:
         return {**out, "status": "insufficient_samples"}
@@ -672,8 +784,10 @@ def power_metrics(rows: list[tuple[float, dict[str, Any]]], hot: dict[str, Any],
     elif hot["duty"] < 0.9:
         out["status"] = "gpu_idle_inside_window"
     seconds, mean = end - begin, sum(watts) / len(watts)
-    events = [s["event_reasons"] for s in inside if s["event_reasons"] is not None]
-    clocks = [s["clock_mhz"] for s in inside if s["clock_mhz"]]
+    if not positive(mean) or not positive(calls):
+        return {**out, "status": "invalid_power"}
+    events = [s["event_reasons"] for s in inside if s.get("event_reasons") is not None]
+    clocks = [s["clock_mhz"] for s in inside if positive(s.get("clock_mhz"))]
     out.update(
         mean_power_w=round(mean, 2), peak_power_w=max(watts), joules_per_call=mean * seconds / calls,
         tflops_per_watt=calls * flops / seconds / 1e12 / mean,
@@ -709,91 +823,106 @@ def check_soak_ms(value: Any) -> int:
     return value
 
 
-def probe_gpu(dev_idx: int, soak_ms: int = 0) -> dict[str, Any]:
-    """Measure one GPU's ceilings and cache them. ``soak_ms`` loads the card first, so that clocks have
-    settled under its power limit; the runner reports the soak it did in the result's ``soak_ms``."""
-    soak_ms = check_soak_ms(soak_ms)
-    run_bin = _resolve_run_bin()
-    probes_cubin = _resolve_probes_cubin(run_bin, dev_idx=dev_idx)
-    cmd = [str(run_bin), "probe", str(dev_idx), str(probes_cubin)]
+def _probe_files(dev_idx: int) -> tuple[Path, Path, dict[str, str]]:
+    runner = _resolve_run_bin()
+    cubin = _resolve_probes_cubin(runner, dev_idx)
+    source = _resolve_probes_ptx(runner)
+    origin = "override" if os.environ.get("AASM_PROBES_CUBIN") else "ptx" if source else "prebuilt"
+    provenance = {"origin": origin, "cubin": str(cubin), "cubin_sha256": hashlib.sha256(cubin.read_bytes()).hexdigest(),
+                  "runner_sha256": hashlib.sha256(runner.read_bytes()).hexdigest()}
+    if source and origin == "ptx":
+        provenance["source_sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
+    return runner, cubin, provenance
+
+
+def _probe_locked(dev_idx: int, soak_ms: int, *, reuse: bool) -> dict[str, Any]:
+    target = smi_target(dev_idx)
+    if not target:
+        return {"ok": False, "error": "power_device_unmapped"}
+    profiles = _profiles()
+    previous = profiles.pop(target, {})
+    before = capture_telemetry(dev_idx)
+    limit = before["enforced_power_limit_w"]
+    if not positive(limit):
+        return {"ok": False, "error": "power_limit_unreadable"}
+    try:
+        runner, cubin, provenance = _probe_files(dev_idx)
+    except (RuntimeError, OSError) as exc:
+        return {"ok": False, "error": str(exc)}
+    if reuse:
+        if (previous.get("ok") and _uuid(previous.get("uuid")) == target
+                and previous.get("power", {}).get("enforced_w") == limit
+                and type(previous.get("soak_ms")) in (int, float) and soak_ms <= previous["soak_ms"] < math.inf
+                and previous.get("provenance") == provenance
+                and previous.get("measured")):
+            profiles[target] = previous
+            return previous
+        default = before["default_power_limit_w"]
+        if positive(default) and limit > default + POWER_TOLERANCE_W:
+            # Above-stock settings require an explicit hardware probe.
+            return {"ok": False, "error": "power_limit_above_default"}
+    cmd = [str(runner), "probe", str(dev_idx), str(cubin)]
     if soak_ms > 0:
         cmd += ["--soak-ms", str(soak_ms)]
+    rc, out, err, dt = run_cmd(cmd, timeout=60.0 + 10 * soak_ms / 1000.0)
+    res = parse_last_json(out)
+    snap = capture_telemetry(dev_idx)
+    res.update(power={"enforced_w": snap["enforced_power_limit_w"], "default_w": snap["default_power_limit_w"],
+                      "max_clock_mhz": snap["max_clock_mhz"]}, provenance=provenance,
+               probe_wall_ms=round(dt, 1), soak_requested_ms=soak_ms)
+    actual = res.setdefault("soak_ms", 0)
+    measured = res.get("measured")
+    if isinstance(measured, dict) and not measured.get("fp32_to_fp16_ratio"):
+        f32, f16 = measured.get("tensor_f16_f32_tflops"), measured.get("tensor_f16_f16_tflops")
+        if positive(f32) and positive(f16):
+            measured["fp32_to_fp16_ratio"] = round(f32 / f16, 4)
+    if rc or not res.get("ok") or not isinstance(measured, dict) or not measured:
+        res.update(ok=False, stderr=err.strip())
+    elif _uuid(res.get("uuid")) != target or smi_target(dev_idx) != target:
+        res.update(ok=False, error="probe_uuid_mismatch")
+    elif snap["enforced_power_limit_w"] != limit:
+        res.update(ok=False, error="probe_power_limit_changed")
+    elif type(actual) not in (float, int) or not soak_ms <= actual < math.inf:
+        res.update(ok=False, error="probe_soak_insufficient")
+    else:
+        profiles[target] = res
+    return res
+
+
+def probe_gpu(dev_idx: int, soak_ms: int = 0) -> dict[str, Any]:
+    """Measure the current card and cache only a successful, matching probe."""
     with get_gpu_lock(dev_idx):
-        sampler = PowerSampler(dev_idx)
-        try:
-            rc, out, err, dt = run_cmd(cmd, timeout=60.0 + 10 * soak_ms / 1000.0)
-        finally:
-            rows = sampler.stop()
-        res = parse_last_json(out)
-        snap = capture_telemetry(dev_idx)
-        clocks = [s["clock_mhz"] for _, s in rows if s["clock_mhz"] and (s["util_pct"] or 0) > 0]
-        res["power"] = {"enforced_w": snap["enforced_power_limit_w"], "default_w": snap["default_power_limit_w"],
-                        "max_clock_mhz": snap["max_clock_mhz"], "min_clock_mhz": min(clocks) if clocks else None}
-        res["probe_wall_ms"] = round(dt, 1)
-        res["soak_requested_ms"] = soak_ms
-        res.setdefault("soak_ms", 0)  # a runner that predates --soak-ms ignores it and reports nothing
-        measured = res.get("measured")
-        if isinstance(measured, dict) and not measured.get("fp32_to_fp16_ratio"):
-            # About 0.5 on a stock GeForce card, about 1.0 where FP32 accumulation is not limited.
-            f32, f16 = measured.get("tensor_f16_f32_tflops"), measured.get("tensor_f16_f16_tflops")
-            if f32 and f16:
-                measured["fp32_to_fp16_ratio"] = round(f32 / f16, 4)
-        if rc != 0:
-            res["ok"] = False
-            res["stderr"] = err.strip()
-        else:
-            _profiles()[dev_idx] = res
-        return res
+        return _probe_locked(dev_idx, check_soak_ms(soak_ms), reuse=False)
 
 
 def ensure_probed(dev_idx: int, soak_ms: int = 0) -> dict[str, Any]:
-    """Return :func:`hw_ceilings`, probing first if the cached probe does not describe the card as it is now:
-    none yet, made at a power limit more than 2 W away, or made with a shorter soak than asked for."""
-    profile = _profiles().get(dev_idx) or {}
-    was = (profile.get("power") or {}).get("enforced_w")
-    now = capture_telemetry(dev_idx).get("enforced_power_limit_w") if was is not None else None
-    moved = now is not None and abs(now - was) > REPROBE_POWER_DELTA_W
-    probed = isinstance(profile.get("measured"), dict)
-    if not probed or moved or soak_ms > profile.get("soak_requested_ms", 0):
-        if moved:  # keep only the identity: if the new probe fails, the old ceilings must not be used
-            _profiles()[dev_idx] = {k: profile[k] for k in ("device", "name", "uuid") if k in profile}
-        try:
-            probe_gpu(dev_idx, soak_ms=soak_ms)
-        except Exception:  # a failed probe leaves the SOL unknown, it never invents one
-            pass
-    return hw_ceilings(dev_idx)
+    """Refresh the profile under the same reentrant lock as the power policy."""
+    with get_gpu_lock(dev_idx):
+        result = _probe_locked(dev_idx, check_soak_ms(soak_ms), reuse=True)
+        ceilings = hw_ceilings(dev_idx)
+        if not result.get("ok"):
+            ceilings["error"] = result.get("error") or result.get("stderr") or "probe_failed"
+        return ceilings
 
 
 def hw_ceilings(dev_idx: int) -> dict[str, Any]:
-    """Measured ceilings of a GPU, or ``status: "unprobed"`` with every value None."""
-    profile = _profiles().get(dev_idx) or {}
-    measured = profile.get("measured") if profile.get("ok", True) else None
+    """Use each compute class's measured peak, independent of unrelated clock samples."""
+    profile = _profiles().get(smi_target(dev_idx)) or {}
+    measured = profile.get("measured") if profile.get("ok") else None
     if not isinstance(measured, dict):
         return {"status": "unprobed", "dram_bw_gb_s": None, "tflops": {}, "l2_bytes": None}
 
-    def positive(value: Any) -> float | None:
-        return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else None
-
-    # A lighter or shorter kernel can clock higher than the all-MMA probe did under a lowered power limit or
-    # after a soak. Scale the probed FLOP ceilings to the maximum clock, so such a probe can only loosen the bound.
-    power, scale = profile.get("power") or {}, 1.0
-    enforced, default = power.get("enforced_w"), power.get("default_w")
-    capped = enforced is not None and default is not None and enforced < default - POWER_TOLERANCE_W
-    if capped or profile.get("soak_ms"):
-        low, top = power.get("min_clock_mhz"), power.get("max_clock_mhz")
-        scale = max(1.0, top / low) if low and top else None  # unknown clock: no FLOP ceiling at all
-
-    def flop_ceiling(key: str) -> float | None:
-        value = positive(measured.get(key))
-        return value * scale if value is not None and scale is not None else None
+    def rate(value: Any) -> float | None:
+        return float(value) if positive(value) else None
 
     return {
         "status": "probed",
-        "probed_at_power_limit_w": enforced,
-        "flop_ceiling_clock_scale": scale,
-        "dram_bw_gb_s": positive(measured.get("dram_bw_gb_s")),
-        "tflops": {cls: flop_ceiling(key) for cls, key in FLOP_CLASS_KEYS.items()},
-        "l2_bytes": positive(profile.get("l2_bytes")),
+        "probed_at_power_limit_w": profile["power"]["enforced_w"],
+        "provenance": profile.get("provenance"),
+        "flop_ceiling_clock_scale": 1.0,
+        "dram_bw_gb_s": rate(measured.get("dram_bw_gb_s")),
+        "tflops": {cls: rate(measured.get(key)) for cls, key in FLOP_CLASS_KEYS.items()},
+        "l2_bytes": rate(profile.get("l2_bytes")),
     }
 
 
@@ -882,7 +1011,7 @@ _INVESTIGATE = (
 def judge_physics(median_ms: float | None, sol: dict[str, Any]) -> dict[str, Any]:
     """Compare a measured time with the speed of light.
 
-    Returns ``verdict`` (PASS / FAIL / SKIPPED), ``reason`` and the numbers behind it.
+    Returns ``verdict`` (PASS / FAIL / SKIPPED / INCONCLUSIVE), ``reason`` and the numbers behind it.
     ``sol_fraction`` is ``t_sol / t_measured``: 1.0 means running at the limit.
     """
     out: dict[str, Any] = {
@@ -896,7 +1025,7 @@ def judge_physics(median_ms: float | None, sol: dict[str, Any]) -> dict[str, Any
         "threshold": LIE_THRESHOLD,
         "investigate": None,
     }
-    if not median_ms or median_ms <= 0:
+    if not positive(median_ms):
         out["reason"] = "no_timing"
         return out
     seconds = median_ms * 1e-3
@@ -924,6 +1053,9 @@ def judge_physics(median_ms: float | None, sol: dict[str, Any]) -> dict[str, Any
             f"Measured {median_ms:.5f} ms is {fraction:.2f}x faster than the speed of light "
             f"{sol['t_sol_ms']:.5f} ms ({limit}). Not believed until explained: {_INVESTIGATE}."
         )
+        return out
+    if sol["flops"] > 0 and fl_ms is None:
+        out.update(verdict="INCONCLUSIVE", reason="missing_compute_ceiling")
         return out
     out.update(verdict="PASS", reason=None)
     return out

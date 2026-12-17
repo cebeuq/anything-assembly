@@ -1724,7 +1724,6 @@ class OpsPtxGen(PtxGen):
         self.emit("    ld.param.u32 %r_N, [p_N];")
         self.emit("    ld.global.ca.f32 %f_hn, [%rd_HN];")
         self.emit("    ld.global.ca.f32 %f_tau, [%rd_TO];")
-        self.emit("    sub.f32 %f_tau, %f_tau, 0f3B03126F;")  # -0.002 safety margin
         self.emit("    mov.u32 %r_cta, %ctaid.x; mov.u32 %r_ncta, %nctaid.x; mov.u32 %r_tid, %tid.x;")
         self.emit("    mad.lo.u32 %r_i, %r_cta, 256, %r_tid;")
         self.emit("    shl.b32 %r_stride, %r_ncta, 8;")
@@ -1736,7 +1735,17 @@ class OpsPtxGen(PtxGen):
         self.emit("    mul.wide.u32 %rd_io, %r_i, 4;")
         self.emit("    add.u64 %rd_ap, %rd_Ap, %rd_io; add.u64 %rd_rp, %rd_RL2, %rd_io;")
         self.emit("    ld.global.f32 %f_av, [%rd_ap]; ld.global.f32 %f_rv, [%rd_rp];")
-        self.emit("    fma.rn.f32 %f_ub, %f_rv, %f_hn, %f_av;")
+        # Outward-rounded conservative FP32 upper bound:
+        #   bound = av + res * 1.002f + 0.002f + 1e-3f * (|av| + res), res = rl2 * hnorm
+        # Since |lo4 - 7.5| >= 0.5, ||s||_2 <= 2*rl2; combined FP32 rounding of screen (depth 50/28),
+        # exact (depth 38), rl2, and sqrt.approx hnorm is <= 0.00244 * res (< 0.003 * res).
+        # Hex constants are rounded up in IEEE-754 f32: 1.002 -> 0x3F80418A, 0.002 -> 0x3B03126F, 1e-3 -> 0x3A83126F.
+        self.emit("    mul.rp.f32 %f_res, %f_rv, %f_hn;")
+        self.emit("    fma.rp.f32 %f_ub, %f_res, 0f3F80418A, %f_av;")
+        self.emit("    add.rp.f32 %f_ub, %f_ub, 0f3B03126F;")
+        self.emit("    abs.f32 %f_aa, %f_av;")
+        self.emit("    add.rp.f32 %f_mag, %f_aa, %f_res;")
+        self.emit("    fma.rp.f32 %f_ub, %f_mag, 0f3A83126F, %f_ub;")
         self.emit("    setp.ge.f32 %p_ge, %f_ub, %f_tau;")
         l_ns = self.lbl("ns")
         self.emit(f"    @!%p_ge bra {l_ns};")
