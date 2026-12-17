@@ -13,14 +13,28 @@ typedef struct CUfunc_st *CUfunction;
 typedef struct CUstream_st *CUstream;
 typedef struct CUevent_st *CUevent;
 typedef struct CUgraph_st *CUgraph;
+typedef struct CUgraphNode_st *CUgraphNode;
 typedef struct CUgraphExec_st *CUgraphExec;
 typedef struct { char bytes[16]; } CUuuid;
 typedef struct { char reserved[64]; } CUipcMemHandle;
 typedef struct { _Alignas(128) uint64_t opaque[16]; } CUtensorMap;
 _Static_assert(sizeof(CUtensorMap) == 128 && _Alignof(CUtensorMap) == 128, "tensor map ABI");
 
+/* CUaccessPolicyWindow_v1 and the common stream / kernel node attribute union. */
+typedef struct {
+    void *base_ptr;
+    size_t num_bytes;
+    float hitRatio;
+    int hitProp, missProp;
+} aasm_window;
+typedef union { char pad[64]; aasm_window accessPolicyWindow; } aasm_attr;
+_Static_assert(sizeof(aasm_window) == 32 && offsetof(aasm_window, num_bytes) == 8 &&
+               offsetof(aasm_window, hitRatio) == 16 && offsetof(aasm_window, hitProp) == 20 &&
+               offsetof(aasm_window, missProp) == 24, "LP64 access policy window ABI");
+_Static_assert(sizeof(aasm_attr) == 64 && _Alignof(aasm_attr) == 8, "LP64 launch attribute ABI");
+
 enum {
-    CUDA_SUCCESS = 0, CUDA_ERROR_INVALID_VALUE = 1,
+    CUDA_SUCCESS = 0, CUDA_ERROR_INVALID_VALUE = 1, CUDA_ERROR_NOT_FOUND = 500,
     CU_STREAM_NON_BLOCKING = 1, CU_EVENT_DEFAULT = 0,
     CU_STREAM_CAPTURE_MODE_GLOBAL = 0, CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS = 1,
     CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK = 8,
@@ -33,6 +47,11 @@ enum {
     CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH = 95,
     CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN = 97,
     CU_DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR = 106,
+    CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE = 108,
+    CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE = 109,
+    CU_LIMIT_PERSISTING_L2_CACHE_SIZE = 6,
+    CU_ACCESS_PROPERTY_NORMAL = 0, CU_ACCESS_PROPERTY_PERSISTING = 2,
+    CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW = 1, CU_GRAPH_NODE_TYPE_KERNEL = 0,
     CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK = 0,
     CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES = 1,
     CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES = 3,
@@ -64,11 +83,22 @@ typedef CUresult (*aasm_getproc_v2)(const char *, void **, int, uint64_t, int *)
  X(cuModuleGetFunction, 2000, "", (CUfunction *, CUmodule, const char *)) \
  X(cuFuncGetAttribute, 2020, "", (int *, int, CUfunction)) \
  X(cuFuncSetAttribute, 9000, "", (CUfunction, int, int)) \
- X(cuOccupancyMaxActiveBlocksPerMultiprocessor, 6050, "", (int *, CUfunction, int, size_t)) \
  X(cuStreamGetCtx, 9020, "", (CUstream, CUcontext *)) \
  X(cuLaunchKernel, 4000, "", (CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, CUstream, void **, void **))
 
 #define AASM_CUDA_OPTIONAL(X) \
+ X(cuOccupancyMaxActiveBlocksPerMultiprocessor, 6050, "", (int *, CUfunction, int, size_t)) \
+ X(cuMemsetD8Async, 3020, "", (CUdeviceptr, unsigned char, size_t, CUstream)) \
+ X(cuMemsetD32Async, 3020, "", (CUdeviceptr, unsigned, size_t, CUstream)) \
+ X(cuMemcpyDtoDAsync, 3020, "_v2", (CUdeviceptr, CUdeviceptr, size_t, CUstream)) \
+ X(cuCtxGetLimit, 3010, "", (size_t *, int)) \
+ X(cuCtxSetLimit, 3010, "", (int, size_t)) \
+ X(cuCtxResetPersistingL2Cache, 11000, "", (void)) \
+ X(cuStreamGetAttribute, 11000, "", (CUstream, int, aasm_attr *)) \
+ X(cuStreamSetAttribute, 11000, "", (CUstream, int, const aasm_attr *)) \
+ X(cuGraphGetNodes, 10000, "", (CUgraph, CUgraphNode *, size_t *)) \
+ X(cuGraphNodeGetType, 10000, "", (CUgraphNode, int *)) \
+ X(cuGraphKernelNodeSetAttribute, 11000, "", (CUgraphNode, int, const aasm_attr *)) \
  X(cuFuncGetParamInfo, 12040, "", (CUfunction, size_t, size_t *, size_t *)) \
  X(cuFuncGetParamCount, 13020, "", (CUfunction, size_t *)) \
  X(cuFuncLoad, 12040, "", (CUfunction)) \
@@ -90,8 +120,6 @@ typedef CUresult (*aasm_getproc_v2)(const char *, void **, int, uint64_t, int *)
  X(cuMemcpyHtoD, 3020, "_v2", (CUdeviceptr, const void *, size_t)) \
  X(cuMemcpyDtoH, 3020, "_v2", (void *, CUdeviceptr, size_t)) \
  X(cuMemsetD32, 3020, "_v2", (CUdeviceptr, unsigned, size_t)) \
- X(cuMemsetD32Async, 3020, "", (CUdeviceptr, unsigned, size_t, CUstream)) \
- X(cuMemcpyDtoDAsync, 3020, "_v2", (CUdeviceptr, CUdeviceptr, size_t, CUstream)) \
  X(cuIpcGetMemHandle, 4010, "", (CUipcMemHandle *, CUdeviceptr)) \
  X(cuIpcOpenMemHandle, 11000, "_v2", (CUdeviceptr *, CUipcMemHandle, unsigned)) \
  X(cuIpcCloseMemHandle, 4010, "", (CUdeviceptr)) \

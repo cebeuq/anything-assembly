@@ -1,5 +1,6 @@
 """anything-assembly (aasm): Trusted GPU referee, drop-in .aasm-pack runtime, and assembly toolkit."""
 
+from . import primitives
 from .bare_metal import detect_capability_tier, run_bare_metal_worker
 from .crypto import explain_verification, verify_claim
 from .pack import build_pack, inspect_pack, load_pack, verify_pack_signatures
@@ -18,6 +19,7 @@ __all__ = [
     "load_pack",
     "patch",
     "patch_stats",
+    "primitives",
     "run_bare_metal_worker",
     "trace_pytorch_model",
     "unpatch",

@@ -11,10 +11,13 @@ emits immutable `aasm-contract/1` region descriptors with guard metadata.
 from __future__ import annotations
 
 import hashlib
+import importlib
 import importlib.util
+import inspect
 import json
 import math
 import statistics
+import sys
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -58,6 +61,8 @@ TORCH_DTYPE_TO_AASM: dict[str, str] = {
     "torch.int64": "i64",
     "torch.float64": "f64",
 }
+
+TRACE_MODES: tuple[str, ...] = ("auto", "decode", "prefill")
 
 REGION_TO_BUILTIN_CONTRACT: dict[str, str] = {
     "adaln": "dit_adaln_f16",
@@ -154,10 +159,12 @@ def classify_module_kind(module_type: str, module_path: str, input_shapes: list[
     t_low = module_type.lower()
     p_low = module_path.lower()
     combined = f"{t_low} {p_low}"
+    # A plain Linear or Conv inside an attention or recurrence block is still a GEMM or a convolution.
+    family = t_low if t_low in {"linear", "conv1d", "conv2d", "conv3d"} else combined
 
     if "adaln" in combined:
         return "adaln"
-    if "deltanet" in combined or "gdn" in combined or "mamba" in combined or "ssm" in combined or "rwkv" in combined:
+    if any(key in family for key in ("deltanet", "gdn", "mamba", "ssm", "rwkv")):
         return "deltanet"
     if "moe" in combined or "sparseexpert" in combined:
         return "moe"
@@ -169,7 +176,7 @@ def classify_module_kind(module_type: str, module_path: str, input_shapes: list[
         return "layernorm"
     if "swiglu" in combined or "geglu" in combined or ("mlp" in t_low and "gate" in combined):
         return "swiglu"
-    if "attention" in combined or "sdpa" in combined or "attn" in t_low:
+    if "attention" in family or "sdpa" in family or "attn" in t_low:
         return "attention"
     if "conv" in t_low:
         return "conv"
@@ -185,13 +192,41 @@ def classify_module_kind(module_type: str, module_path: str, input_shapes: list[
     return "pointwise_or_misc"
 
 
+def _deltanet_flops(
+    inputs: list[TracedTensor],
+    weights: list[TracedTensor],
+    outputs: list[TracedTensor],
+    state_shape: list[int] | None,
+) -> int:
+    """Projections (2 per weight and token) plus the recurrence: 6 per token and cell of the H x d_k x d_v state
+    (read it, decay it, add one outer product), the same count `aasm ingest` uses."""
+    state = next((t for t in inputs if t.role in {"state", "inout"}), None)
+    cells_shape = [int(d) for d in state_shape or (state.shape if state else ())][-3:]
+    x = next((t.shape for t in inputs if t is not state), None) or outputs[0].shape
+    # Head-split inputs end in [H, d_k]; token inputs end in [D].
+    split = len(cells_shape) == 3 and len(x) > 2 and list(x[-2:]) == cells_shape[:2]
+    tokens = math.prod(max(1, d) for d in x[: -2 if split else -1])
+    flops = 2 * tokens * sum(w.numel for w in weights if len(w.shape) == 2)
+    if len(cells_shape) >= 2:
+        flops += 6 * tokens * math.prod(max(1, d) for d in cells_shape)
+    # Neither is known (an opaque SSM block): a 16-wide diagonal state, as a floor.
+    return flops or 16 * outputs[0].numel
+
+
 def estimate_region_work(
     op_kind: str,
     inputs: list[TracedTensor],
     weights: list[TracedTensor],
     outputs: list[TracedTensor],
+    *,
+    causal: bool = False,
+    state_shape: list[int] | None = None,
 ) -> tuple[int, int]:
-    """Derive compulsory DRAM bytes and FLOPs directly from traced shapes/dtypes."""
+    """Derive compulsory DRAM bytes and FLOPs directly from traced shapes/dtypes.
+
+    ``causal`` counts only the keys at or before each query. ``state_shape`` is the ``[heads, d_k, d_v]``
+    of a recurrent module whose state is not among its tensors.
+    """
     compulsory_bytes = (
         sum(t.nbytes for t in inputs)
         + sum(t.nbytes for t in weights)
@@ -213,18 +248,16 @@ def estimate_region_work(
         if len(w) == 4 and len(o) == 4:
             flops = 2 * math.prod(max(1, d) for d in o) * max(1, w[1]) * max(1, w[2]) * max(1, w[3])
     elif op_kind == "attention" and inputs:
-        # Rough 4 * B * S^2 * D for self-attention when Q is [B, S, D] or [B, H, S, Dh]
+        # Q*K^T and P*V cost 2 FLOPs each per (query, key) pair and channel. Q is [B, S, D] or [B, H, S, Dh].
         s = inputs[0].shape
-        if len(s) == 3:
-            b, seq, d = s
-            flops = 4 * b * seq * seq * d
-        elif len(s) == 4:
-            b, h, seq, dh = s
-            flops = 4 * b * h * seq * seq * dh
+        if len(s) in {3, 4}:
+            seq = s[-2]
+            pairs = seq * (seq + 1) // 2 if causal else seq * seq
+            flops = 4 * math.prod(s[:-2]) * pairs * s[-1]
     elif op_kind in {"rmsnorm", "layernorm", "groupnorm_silu", "adaln", "swiglu"} and outputs:
         flops = 8 * outputs[0].numel
     elif op_kind == "deltanet" and outputs:
-        flops = 16 * outputs[0].numel
+        flops = _deltanet_flops(inputs, weights, outputs, state_shape)
     elif outputs:
         flops = 2 * outputs[0].numel
     return int(compulsory_bytes), int(flops)
@@ -263,12 +296,18 @@ def analyze_traced_regions(
     total_forward_ms: float | None = None,
     model_name: str = "custom_model",
     capture_mode: str = "hooks",
+    mode: str = "auto",
 ) -> dict[str, Any]:
     """Compute SOL ceilings, rank bottlenecks by headroom_ms, and emit contract drafts.
+
+    ``mode`` is ``auto``, ``decode`` or ``prefill``. In ``prefill`` all attention is counted as causal;
+    otherwise only regions marked ``causal`` (modules with ``is_causal = True``) are.
 
     This pure-Python function requires zero third-party packages and powers both live
     PyTorch traces and offline unit tests.
     """
+    if mode not in TRACE_MODES:
+        raise ValueError(f"mode must be one of {', '.join(TRACE_MODES)}, got {mode!r}")
     profile = dict(resolve_gpu_profile(gpu))
     if gpu_override:
         profile.update({k: v for k, v in gpu_override.items() if v is not None})
@@ -307,7 +346,10 @@ def analyze_traced_regions(
         comp_bytes = int(r["compulsory_bytes"]) if r.get("compulsory_bytes") is not None else 0
         flops = int(r["flops"]) if r.get("flops") is not None else 0
         if comp_bytes <= 0 and flops <= 0:
-            comp_bytes, flops = estimate_region_work(op_kind, inputs, weights, outputs)
+            comp_bytes, flops = estimate_region_work(
+                op_kind, inputs, weights, outputs,
+                causal=mode == "prefill" or bool(r.get("causal")), state_shape=r.get("state_shape"),
+            )
 
         primary_dtype = (inputs[0].dtype if inputs else (outputs[0].dtype if outputs else "f16"))
         tc_tflops = _dtype_compute_ceiling_tflops(profile, primary_dtype, op_kind)
@@ -378,10 +420,21 @@ def analyze_traced_regions(
     coverage_pct = (100.0 * sum_region_ms / fwd_ms) if fwd_ms > 0 else 0.0
     total_headroom_ms = sum(reg.headroom_ms for reg in regions)
 
+    by_kind: dict[str, dict[str, Any]] = {}
+    for reg in regions:
+        row = by_kind.setdefault(reg.op_kind, {"op_kind": reg.op_kind, "count": 0, "measured_ms": 0.0, "t_sol_ms": 0.0,
+                                               "headroom_ms": 0.0, "compulsory_bytes": 0, "flops": 0})
+        row["count"] += 1
+        for key in ("measured_ms", "t_sol_ms", "headroom_ms", "compulsory_bytes", "flops"):
+            row[key] += getattr(reg, key)
+    for row in by_kind.values():
+        row.update({key: round(row[key], 5) for key in ("measured_ms", "t_sol_ms", "headroom_ms")})
+
     return {
         "ok": True,
         "schema": "aasm-trace/1",
         "model_name": model_name,
+        "mode": mode,
         "capture_mode": capture_mode,
         "gpu": {
             "id": profile["id"],
@@ -400,6 +453,7 @@ def analyze_traced_regions(
             "top_hotspot": regions[0].region_id if regions else None,
             "matched_builtin_count": sum(1 for reg in regions if reg.matched_contract),
         },
+        "by_op_kind": sorted(by_kind.values(), key=lambda row: (-row["headroom_ms"], row["op_kind"])),
         "hotspots": [reg.to_dict() for reg in regions],
     }
 
@@ -441,6 +495,12 @@ def _extract_torch_tensors(obj: Any, prefix: str, role: str, torch_mod: Any) -> 
     return found
 
 
+def _recurrent_state_shape(module: Any) -> list[int] | None:
+    """``[heads, d_k, d_v]`` of a Gated DeltaNet module, from the attribute names Hugging Face uses."""
+    dims = [getattr(module, name, None) for name in ("num_v_heads", "head_k_dim", "head_v_dim")]
+    return dims if all(isinstance(d, int) and d > 0 for d in dims) else None
+
+
 def trace_pytorch_model(
     model: Any,
     example_inputs: tuple[Any, ...],
@@ -452,6 +512,7 @@ def trace_pytorch_model(
     runs: int = 15,
     model_name: str | None = None,
     export_pt2_path: str | Path | None = None,
+    mode: str = "auto",
 ) -> dict[str, Any]:
     """Trace any live PyTorch `nn.Module` via export -> FX -> forward hooks and rank SOL hotspots.
 
@@ -545,6 +606,8 @@ def trace_pytorch_model(
                         "inputs": ins,
                         "weights": ws,
                         "outputs": [],
+                        "causal": bool(getattr(m_ref, "is_causal", False)),
+                        "state_shape": _recurrent_state_shape(m_ref),
                     }
                 if is_cuda:
                     ev = torch.cuda.Event(enable_timing=True)
@@ -600,6 +663,8 @@ def trace_pytorch_model(
                 "measured_ms": med_ms,
                 "capture_mode": capture_mode,
                 "structural_certified": capture_mode in {"export", "fx"},
+                "causal": meta["causal"],
+                "state_shape": meta["state_shape"],
             }
         )
 
@@ -610,6 +675,7 @@ def trace_pytorch_model(
         total_forward_ms=total_forward_ms,
         model_name=name,
         capture_mode=capture_mode,
+        mode=mode,
     )
     report["capture_warnings"] = capture_warnings
     report["structural_node_sample"] = structural_nodes[:40]
@@ -617,21 +683,42 @@ def trace_pytorch_model(
     return report
 
 
-def load_python_entrypoint(spec: str) -> tuple[Any, tuple[Any, ...], dict[str, Any]]:
-    """Load `path/to/script.py:factory_fn` returning `(model, example_inputs[, example_kwargs])`."""
-    if ":" not in spec:
-        raise ValueError(f"Expected '<file.py>:<factory_fn>', got: {spec}")
-    file_part, fn_name = spec.rsplit(":", 1)
+def _import_target(file_part: str) -> Any:
     path = Path(file_part).expanduser().resolve()
-    if not path.is_file():
+    if path.is_file():
+        mod_spec = importlib.util.spec_from_file_location("_aasm_trace_target", str(path))
+        if mod_spec is None or mod_spec.loader is None:
+            raise RuntimeError(f"Unable to load Python module from {path}")
+        mod = importlib.util.module_from_spec(mod_spec)
+        sys.modules[mod_spec.name] = mod  # dataclasses and pickling look the module up by name
+        mod_spec.loader.exec_module(mod)
+        return mod
+    if file_part.endswith(".py") or not all(part.isidentifier() for part in file_part.split(".")):
         raise FileNotFoundError(f"Trace target script not found: {path}")
-    mod_spec = importlib.util.spec_from_file_location("_aasm_trace_target", str(path))
-    if mod_spec is None or mod_spec.loader is None:
-        raise RuntimeError(f"Unable to load Python module from {path}")
-    mod = importlib.util.module_from_spec(mod_spec)
-    mod_spec.loader.exec_module(mod)
-    fn: Callable[..., Any] = getattr(mod, fn_name)
-    res = fn()
+    if str(Path.cwd()) not in sys.path:  # an installed `aasm` does not search the working directory by itself
+        sys.path.append(str(Path.cwd()))
+    return importlib.import_module(file_part)
+
+
+def load_python_entrypoint(spec: str, mode: str = "auto") -> tuple[Any, tuple[Any, ...], dict[str, Any]]:
+    """Load `path/to/script.py:factory_fn` or `module.path:factory_fn`, which returns `(model, example_inputs[, example_kwargs])`.
+
+    A factory with a `mode` parameter is called with `mode="decode"` or `mode="prefill"`, so that it can
+    build matching inputs. With `mode="auto"` it keeps its own default.
+    """
+    if ":" not in spec:
+        raise ValueError(f"Expected '<file.py>:<factory_fn>' or '<module.path>:<factory_fn>', got: {spec}")
+    file_part, fn_name = spec.rsplit(":", 1)
+    fn: Callable[..., Any] = getattr(_import_target(file_part), fn_name)
+    kwargs: dict[str, Any] = {}
+    if mode != "auto":
+        try:
+            params = inspect.signature(fn).parameters.values()
+        except (TypeError, ValueError):
+            params = ()
+        if any(p.kind is p.VAR_KEYWORD or (p.name == "mode" and p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)) for p in params):
+            kwargs["mode"] = mode
+    res = fn(**kwargs)
     if isinstance(res, tuple) and len(res) == 2:
         model, ex = res
         return model, (ex if isinstance(ex, tuple) else (ex,)), {}

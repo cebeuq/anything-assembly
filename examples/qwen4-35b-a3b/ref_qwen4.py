@@ -1,3 +1,16 @@
+"""Reference forward pass of Qwen4-35B-A3B in PyTorch: slow, plain and exact. The engine is checked against it.
+
+    python ref_qwen4.py                              # two short prompts, writes golden_ref.pt
+    python ref_qwen4.py --qsa-selftest               # the sparse block indexer alone: CPU, no weights, seconds
+    python ref_qwen4.py --compare-lengths 2047,2048,2049,2052,4096 --text FILE    # dense against sparse logits
+
+Sparse attention (QSA). Above indexer_budget = 2,048 tokens the 10 full-attention layers do not attend to everything.
+A small indexer scores the past in blocks of 4 tokens and keeps the best 512. A query whose sequence is n tokens long
+(itself included) sees n // 4 complete blocks plus the n % 4 newest tokens:
+  - n // 4 <= 512 (n <= 2,051): every token, ordinary causal attention;
+  - otherwise (first at n = 2,052): the 512 best blocks and the n % 4 newest tokens.
+"""
+import argparse
 import importlib.util
 import json
 import math
@@ -85,27 +98,115 @@ def linear_w4(x, q_i8, s_bf16, gs=32):
     return F.linear(x, w)
 
 
+def partial_rope(x, positions, theta=1e7, rotary_dim=64):
+    # x: [T, H, D], positions: [T]. Rotates the first rotary_dim dims, half against half.
+    inv_freq = 1.0 / (theta ** (torch.arange(0, rotary_dim, 2, device=x.device, dtype=torch.float32) / rotary_dim))
+    freqs = positions.float().unsqueeze(-1) * inv_freq.unsqueeze(0)  # [T, 32]
+    cos = torch.cat([freqs.cos(), freqs.cos()], dim=-1).to(x.dtype).unsqueeze(1)  # [T, 1, 64]
+    sin = torch.cat([freqs.sin(), freqs.sin()], dim=-1).to(x.dtype).unsqueeze(1)
+    xr, xn = x[..., :rotary_dim], x[..., rotary_dim:]
+    x1, x2 = xr[..., :rotary_dim // 2], xr[..., rotary_dim // 2:]
+    xr = xr * cos + torch.cat([-x2, x1], dim=-1) * sin
+    return torch.cat([xr, xn], dim=-1)
+
+
 def apply_partial_rope(q, k, positions, theta=1e7, rotary_dim=64):
     # q: [T, Hq, D], k: [T, Hk, D], positions: [T]
-    inv_freq = 1.0 / (theta ** (torch.arange(0, rotary_dim, 2, device=q.device, dtype=torch.float32) / rotary_dim))
-    freqs = positions.float().unsqueeze(-1) * inv_freq.unsqueeze(0)  # [T, 32]
-    cos = torch.cat([freqs.cos(), freqs.cos()], dim=-1).to(q.dtype).unsqueeze(1)  # [T, 1, 64]
-    sin = torch.cat([freqs.sin(), freqs.sin()], dim=-1).to(q.dtype).unsqueeze(1)
+    return partial_rope(q, positions, theta, rotary_dim), partial_rope(k, positions, theta, rotary_dim)
 
-    def rot(x):
-        xr, xn = x[..., :rotary_dim], x[..., rotary_dim:]
-        x1, x2 = xr[..., :rotary_dim // 2], xr[..., rotary_dim // 2:]
-        xr = xr * cos + torch.cat([-x2, x1], dim=-1) * sin
-        return torch.cat([xr, xn], dim=-1)
 
-    return rot(q), rot(k)
+class QSAIndexer:
+    """The block indexer of one QSA layer: which past tokens each query may attend to.
+
+    push() takes the raw output of index_qk_proj ([T, 4 * 128 query heads + 128 key]) for the next T tokens.
+    Key of block b: the FP32 mean of the 4 raw keys rounded to BF16, Gemma RMSNorm (FP32, weight 1 + w), then RoPE at
+    the block's first token, 4b. Query: the same norm (its own weight) and RoPE at the token's position. RoPE turns the
+    first 64 of 128 dims with theta 1e7. The normalised vectors are BF16 when they are rotated, with the BF16 cos/sin
+    the main attention of this file uses; the released model keeps its rotary table in its own dtype, BF16.
+    Score of a block: the sum over the 4 heads of relu(q_h . k), in FP32. Ties go to the lowest block id.
+    """
+
+    def __init__(self, q_norm, k_norm, budget=2048, ratio=4, n_heads=4, head_dim=128, theta=1e7, eps=1e-6):
+        self.q_norm, self.k_norm = q_norm, k_norm
+        self.topk, self.ratio = budget // ratio, ratio
+        self.n_heads, self.head_dim, self.theta, self.eps = n_heads, head_dim, theta, eps
+        self.reset()
+
+    def reset(self):
+        self.pos = 0        # tokens seen
+        self.keys = None    # [complete blocks, head_dim] BF16, normalised and rotated
+        self.tail = None    # [pos % ratio, head_dim] raw keys of the incomplete block
+
+    def push(self, qk_raw):
+        T, D = qk_raw.shape[0], self.head_dim
+        assert qk_raw.shape == (T, (self.n_heads + 1) * D)
+        q_raw, k_raw = qk_raw[:, :self.n_heads * D].reshape(T, self.n_heads, D), qk_raw[:, self.n_heads * D:]
+        positions = torch.arange(self.pos, self.pos + T, device=qk_raw.device)
+        q = partial_rope(gemma_rmsnorm(q_raw, self.q_norm, self.eps), positions, self.theta, D // 2)
+
+        first = self.pos // self.ratio
+        raw = k_raw if self.tail is None else torch.cat([self.tail, k_raw], dim=0)
+        n_new = raw.shape[0] // self.ratio
+        groups = raw[:n_new * self.ratio].float().view(n_new, self.ratio, D)
+        pooled = (groups.sum(dim=1) / self.ratio).to(torch.bfloat16)
+        starts = torch.arange(first, first + n_new, device=raw.device) * self.ratio
+        new = partial_rope(gemma_rmsnorm(pooled, self.k_norm, self.eps).unsqueeze(1), starts, self.theta, D // 2).squeeze(1)
+        self.keys = new if self.keys is None else torch.cat([self.keys, new], dim=0)
+        self.tail = raw[n_new * self.ratio:].clone()
+        self.pos += T
+        return q, positions
+
+    def select(self, q, positions):
+        """Block ids [T, topk], ascending, for queries that see more than topk complete blocks."""
+        visible = (positions + 1) // self.ratio
+        assert int(visible.min()) > self.topk
+        scores = torch.einsum("thd,bd->thb", q.float(), self.keys.float()).relu().sum(dim=1)  # [T, blocks]
+        blocks = torch.arange(scores.shape[1], device=q.device)
+        scores = scores.masked_fill(blocks >= visible.unsqueeze(-1), -1.0)  # real scores are >= 0
+        order = torch.sort(scores, dim=-1, descending=True, stable=True).indices  # stable: the lowest id wins a tie
+        return order[:, :self.topk].sort(dim=-1).values
+
+    def allowed(self, q, positions):
+        """Bool mask [T, pos]: the tokens each query attends to."""
+        k_pos = torch.arange(self.pos, device=q.device).unsqueeze(0)
+        q_pos = positions.unsqueeze(-1)
+        causal = k_pos <= q_pos
+        visible = (positions + 1) // self.ratio
+        sparse = visible > self.topk
+        if not bool(sparse.any()):
+            return causal
+        rows = sparse.nonzero().squeeze(-1)
+        ids = self.select(q[rows], positions[rows])
+        toks = (ids.unsqueeze(-1) * self.ratio + torch.arange(self.ratio, device=q.device)).flatten(1)
+        keep = causal[rows] & (k_pos >= visible[rows].unsqueeze(-1) * self.ratio)  # the incomplete newest block
+        keep.scatter_(1, toks, True)
+        causal[rows] = keep
+        return causal
+
+
+def qsa_attention(q, k, v, positions, indexer=None, q_idx=None, rows=128):
+    """q [T, 16, 256] against the cache k, v [S, 2, 256], FP32. indexer=None: dense causal attention.
+    `rows` queries at a time, so a 4,096-token chunk does not need a [16, T, S] score tensor."""
+    ks, vs = k.repeat_interleave(8, dim=1).float(), v.repeat_interleave(8, dim=1).float()  # [S, 16, 256]
+    k_pos = torch.arange(ks.shape[0], device=q.device).unsqueeze(0)
+    out = []
+    for i in range(0, q.shape[0], rows):
+        pos = positions[i:i + rows]
+        keep = k_pos <= pos.unsqueeze(-1) if indexer is None else indexer.allowed(q_idx[i:i + rows], pos)
+        scores = torch.einsum("thd,shd->hts", q[i:i + rows].float(), ks) / math.sqrt(256.0)
+        probs = torch.softmax(scores.masked_fill(~keep.unsqueeze(0), float("-inf")), dim=-1)
+        out.append(torch.einsum("hts,shd->thd", probs, vs).to(torch.bfloat16))
+    return torch.cat(out, dim=0)
 
 
 class Qwen4ReferenceModel:
-    def __init__(self, mdir=MODEL_DIR, use_w4_gdn=True, device="cuda"):
+    def __init__(self, mdir=MODEL_DIR, use_w4_gdn=True, device="cuda", use_sparse=True):
+        """use_sparse=False attends densely at every length. That is not the released model above 2,051 tokens; it is
+        there to compare with. It can be switched at any time: the indexer's keys are always kept."""
         t0 = time.time()
         self.device = device
         self.use_w4_gdn = use_w4_gdn
+        self.use_sparse = use_sparse
         self.cfg = json.load(open(f"{mdir}/config.json"))["text_config"]
         self.lut = E2M1_LUT.to(device)
         idx = json.load(open(f"{mdir}/model.safetensors.index.json"))
@@ -161,7 +262,19 @@ class Qwen4ReferenceModel:
         self.ple_sizes = self.w["model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes"].cpu().tolist()
         self.ple_offs = self.w["model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets"].cpu().tolist()
         self.eos_id = self.cfg["eos_token_id"]
-        print(f"Loaded Qwen4ReferenceModel in {time.time()-t0:.1f}s, VRAM={torch.cuda.memory_allocated()/1e9:.2f} GB")
+        assert self.cfg["indexer_kv_heads"] == 1
+        self.indexers = {}
+        for l in range(40):
+            if self.cfg["layer_types"][l] != "linear_attention":
+                ip = f"model.language_model.layers.{l}.self_attn.indexer"
+                self.indexers[l] = QSAIndexer(
+                    self.w[f"{ip}.q_layernorm.weight"], self.w[f"{ip}.k_layernorm.weight"],
+                    budget=self.cfg["indexer_budget"], ratio=self.cfg["indexer_compress_ratio"],
+                    n_heads=self.cfg["indexer_n_heads"], head_dim=self.cfg["indexer_head_dim"],
+                    theta=self.cfg["rope_parameters"]["rope_theta"],
+                )
+        vram = f", VRAM={torch.cuda.memory_allocated()/1e9:.2f} GB" if torch.cuda.is_available() else ""
+        print(f"Loaded Qwen4ReferenceModel in {time.time()-t0:.1f}s{vram}")
 
     def reset_cache(self):
         self.gdn_conv = [torch.zeros(8192, 3, dtype=torch.bfloat16, device=self.device) for _ in range(40)]
@@ -170,6 +283,8 @@ class Qwen4ReferenceModel:
         self.ple_conv_state = torch.zeros(8192, 9, dtype=torch.bfloat16, device=self.device)
         self.kv_k = [None] * 40
         self.kv_v = [None] * 40
+        for ix in self.indexers.values():
+            ix.reset()
         self.pos = 0
 
     def embed(self, token_ids):
@@ -327,7 +442,7 @@ class Qwen4ReferenceModel:
                 else:
                     attn_out = linear_int8(core, self.w[f"{lp}.linear_attn.out_proj.weight"], self.w[f"{lp}.linear_attn.out_proj.weight_scale"])
             else:
-                # QSA full attention (exact for seq_len <= 2048)
+                # QSA: full attention up to 2,051 tokens, then the 512 best blocks (QSAIndexer)
                 qg = linear_int8(h_in, self.w[f"{lp}.self_attn.q_proj.weight"], self.w[f"{lp}.self_attn.q_proj.weight_scale"]).view(T, 16, 512)
                 q, gate = qg[..., :256], qg[..., 256:].reshape(T, 4096)
                 k = linear_int8(h_in, self.w[f"{lp}.self_attn.k_proj.weight"], self.w[f"{lp}.self_attn.k_proj.weight_scale"]).view(T, 2, 256)
@@ -340,17 +455,13 @@ class Qwen4ReferenceModel:
                 else:
                     self.kv_k[l] = torch.cat([self.kv_k[l], k], dim=0)
                     self.kv_v[l] = torch.cat([self.kv_v[l], v], dim=0)
-                ks = self.kv_k[l].repeat_interleave(8, dim=1)  # [S, 16, 256]
-                vs = self.kv_v[l].repeat_interleave(8, dim=1)
-                S_len = ks.shape[0]
-                scores = torch.einsum("thd,shd->hts", q.float(), ks.float()) / math.sqrt(256.0)
-                if T > 1:
-                    q_pos = positions.unsqueeze(-1)
-                    k_pos = torch.arange(S_len, device=self.device).unsqueeze(0)
-                    mask = k_pos > q_pos
-                    scores = scores.masked_fill(mask.unsqueeze(0), float("-inf"))
-                probs = torch.softmax(scores, dim=-1)
-                ao = torch.einsum("hts,shd->thd", probs, vs.float()).to(torch.bfloat16).reshape(T, 4096)
+                ix = self.indexers[l]
+                q_idx, _ = ix.push(linear_int8(h_in, self.w[f"{lp}.self_attn.indexer.index_qk_proj.weight"],
+                                               self.w[f"{lp}.self_attn.indexer.index_qk_proj.weight_scale"]))
+                if record_taps and (self.pos // ix.ratio) > ix.topk:
+                    taps[f"l{l}_qsa_blocks"] = ix.select(q_idx[-1:], positions[-1:]).cpu()  # the last token's blocks
+                ao = qsa_attention(q, self.kv_k[l], self.kv_v[l], positions, ix if self.use_sparse else None, q_idx)
+                ao = ao.reshape(T, 4096)
                 ao = ao * torch.sigmoid(gate.float()).to(torch.bfloat16)
                 attn_out = linear_int8(ao, self.w[f"{lp}.self_attn.o_proj.weight"], self.w[f"{lp}.self_attn.o_proj.weight_scale"])
 
@@ -371,7 +482,8 @@ class Qwen4ReferenceModel:
             # Router + TopK=8
             r_logits = F.linear(m_in, self.w[f"{lp}.mlp.gate.weight"])
             r_probs = torch.softmax(r_logits.float(), dim=-1)
-            topk_w, topk_i = torch.topk(r_probs, 8, dim=-1)
+            topk_w, topk_i = torch.sort(r_probs, dim=-1, descending=True, stable=True)  # a tie: the lowest expert id
+            topk_w, topk_i = topk_w[:, :8], topk_i[:, :8]
             topk_w = topk_w / topk_w.sum(dim=-1, keepdim=True)
 
             # Routed experts (NVFP4)
@@ -403,21 +515,131 @@ class Qwen4ReferenceModel:
         return logits, h_final, taps
 
 
-if __name__ == "__main__":
+def prompt_ids(tok, prompt):
+    ids = tok.apply_chat_template([{"role": "user", "content": prompt}], tokenize=True, add_generation_prompt=True,
+                                  enable_thinking=False)
+    return list(ids["input_ids"] if hasattr(ids, "keys") else ids)
+
+
+def compare_dense_sparse(model, ids, lengths, chunk=512):
+    """Last-token logits of ids[:n] with dense and with sparse attention. Equal up to n = 2,051, by definition. From
+    2,052 on they are different functions, and the distance says how much the missing indexer would have mattered."""
+    rows = []
+    for n in lengths:
+        if n > len(ids):
+            raise ValueError(f"the text has {len(ids)} tokens, {n} needed")
+        got = []
+        for sparse in (False, True):
+            model.use_sparse = sparse
+            model.reset_cache()
+            for i in range(0, n, chunk):
+                logits, _, _ = model.forward(ids[i:min(i + chunk, n)])
+            got.append(logits[0].float())
+        model.use_sparse = True
+        d, sp = got
+        kl = float((d.log_softmax(-1).exp() * (d.log_softmax(-1) - sp.log_softmax(-1))).sum())
+        rows.append({"n": n, "identical": bool(torch.equal(d, sp)), "max_abs_logit_diff": float((d - sp).abs().max()),
+                     "kl_dense_sparse": kl, "argmax_dense": int(d.argmax()), "argmax_sparse": int(sp.argmax())})
+        print(rows[-1], flush=True)
+        assert rows[-1]["identical"] or n >= 2052, f"dense and sparse differ at {n} tokens"
+    return rows
+
+
+def qsa_selftest():
+    """The indexer against a plain per-query loop, at the lengths where its rule changes. CPU, random inputs."""
+    torch.manual_seed(0)
+    H, D = 4, 128
+    qn, kn = (torch.randn(D) * 0.1).to(torch.bfloat16), (torch.randn(D) * 0.1).to(torch.bfloat16)
+    raw = torch.randn(4100, (H + 1) * D).to(torch.bfloat16)
+
+    def run(n, step, **kw):
+        ix, qs = QSAIndexer(qn, kn, **kw), []
+        for i in range(0, n, step):
+            qs.append(ix.push(raw[i:min(i + step, n)])[0])
+        return ix, torch.cat(qs)
+
+    def by_hand(n, budget=2048):
+        """The token set of the last query of an n-token sequence, straight from the definition."""
+        def norm_rope(x, w, pos):
+            x = x.float()
+            y = (x * torch.rsqrt((x * x).sum() / D + 1e-6) * (1.0 + w.float())).to(torch.bfloat16)
+            ang = [pos / (1e7 ** (2 * j / 64)) for j in range(32)]
+            c = torch.tensor([math.cos(t) for t in ang]).to(torch.bfloat16)
+            s = torch.tensor([math.sin(t) for t in ang]).to(torch.bfloat16)
+            return torch.cat([y[:32] * c - y[32:64] * s, y[32:64] * c + y[:32] * s, y[64:]])
+        full = n // 4
+        if full <= budget // 4:
+            return list(range(n))
+        q = [norm_rope(raw[n - 1, h * D:(h + 1) * D], qn, n - 1).double() for h in range(H)]
+        score = []
+        for b in range(full):
+            mean = (raw[4 * b:4 * b + 4, H * D:].float().sum(0) / 4).to(torch.bfloat16)
+            k = norm_rope(mean, kn, 4 * b).double()
+            score.append(sum(max(float(qh @ k), 0.0) for qh in q))
+        best = sorted(sorted(range(full), key=lambda b: (-score[b], b))[:budget // 4])
+        return [4 * b + j for b in best for j in range(4)] + list(range(4 * full, n))
+
+    for n in (1, 3, 4, 2047, 2048, 2049, 2051, 2052, 2053, 2055, 2056, 4096, 4099):
+        ix, q = run(n, 512)
+        keep = ix.allowed(q[-1:], torch.tensor([n - 1]))[0].nonzero().squeeze(-1).tolist()
+        assert keep == by_hand(n), n
+        want = n if n <= 2051 else 2048 + n % 4
+        assert len(keep) == want, (n, len(keep), want)
+        print(f"  n={n:5d}: attends to {len(keep):4d} tokens" + ("" if n <= 2051 else f", {n // 4 - 512} blocks dropped"))
+
+    ix0, q0 = run(2300, 2300)
+    m0 = ix0.allowed(q0, torch.arange(2300))
+    for step in (1, 16, 64, 128, 1000):
+        ix, q = run(2300, step)
+        assert torch.equal(ix.keys, ix0.keys) and torch.equal(q, q0) and torch.equal(ix.tail, ix0.tail), step
+        assert torch.equal(ix.allowed(q, torch.arange(2300)), m0), step
+    print("  chunks of 1, 16, 64, 128, 1000 and 2300 tokens: the same keys and the same selection")
+
+    ix = QSAIndexer(qn, kn)
+    ix.push(raw[:1].expand(2400, -1).clone())
+    ix.keys = torch.ones(600, D, dtype=torch.bfloat16)
+    ids = ix.select(torch.ones(1, H, D, dtype=torch.bfloat16), torch.tensor([2399]))[0]
+    assert ids.tolist() == list(range(512))
+    ids = ix.select(-torch.ones(1, H, D, dtype=torch.bfloat16), torch.tensor([2399]))[0]  # every score is relu(-) = 0
+    assert ids.tolist() == list(range(512))
+    ix.keys[[5, 77, 590]] *= 2
+    ids = ix.select(torch.ones(1, H, D, dtype=torch.bfloat16), torch.tensor([2399]))[0]
+    assert ids.tolist() == list(range(511)) + [590]
+    print("  ties: the lowest block ids, emitted in ascending order")
+
+    k, v = torch.randn(2060, 2, 256).to(torch.bfloat16), torch.randn(2060, 2, 256).to(torch.bfloat16)
+    q = torch.randn(2060, 16, 256).to(torch.bfloat16)
+    ix, qi = run(2060, 2060)
+    pos = torch.arange(2060)
+    dense, sparse = qsa_attention(q, k, v, pos), qsa_attention(q, k, v, pos, ix, qi)
+    same = (dense == sparse).flatten(1).all(dim=1)
+    assert bool(same[:2051].all()) and not bool(same[2051:].any())
+    print("  attention output: dense == sparse for the first 2,051 tokens, different for every later one")
+    print("QSA self-test: PASSED")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--dense", action="store_true", help="dense attention at every length (not the model above 2,051)")
+    ap.add_argument("--qsa-selftest", action="store_true")
+    ap.add_argument("--compare-lengths", metavar="N,N,...", help="dense against sparse last-token logits")
+    ap.add_argument("--text", help="text file for --compare-lengths")
+    args = ap.parse_args()
+    if args.qsa_selftest:
+        return qsa_selftest()
+    if args.compare_lengths and not args.text:
+        ap.error("--compare-lengths needs --text FILE")
     tok = load_tokenizer()
-    model = Qwen4ReferenceModel(use_w4_gdn=True)
+    model = Qwen4ReferenceModel(use_w4_gdn=True, use_sparse=not args.dense)
+    if args.compare_lengths:
+        ids = tok.encode(open(args.text, encoding="utf-8").read(), allow_special_tokens=False)
+        compare_dense_sparse(model, ids, [int(x) for x in args.compare_lengths.split(",")])
+        return
     for prompt in [
         "What is 12*13? Answer with just the number.",
         "Explain what a mixture-of-experts layer does, in two sentences.",
     ]:
-        ids = tok.apply_chat_template(
-            [{"role": "user", "content": prompt}],
-            tokenize=True,
-            add_generation_prompt=True,
-            enable_thinking=False,
-        )
-        if hasattr(ids, "input_ids"):
-            ids = ids["input_ids"]
+        ids = prompt_ids(tok, prompt)
         model.reset_cache()
         logits, _, taps0 = model.forward(ids, record_taps=(prompt.startswith("What is")))
         gen = [int(logits.argmax(-1).item())]
@@ -434,3 +656,7 @@ if __name__ == "__main__":
         if prompt.startswith("What is"):
             torch.save({"prompt_ids": ids, "gen_ids": gen, "prefill_taps": taps0, "dec_taps": taps_dec}, os.path.join(os.path.dirname(os.path.abspath(__file__)), "golden_ref.pt"))
             print("Saved golden_ref.pt!")
+
+
+if __name__ == "__main__":
+    main()

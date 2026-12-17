@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 RUNNER = Path(__file__).resolve().parents[1] / "runner"
 CC = ["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(RUNNER)]
@@ -269,7 +270,7 @@ class TestExecEngine(unittest.TestCase):
             obj["run"]["checks"] = 4
             self.parse(obj, False)
 
-    def execute(self, obj, fault="", legacy=None, ipc=False):
+    def execute(self, obj, fault="", legacy=None, ipc=False, extra=()):
         with tempfile.TemporaryDirectory(dir=self.work) as temp:
             out = Path(temp)
             path = out / "spec.json"
@@ -287,7 +288,7 @@ class TestExecEngine(unittest.TestCase):
             else:
                 args = ["exec", str(path), "--images-dir", str(self.work), "--fixtures-dir",
                         str(self.work), "--out-dir", str(out)]
-            p = subprocess.run([str(self.runner), *args], capture_output=True, text=True,
+            p = subprocess.run([str(self.runner), *args, *extra], capture_output=True, text=True,
                                env={**self.env, "TEST_FAULT": fault})
             self.assertIn(p.returncode, (0, 1, 2), (p.stdout, p.stderr))
             verdict = json.loads(p.stdout)
@@ -330,6 +331,111 @@ class TestExecEngine(unittest.TestCase):
                 self.assertEqual(outputs[name + suffix + ".bin"], data)
         self.assertEqual(len(outputs), 12)
 
+    def test_launch_resources_and_limits(self):
+        obj = spec()
+        result, _ = self.execute(obj)
+        self.assertEqual(result["launches"], [
+            dict(entry=name, block_threads=32, registers=37, static_bytes=1024,
+                 dynamic_bytes=dynamic, local_bytes=12, active_blocks_per_sm=resident)
+            for name, dynamic, resident in (("compute", 65536, 2), ("finish", 0, 1))
+        ])
+        self.assertNotIn("persist_l2", result)
+        for fault in ("no_occupancy", "normal_residency", "no_optin", "optin_failure"):
+            self.assertEqual(self.execute(obj, fault)[0]["stage"], "plan")
+        obj["plan"]["launches"][1]["kind"] = "normal"
+        result, _ = self.execute(obj, "no_occupancy")
+        self.assertTrue(result["ok"], result)
+        self.assertIsNone(result["launches"][0]["active_blocks_per_sm"])
+        for smem in (65537, 2**31 - 1):
+            obj["plan"]["launches"][0]["smem"] = smem
+            self.assertIn("shared memory", self.execute(obj)[0]["detail"])
+
+    def test_maximum_optin_once_per_function(self):
+        obj = spec()
+        obj["run"]["graph"] = False
+        launches = obj["plan"]["launches"]
+        launches.insert(0, dict(launches[0], smem=49152))
+        result, _ = self.execute(obj)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([l["dynamic_bytes"] for l in result["launches"]], [49152, 65536, 0])
+
+    def test_persist_l2(self):
+        obj = spec()
+        extra = ("--persist-l2", "w,16,32,128")
+        self.assertEqual(self.execute(obj, extra=extra)[0]["stage"], "cli")
+        obj["run"]["cache"] = "deployment"
+        for graph in (False, True):
+            obj["run"]["graph"] = graph
+            result, _ = self.execute(obj, extra=extra)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["persist_l2"], dict(buffer="w", offset=16, bytes=32,
+                                                       budget=128, actual_bytes=12, hit_ratio=0.375))
+        for fault in ("no_l2_api", "zero_l2", "stream_error", "node_error", "launch"):
+            self.assertEqual(self.execute(obj, fault, extra=extra)[0]["verdict"], "ERROR")
+        self.assertTrue(self.execute(obj, "no_l2_api")[0]["ok"])
+        for bad in ("y,0,1,1", "s,0,1,1", "tmp,0,1,1", "unknown,0,1,1", "w,0,0,1", "w,0,1,0",
+                    "w,63,2,1", "w,1,18446744073709551615,1", "w,-1,1,1", "w,0,1,2,x", "w,0,1"):
+            self.assertEqual(self.execute(obj, extra=("--persist-l2", bad))[0]["stage"], "cli")
+        self.assertEqual(self.execute(obj, extra=("--persist-l2", "w,0,64,1"))[0]["stage"], "persist_l2")
+        self.assertEqual(self.execute(obj, extra=extra * 2)[0]["stage"], "cli")
+
+    def probe(self, *args, fault="", ok=True):
+        command = [str(self.runner), "probe", "0", str(self.work / (DIGEST + ".cubin")), *args]
+        p = subprocess.run(command, capture_output=True, text=True, timeout=5,
+                           env={**self.env, "TEST_FAULT": fault})
+        self.assertEqual(p.returncode, 0 if ok else 2, (p.stdout, p.stderr))
+        return json.loads(p.stdout)
+
+    def test_probe_soak_precision_and_checksum(self):
+        profile = self.probe()
+        self.assertEqual(profile["soak_ms"], 0)
+        m = profile["measured"]
+        self.assertEqual(m["fp32_to_fp16_ratio"], 0.5)
+        self.assertAlmostEqual(m["tensor_i8_i32_tops"], 10 * 4 * 8 * 4097 * 131072 / 1e9, places=5)
+        self.assertIsNone(m["tensor_fp8_f32_tflops"])
+        hot = self.probe("--soak-ms", "12", fault="soak")
+        self.assertEqual(hot["soak_ms"], 12)
+        self.assertGreater(hot["measured"]["tensor_fp8_f32_tflops"], 0)
+        legacy = self.probe("--soak-ms", "0", fault="legacy_probe")
+        self.assertIsNone(legacy["measured"]["tensor_i8_i32_tops"])
+        self.assertGreater(legacy["measured"]["tensor_f16_f16_tflops"], 0)
+        for fault in ("stationary", "missing_lane"):
+            self.assertEqual(self.probe(fault=fault, ok=False)["stage"], "mma_checksum")
+        for fault in ("symbol_error", "zero_time"):
+            self.assertFalse(self.probe(fault=fault, ok=False)["ok"])
+
+    def test_probe_arguments(self):
+        for args in (("--bad", "1"), ("--soak-ms",), ("--soak-ms", "0", "--soak-ms", "1"),
+                     *(("--soak-ms", s) for s in ("-1", "+1", "1a", "60001", "18446744073709551616"))):
+            self.assertEqual(self.probe(*args, ok=False)["stage"], "cli")
+
+    def test_probes_in_runner_stamp(self):
+        from anything_assembly import bare_metal
+
+        def compile_runner(cmd, **kwargs):
+            Path(cmd[cmd.index("-o") + 1]).write_bytes(b"binary")
+            return subprocess.CompletedProcess(cmd, 0, stderr="")
+
+        with tempfile.TemporaryDirectory(dir=self.work) as tmp:
+            src, out = Path(tmp), Path(tmp) / "bin"
+            for name in bare_metal.RUNNER_SOURCES:
+                (src / name).write_text(name)
+            probes = src / "probes.ptx"
+            probes.write_text("first")
+            with mock.patch.object(bare_metal, "runner_source_dir", return_value=src), \
+                    mock.patch.object(bare_metal.physics, "user_bin_dir", return_value=out), \
+                    mock.patch.object(bare_metal.subprocess, "run", side_effect=compile_runner):
+                self.assertTrue(bare_metal.ensure_runner()["built"])
+                first = (out / "build.json").read_bytes()
+                self.assertFalse(bare_metal.ensure_runner()["built"])
+                probes.write_text("second")
+                self.assertTrue(bare_metal.ensure_runner()["ok"])
+                self.assertNotEqual(first, (out / "build.json").read_bytes())
+                self.assertEqual((out / probes.name).read_text(), "second")
+                (out / probes.name).unlink()
+                self.assertTrue(bare_metal.ensure_runner()["ok"])
+                self.assertEqual((out / probes.name).read_text(), "second")
+
     def test_sampling_and_unavailable_metadata(self):
         obj = spec()
         obj["run"].update(graph=False, mode="bench", checks=1, cache="deployment")
@@ -367,6 +473,31 @@ class TestExecEngine(unittest.TestCase):
         self.parse(obj, False)
         self.assertNotIn("hot", self.execute(spec())[0])
 
+    def test_hot_displacement_scrub_and_shadow(self):
+        obj = spec()
+        obj["run"].update(soak_ms=0, window_ms=50)
+        result, _ = self.execute(obj, "check_scrub")
+        self.assertTrue(result["ok"], result)
+        result, files = self.execute(obj, "bad_shadow")
+        self.assertEqual(result["stage"], "determinism")
+        self.assertNotEqual(files["y.drift_a.bin"], files["y.drift_b.bin"])
+        self.assertTrue(self.execute(spec(), "no_async")[0]["ok"])
+        self.assertEqual(self.execute(obj, "no_async")[0]["stage"], "hot")
+        self.reject(["run", "window_ms"], 50)
+        for soak, window in ((0, 49), (60001, 50), (True, 50), (0, 60001)):
+            obj["run"].update(soak_ms=soak, window_ms=window)
+            self.parse(obj, False)
+
+    def test_hot_fp64_scrub_with_l2(self):
+        obj = spec()
+        obj["contract"]["buffers"]["y"] = buffer("out", "f64", (1,), axis="step")
+        for launch in obj["plan"]["launches"]:
+            launch["args"][0][3] = 8
+        obj["run"].update(cache="deployment", soak_ms=0, window_ms=50)
+        result, files = self.execute(obj, "fp64", extra=("--persist-l2", "w,16,32,128"))
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(len(files["y.bin"]), 16)
+
     def test_guard_poison_immutability_and_legacy_verdicts(self):
         for fault, stage in (("tail", "determinism"), ("under", "canary"), ("over", "canary"),
                              ("mutate", "input_immutability"), ("weight", "input_immutability"),
@@ -398,11 +529,75 @@ DRIVER = r"""
 #define FINISH ((CUfunction)11)
 #define LEGACY ((CUfunction)12)
 #define FLUSH ((CUfunction)13)
+#define EMPTY ((CUfunction)14)
+#define COPY ((CUfunction)15)
+#define FMA ((CUfunction)16)
+#define MMA32 ((CUfunction)17)
+#define MMA16 ((CUfunction)18)
+#define MMA8 ((CUfunction)19)
+#define FP8 ((CUfunction)20)
 static int fault(const char *name) {
     const char *s = getenv("TEST_FAULT");
     return s && !strcmp(s, name);
 }
 static int capture, running, measured, flushed, displaced, loaded, optin;
+static int probing, batch, batch_ms, warm_ms[4], tensor_index;
+static size_t limit = 5;
+static int policy, resets, node_attrs;
+static void *window_base;
+static void restored(void) {
+    assert(limit == 5 && !policy && resets == 1);
+}
+static int cuCtxGetLimit(size_t *out, int which) {
+    assert(which == 6);
+    if (limit == 5) assert(!atexit(restored));
+    *out = limit;
+    return 0;
+}
+static int cuCtxSetLimit(int which, size_t bytes) {
+    assert(which == 6 && (bytes == 16 || bytes == 5));
+    if (bytes == 5) assert(!policy && resets == 1);
+    limit = bytes == 5 ? 5 : fault("zero_l2") ? 0 : 12;
+    return 0;
+}
+static int cuCtxResetPersistingL2Cache(void) { assert(!policy); resets++; return 0; }
+static int cuStreamGetAttribute(CUstream st, int id, aasm_attr *attr) {
+    assert(st == (CUstream)42 && id == 1 && !policy);
+    memset(attr, 0, sizeof(*attr));
+    attr->accessPolicyWindow.num_bytes = 11;
+    return 0;
+}
+static int cuStreamSetAttribute(CUstream st, int id, const aasm_attr *attr) {
+    assert(st == (CUstream)42 && id == 1 && limit == 12);
+    aasm_window w = attr->accessPolicyWindow;
+    if (policy) {
+        assert(w.num_bytes == 11 && !w.base_ptr);
+        policy = 0;
+    } else {
+        assert(w.num_bytes == 32 && w.hitRatio == 0.375f && w.hitProp == 2 && w.missProp == 0);
+        if (fault("stream_error")) return 1;
+        window_base = w.base_ptr;
+        policy = 1;
+    }
+    return 0;
+}
+static int cuGraphGetNodes(CUgraph g, CUgraphNode *nodes, size_t *n) {
+    assert(g && policy && !capture);
+    if (nodes) {
+        assert(*n == 4);
+        for (unsigned i = 0; i < *n; i++) nodes[i] = (CUgraphNode)(uintptr_t)(i+1);
+    }
+    *n = 4;
+    return 0;
+}
+static int cuGraphNodeGetType(CUgraphNode node, int *type) {
+    assert(node); *type = 0; return 0;
+}
+static int cuGraphKernelNodeSetAttribute(CUgraphNode node, int id, const aasm_attr *attr) {
+    assert(node && id == 1 && attr->accessPolicyWindow.base_ptr == window_base);
+    node_attrs++;
+    return fault("node_error");
+}
 static int unused(void) { abort(); }
 static int cuInit(unsigned flags) { assert(!flags); return 0; }
 static int cuGetErrorName(int err, const char **name) { (void)err; *name = "TEST_ERROR"; return 0; }
@@ -414,9 +609,18 @@ static int cuCtxCreate(CUcontext *ctx, unsigned flags, CUdevice dev) {
 }
 static int cuCtxDestroy(CUcontext ctx) { assert(ctx == CTX && !loaded); return 0; }
 static int cuDeviceGet(CUdevice *dev, int i) { *dev = i; return 0; }
+static int cuDeviceGetName(char *name, int n, CUdevice dev) {
+    assert(n > 5 && !dev); strcpy(name, "test"); probing = 1; return 0;
+}
+static int cuDeviceGetUuid(CUuuid *uuid, CUdevice dev) { assert(!dev); memset(uuid, 0, 16); return 0; }
+static int cuDeviceTotalMem(size_t *bytes, CUdevice dev) { assert(!dev); *bytes = 1u << 30; return 0; }
 static int cuDeviceGetAttribute(int *v, int attr, CUdevice d) {
     assert(!d);
+    if (attr == 97 && fault("no_optin")) return CUDA_ERROR_INVALID_VALUE;
     *v = attr == CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR ? 9 :
+         attr == CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK ? 49152 :
+         attr == CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN ? 66560 :
+         attr == 108 ? 16 : attr == 109 ? 48 : attr == 38 ? 1024 :
          attr == CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR ? fault("mismatch") : 1;
     return 0;
 }
@@ -432,15 +636,31 @@ static int cuModuleLoadDataEx(CUmodule *out, const void *img, unsigned n, int *o
 static int cuModuleUnload(CUmodule m) { assert(m); loaded--; return 0; }
 static int cuModuleGetFunction(CUfunction *out, CUmodule m, const char *name) {
     assert(m);
+    if (probing) {
+        if (!strcmp(name, "probe_mma_s8_s32") && fault("symbol_error")) return 700;
+        if ((!strcmp(name, "probe_mma_s8_s32") && fault("legacy_probe")) ||
+            (!strcmp(name, "probe_mma_fp8_f32") && !fault("soak"))) return CUDA_ERROR_NOT_FOUND;
+        *out = !strcmp(name,"probe_empty") ? EMPTY : !strcmp(name,"probe_bw_copy") ? COPY :
+               !strcmp(name,"probe_fma_fp32") ? FMA : !strcmp(name,"probe_mma_f16_f32") ? MMA32 :
+               !strcmp(name,"probe_mma_f16_f16") ? MMA16 : !strcmp(name,"probe_mma_s8_s32") ? MMA8 : FP8;
+        return 0;
+    }
     *out = !strcmp(name,"compute") ? COMPUTE : !strcmp(name,"finish") ? FINISH :
            !strcmp(name,"legacy") ? LEGACY : FLUSH;
     return 0;
 }
 static int cuFuncGetAttribute(int *value, int attr, CUfunction f) {
-    (void)f; *value = attr == CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK ? 1024 : 0; return 0;
+    assert(f);
+    *value = attr == CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK ? 1024 :
+             attr == CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES ? 1024 :
+             attr == CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES ? 12 :
+             attr == CU_FUNC_ATTRIBUTE_NUM_REGS ? 37 : 48128;
+    return 0;
 }
 static int cuFuncSetAttribute(CUfunction f, int attr, int n) {
-    assert(f == COMPUTE && attr == 8 && n == 65536 && !capture); optin++; return 0;
+    assert(f == COMPUTE && attr == 8 && n == 65536 && !capture && !optin);
+    optin++;
+    return fault("optin_failure");
 }
 static int cuFuncGetParamInfo(CUfunction f, size_t i, size_t *offset, size_t *size) {
     if (i >= (f == COMPUTE ? 9u : 1u)) return CUDA_ERROR_INVALID_VALUE;
@@ -449,7 +669,15 @@ static int cuFuncGetParamInfo(CUfunction f, size_t i, size_t *offset, size_t *si
     return 0;
 }
 static int cuOccupancyMaxActiveBlocksPerMultiprocessor(int *n, CUfunction f, int threads, size_t smem) {
-    assert(f && threads == 32 && !smem); *n = !fault("residency"); return 0;
+    assert(f && threads == 32);
+    if (f == COMPUTE) {
+        assert(optin == 1 && (smem == 65536 || smem == 49152));
+        *n = fault("normal_residency") ? 0 : 2;
+    } else {
+        assert(!smem);
+        *n = !fault("residency");
+    }
+    return 0;
 }
 static int cuTensorMapEncodeTiled(CUtensorMap *t, int type, uint32_t rank, void *ptr,
     const uint64_t *dim, const uint64_t *pitch, const uint32_t *box, const uint32_t *stride,
@@ -461,6 +689,8 @@ static int cuTensorMapEncodeTiled(CUtensorMap *t, int type, uint32_t rank, void 
 }
 /* Exercise versioned dlsym fallback, independently of cuGetProcAddress. */
 int cuMemAlloc_v2(CUdeviceptr *ptr, size_t n) {
+    if (probing && n == (128u << 20)) n = 1;  /* bandwidth probe is a no-op */
+    else if (probing) assert(n == 4 * 4 * 256);
     assert(!capture && !running); *ptr = (uintptr_t)malloc(n); return *ptr ? 0 : 2;
 }
 static unsigned char shared[6] = {0,1,2,3,4,5};
@@ -474,7 +704,11 @@ static int cuMemGetAddressRange(CUdeviceptr *base, size_t *n, CUdeviceptr p) {
 static int cuIpcCloseMemHandle(CUdeviceptr p) {
     assert(mapped && p == (uintptr_t)shared); mapped = 0; return 0;
 }
-static int cuMemFree(CUdeviceptr p) { free((void *)(uintptr_t)p); return 0; }
+static int cuMemFree(CUdeviceptr p) {
+    assert(!policy && limit == 5);
+    free((void *)(uintptr_t)p);
+    return 0;
+}
 static int cuMemcpyHtoD(CUdeviceptr p, const void *src, size_t n) {
     assert(!running); memcpy((void *)(uintptr_t)p, src, n); return 0;
 }
@@ -483,12 +717,23 @@ static int cuMemcpyDtoH(void *dst, CUdeviceptr p, size_t n) {
 }
 static int cuMemsetD32(CUdeviceptr p, unsigned x, size_t n) {
     assert(!running);
+    if (probing && n == (32u << 20)) return 0;
     for (size_t i = 0; i < n; i++) ((unsigned *)(uintptr_t)p)[i] = x;
     return 0;
 }
 static int cuMemsetD32Async(CUdeviceptr p, unsigned x, size_t n, CUstream st) { assert(st == (CUstream)42); return cuMemsetD32(p, x, n); }
+static unsigned tail_bytes;
+static int cuMemsetD8Async(CUdeviceptr p, unsigned char x, size_t n, CUstream st) {
+    assert(st == (CUstream)42 && !running && n == 1);
+    memset((void *)(uintptr_t)p, x, n);
+    tail_bytes++;
+    return 0;
+}
 static int cuMemcpyDtoDAsync(CUdeviceptr d, CUdeviceptr p, size_t n, CUstream st) {
-    assert(st == (CUstream)42 && !running); memcpy((void *)(uintptr_t)d, (const void *)(uintptr_t)p, n); return 0;
+    assert(st == (CUstream)42 && !running);
+    memcpy((void *)(uintptr_t)d, (const void *)(uintptr_t)p, n);
+    if (fault("bad_shadow") && n == 6) *(unsigned char *)(uintptr_t)d ^= 1;
+    return 0;
 }
 static int cuStreamGetCtx(CUstream st, CUcontext *ctx) {
     *ctx = st == (CUstream)42 ? CTX : NULL; return 0;
@@ -501,13 +746,30 @@ static int cuStreamSynchronize(CUstream st) { (void)st; assert(!capture && !runn
 static int cuEventCreate(CUevent *ev, unsigned flags) { assert(!flags); *ev = (CUevent)1; return 0; }
 static int cuEventRecord(CUevent ev, CUstream st) {
     assert(ev && st && !capture);
-    if (!running) { assert(!displaced || flushed); flushed = 0; }
+    if (!running) {
+        assert(!displaced || flushed);
+        flushed = 0;
+        batch = batch_ms = 0;
+        if (fault("check_scrub") && measured >= 3) {
+            assert(tail_bytes == 6);  /* y[4:6], tmp[0:3], aux[0] */
+            tail_bytes = 0;
+        }
+    }
     running = !running; return 0;
 }
 static int cuEventSynchronize(CUevent ev) { assert(ev && !running); return 0; }
 static int cuEventDestroy(CUevent ev) { assert(ev); return 0; }
 static int cuEventElapsedTime(float *ms, CUevent start, CUevent end) {
     assert(start && end && !running);
+    if (batch_ms) {
+        if (batch == 10) assert(!fault("soak") || warm_ms[tensor_index] >= 12);
+        else {
+            assert(batch == 3 || batch == 8);
+            warm_ms[tensor_index] += batch_ms;
+        }
+        *ms = (float)batch_ms;
+        return 0;
+    }
     *ms = fault("zero_time") ? 0 : (float)((measured + 2) % 3 + 1); measured++; return 0;
 }
 typedef struct { CUfunction f; unsigned char *p[6]; uint32_t step; } call;
@@ -521,12 +783,19 @@ static int run(call c) {
     int late = ++total > 400;  /* only the hot window launches this often */
     if (fault("skip_late") && late) return 0;  /* trusts what the last call left behind */
     if (c.f == FINISH) { y[0]++; y[1]++; y[2]++; return 0; }
+    if (fault("fp64")) {
+        uint64_t bits;
+        memcpy(&bits, y, 8);
+        assert((bits & UINT64_C(0x7ff8000000000000)) == UINT64_C(0x7ff8000000000000));
+        memset(y, 0, 8);
+    }
     for (int i = 0; i < (fault("tail") ? 2 : 3); i++) y[i] = x[i] + c.step;
     if (fault("under")) y[-1]++;
-    if (fault("over") || (fault("over_late") && late)) y[3]++;
-    if (fault("mutate") || (fault("mutate_late") && late)) x[0]++;
+    if (fault("over") || (fault("over_late") && total == 403)) y[3]++;
+    if (fault("mutate") || (fault("mutate_late") && late)) x[0] |= 128;
     if (fault("late") && measured == 2 && running) y[0]++;
     if (c.f == COMPUTE) {
+        if (policy) assert(c.p[4] + 16 == window_base);
         c.p[2][0]++; c.p[3][0]++;
         if (fault("state")) c.p[2][-1]++;
         if (fault("io")) c.p[3][3]++;
@@ -538,13 +807,29 @@ static int run(call c) {
 static int cuLaunchKernel(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx,
     unsigned by, unsigned bz, unsigned smem, CUstream st, void **args, void **extra) {
     assert(st == (CUstream)42 && !extra);
+    if (probing) {
+        if (f == EMPTY || f == COPY || f == FMA) return 0;
+        assert(gx == 4 && bx == 256 && !smem);
+        uint32_t *sink = (uint32_t *)(uintptr_t)*(CUdeviceptr *)args[0], iters = *(uint32_t *)args[1];
+        unsigned words = fault("legacy_probe") || f == FP8 ? 1 : gx * bx;
+        if (fault("missing_lane")) words--;
+        for (unsigned i = 0; i < words; i++)
+            sink[i] = fault("stationary") || (fault("legacy_probe") && f == MMA16) ? 0 : i + iters;
+        if (running) {
+            assert(iters == 4097);
+            tensor_index = (int)((uintptr_t)f - (uintptr_t)MMA32);
+            batch_ms = f == MMA32 ? 2 : 1;
+            batch++;
+        }
+        return 0;
+    }
     if (f == FLUSH) { assert(!running && !capture); flushed = displaced = 1; return 0; }
     assert(gx == 1 && gy == 1 && gz == 1 && bx == 32 && by == 1 && bz == 1);
     call c = {.f = f};
     for (int i = 0; i < (f == COMPUTE ? 6 : f == LEGACY ? 2 : 1); i++)
         c.p[i] = (unsigned char *)(uintptr_t)*(uint64_t *)args[i];
     if (f == COMPUTE) {
-        assert(optin && smem == 65536 && *(uint32_t *)args[7] == 0x89abcdef);
+        assert(optin && (smem == 65536 || smem == 49152) && *(uint32_t *)args[7] == 0x89abcdef);
         assert(((CUtensorMap *)args[8])->opaque[0] == (uintptr_t)c.p[4]);
         c.step = *(uint32_t *)args[6];
     }
@@ -559,10 +844,10 @@ static int cuStreamBeginCapture(CUstream st, int mode) {
     assert(st && !mode && !capture); capture = 1; return 0;
 }
 static int cuStreamEndCapture(CUstream st, CUgraph *out) {
-    assert(st && capture && count == 4); capture = 0; *out = (CUgraph)1; return 0;
+    assert(st && capture && (probing || count == 4)); capture = 0; *out = (CUgraph)1; return 0;
 }
 static int cuGraphInstantiateWithFlags(CUgraphExec *exec, CUgraph g, unsigned long long flags) {
-    assert(g && !flags); *exec = (CUgraphExec)1; return 0;
+    assert(g && !flags && (!policy || node_attrs == 4)); *exec = (CUgraphExec)1; return 0;
 }
 static int cuGraphLaunch(CUgraphExec g, CUstream st) {
     assert(g && st && !capture);
@@ -575,13 +860,14 @@ static int cuGraphExecDestroy(CUgraphExec g) { assert(g); return 0; }
 int cuGetProcAddress_v2(const char *name, void **out, int ver, uint64_t flags, int *status) {
     assert(!flags && ver > 0); *status = 0;
     if (!strcmp(name,"cuFuncGetParamCount") || !strcmp(name,"cuFuncLoad") ||
-        !strcmp(name,"cuMemAlloc")) { *out = NULL; return 0; }
+        !strcmp(name,"cuMemAlloc") || (fault("no_l2_api") && !strcmp(name,"cuCtxGetLimit")) ||
+        (fault("no_async") && !strcmp(name,"cuMemcpyDtoDAsync")) ||
+        (fault("no_occupancy") && !strcmp(name,"cuOccupancyMaxActiveBlocksPerMultiprocessor"))) {
+        *out = NULL; return 0;
+    }
     #define FIND(fn,version,suffix,args) if (!strcmp(name,#fn)) { *out = (void *)fn; return 0; }
     #define cuCtxPushCurrent unused
     #define cuCtxPopCurrent unused
-    #define cuDeviceGetName unused
-    #define cuDeviceGetUuid unused
-    #define cuDeviceTotalMem unused
     #define cuCtxSynchronize unused
     #define cuMemAlloc unused
     #define cuIpcGetMemHandle unused

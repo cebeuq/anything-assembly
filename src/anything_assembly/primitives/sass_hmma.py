@@ -1,4 +1,4 @@
-"""Direct raw ELF64 .cubin arch detector, 23-bit Ampere/Ada control-code decoder & HMMA scheduler."""
+"""Direct raw ELF64 .cubin arch detector, 23-bit Ampere/Ada control-code decoder & HMMA/IMMA scheduler."""
 
 from __future__ import annotations
 
@@ -43,8 +43,8 @@ def detect_cubin_arch(cubin_bytes: bytes) -> dict[str, Any]:
             "sm_num": None,
             "arch": "unknown",
             "arch_accel": "unknown",
-            "ctrl_word_format": "ampere_ada_23bit_assumed",
-            "ctrl_word_patchable": True,
+            "ctrl_word_format": "unknown",
+            "ctrl_word_patchable": False,
         }
     is_ampere_ada = sm_num in AMPERE_ADA_SMS
     arch = f"sm_{sm_num}"
@@ -95,11 +95,15 @@ def encode_ampere_ctrl(
 
 def parse_cubin_text_sections(cubin_bytes: bytes) -> dict[str, tuple[int, int]]:
     """Zero-dependency ELF64 parser returning {section_name: (file_offset, section_size)} for .text.* sections."""
-    assert cubin_bytes[:4] == b"\x7fELF" and cubin_bytes[4] == 2
+    detect_cubin_arch(cubin_bytes)
     e_shoff = struct.unpack_from("<Q", cubin_bytes, 40)[0]
     e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", cubin_bytes, 58)
+    if e_shentsize < 64 or e_shstrndx >= e_shnum or e_shoff + e_shentsize * e_shnum > len(cubin_bytes):
+        raise ValueError("invalid ELF section table")
     str_sh_off = e_shoff + e_shstrndx * e_shentsize
     shstr_off, shstr_sz = struct.unpack_from("<QQ", cubin_bytes, str_sh_off + 24)
+    if shstr_off + shstr_sz > len(cubin_bytes):
+        raise ValueError("invalid ELF string table")
     shstr = cubin_bytes[shstr_off : shstr_off + shstr_sz]
     sections: dict[str, tuple[int, int]] = {}
     for i in range(e_shnum):
@@ -107,8 +111,12 @@ def parse_cubin_text_sections(cubin_bytes: bytes) -> dict[str, tuple[int, int]]:
         sh_name = struct.unpack_from("<I", cubin_bytes, off)[0]
         sh_offset, sh_size = struct.unpack_from("<QQ", cubin_bytes, off + 24)
         end = shstr.find(b"\x00", sh_name)
+        if end < 0:
+            raise ValueError("invalid ELF section name")
         name = shstr[sh_name:end].decode("utf-8", errors="ignore")
         if name.startswith(".text."):
+            if sh_offset + sh_size > len(cubin_bytes):
+                raise ValueError("invalid ELF text section")
             sections[name] = (int(sh_offset), int(sh_size))
     return sections
 
@@ -155,12 +163,22 @@ def disassemble_cubin_kernels(cubin_path: Path) -> dict[str, list[dict[str, Any]
 
 
 def summarize_hmma_sass(kernels: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
-    """Summarize HMMA/LDSM/LDGSTS counts, stalls, yields, reuse bits, and spills per kernel."""
+    """Summarize matrix instructions, LDSM/LDGSTS counts, stalls, yields, reuse bits, and spills per kernel."""
     summary: dict[str, Any] = {}
     for sec, insns in kernels.items():
         c = Counter(x["fam"] for x in insns)
         hmma = [x for x in insns if x["fam"] == "HMMA"]
+        imma = [x for x in insns if x["fam"] == "IMMA"]
         summary[sec] = {
+            "imma": len(imma),
+            "imma_stalls": dict(sorted(Counter(x["ctrl"]["stall"] for x in imma).items())),
+            "imma_yields": dict(sorted(Counter(x["ctrl"]["yield"] for x in imma).items())),
+            "imma_reuse": sum(1 for x in imma if x["ctrl"]["reuse"] != 0),
+            "hgmma": c["HGMMA"],
+            "utchmma": c["UTCHMMA"],
+            "utcqmma": c["UTCQMMA"],
+            "depbar": c["DEPBAR"],
+            "bar": c["BAR"],
             "total_insns": len(insns),
             "hmma": len(hmma),
             "ldsm": c["LDSM"],
@@ -178,11 +196,13 @@ def patch_cubin_hmma_schedule(
     sections: dict[str, tuple[int, int]],
     kernels: dict[str, list[dict[str, Any]]],
     policy: str,
-    target_substrs: tuple[str, ...] = ("gemm", "flash_attn"),
+    target_substrs: tuple[str, ...] = ("gemm", "flash_attn", "moe_", "gdn_", "qsa_", "hc_", "pf_"),
     force_unverified_arch: bool = False,
 ) -> tuple[bytes, int]:
     """Patch Ampere/Ada 23-bit scheduling control words in-place inside ELF .text.* sections."""
     arch_info = detect_cubin_arch(orig_bytes)
+    if arch_info["sm_num"] is None:
+        raise ValueError("Unknown SM architecture cannot be patched")
     if not arch_info["ctrl_word_patchable"] and not force_unverified_arch:
         raise ValueError(
             f"Refusing to apply Ampere/Ada 23-bit control-word patch to {arch_info['arch']} cubin "
@@ -195,6 +215,8 @@ def patch_cubin_hmma_schedule(
             continue
         insns = kernels.get(sec, [])
         for k, ins in enumerate(insns):
+            if sec_off < 0 or sec_off + sec_sz > len(out) or ins["idx"] < 0:
+                raise ValueError("invalid SASS section or instruction offset")
             if ins["idx"] * 16 + 16 > sec_sz:
                 continue
             hi_off = sec_off + ins["idx"] * 16 + 8
@@ -202,21 +224,27 @@ def patch_cubin_hmma_schedule(
             ctrl = decode_ampere_ctrl(hi_cur)
             hi_new = hi_cur
 
+            if ins["fam"] not in ("HMMA", "IMMA"):
+                continue
+            pair = (k + 1 < len(insns) and insns[k + 1]["fam"] in ("HMMA", "IMMA")
+                    and insns[k + 1]["idx"] == ins["idx"] + 1)
             if policy == "hmma_noyield":
-                if ins["fam"] == "HMMA" and ctrl["yield"] == 0:
+                if ctrl["yield"] == 0:
                     hi_new = encode_ampere_ctrl(hi_cur, yld=1)
             elif policy == "hmma_yield":
-                if ins["fam"] == "HMMA" and ctrl["yield"] == 1:
+                if ctrl["yield"] == 1:
                     hi_new = encode_ampere_ctrl(hi_cur, yld=0)
             elif policy.startswith("hmma_pair_stall_"):
                 st = int(policy.split("_")[-1])
-                if ins["fam"] == "HMMA" and k + 1 < len(insns) and insns[k + 1]["fam"] == "HMMA":
-                    r_cur = ins["regs"][0] if ins["regs"] else -1
-                    r_nxt = insns[k + 1]["regs"][0] if insns[k + 1]["regs"] else -2
-                    if r_cur != r_nxt and ctrl["wr_bar"] == 7 and ctrl["rd_bar"] == 7:
+                if pair:
+                    # Conservatively model four-register ranges including A, B and C.
+                    regs, following = ins["regs"], insns[k + 1]["regs"]
+                    if (len(regs) >= 3 and len(following) >= 3
+                            and all(abs(regs[0] - r) >= 4 for r in following)
+                            and ctrl["wr_bar"] == ctrl["rd_bar"] == 7 and not ctrl["wait"]):
                         hi_new = encode_ampere_ctrl(hi_cur, stall=st, yld=1)
             elif policy == "hmma_reuse_rb":
-                if ins["fam"] == "HMMA" and k + 1 < len(insns) and insns[k + 1]["fam"] == "HMMA":
+                if pair:
                     if len(ins["regs"]) >= 3 and len(insns[k + 1]["regs"]) >= 3:
                         new_r = ctrl["reuse"]
                         if ins["regs"][1] == insns[k + 1]["regs"][1]:
@@ -231,3 +259,10 @@ def patch_cubin_hmma_schedule(
                 n_patched += 1
 
     return bytes(out), n_patched
+
+
+def profile_cubin_local(cubin_path: Path | str) -> dict[str, Any]:
+    """Use the CLI's existing profiler without importing the CLI during package import."""
+    from ..cli import profile_cubin_local as profile
+
+    return profile(cubin_path)

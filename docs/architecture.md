@@ -34,7 +34,7 @@
 
 ## 1. Control Plane & Transport (`client.py`, `cli.py`, `mcp_server.py`)
 
-- **Zero runtime dependencies:** Every local module (`cli.py`, `client.py`, `setup_wizard.py`, `evidence.py`, `ingest.py`, `mcp_server.py`, `primitives/sass_hmma.py`, `primitives/vit_mma.py`, `primitives/ptx_mma.py`, `primitives/arch_kernels.py`) uses only the Python 3.11+ standard library.
+- **Zero runtime dependencies:** Every local module (`cli.py`, `client.py`, `setup_wizard.py`, `evidence.py`, `ingest.py`, `mcp_server.py`, `crypto.py`, `pack.py`, `contracts.py`, `runtime.py`, `trace.py`, `bare_metal.py`, and everything in `primitives/`, including `primitives/prefill/`) uses only the Python 3.11+ standard library. `trace.py` and `runtime.py` work on your PyTorch modules, and import PyTorch only when you call them.
 - **Transport resolution order (`resolve_worker_connection`):**
   1. `AASM_WORKER_URL` — direct HTTP connection to an existing worker.
   2. `AASM_SSH_HOST` — ephemeral local SSH port forward (`AASM_TUNNEL_PORT` → `AASM_REMOTE_PORT`, defaults `17420 → 7420`).
@@ -45,11 +45,11 @@
 
 ## 2. Roofline Planner (`ingest.py`)
 
-Before emitting a single instruction, `aasm ingest` (or MCP `aasm_ingest_model`) ingests either a built-in preset (`qwen3.5-0.8b`, `dinov2-vit-b14`, `llama-3-8b`, `qwen3-1.7b`, `ergo-1.1t`), a Hugging Face `config.json`, or a custom architecture JSON and computes:
+Before emitting a single instruction, `aasm ingest` (or MCP `aasm_ingest_model`) ingests either a built-in preset (`qwen3.5-0.8b`, `dinov2-vit-b14`, `llama-3-8b`, `qwen3-1.7b`, `ergo-1.1t`, `qwen4-35b-a3b`), a Hugging Face `config.json`, or a custom architecture JSON and computes:
 
 - Active vs. total parameters and active FLOPs per step (`tok` or `img`).
 - Compulsory DRAM bytes across three lanes: **BF16**, **BF12 (100% lossless 12-bit)**, and **W4A16**.
-- Arithmetic intensity vs. the selected GPU's FP32-acc, FP16-acc, FP8, and FP4 ridge points across **12 built-in GPU profiles**: `rtx3060`, `rtx3090`, `a100-80g`, `cmp170hx`, `l40s`, `rtx4090`, `h100`, `h100-pcie`, `h200`, `b200`, `rtx5090`, `rtxpro6000` (plus convenience aliases).
+- Arithmetic intensity vs. the selected GPU's FP32-acc, FP16-acc, FP8, and FP4 ridge points across **12 built-in GPU profiles**: `rtx3060`, `rtx3090`, `a100-40g`, `a100-80g`, `cmp170hx`, `rtx4090`, `l40s`, `h100-pcie`, `h100`, `h200`, `rtx5090`, `b200` (plus convenience aliases).
 - Dominant bottleneck diagnosis (`memory-bound` vs. `compute-bound`) and the recommended **R0–R6** rung plus exact `anything_assembly.primitives` and `guidance` playbooks (`arch/sm80`, `arch/sm86`, `arch/sm89`, `arch/sm90`, `arch/sm100`, `arch/sm120`) to load next.
 
 ---
@@ -68,9 +68,9 @@ Modeled on `rea` Evidence Pages, `evidence.py` persists structured run artifacts
 
 The agent **never edits** the referee harness, timing loop, or tolerance contract. Inside the GPU worker:
 
-1. **Pure-C Driver Runner (`runner/aasm_run.c`):** Links only `libcuda.so.1` and `libm`. Eliminates Python overhead from timed loops using `cuEventElapsedTime` and optional CUDA Graph replay.
+1. **Pure-C Driver Runner (`runner/aasm_run.c`):** Links only `libc`, `libdl`, `libpthread` and `libm`, and opens `libcuda.so.1` with `dlopen` at run time. Eliminates Python overhead from timed loops using `cuEventElapsedTime` and optional CUDA Graph replay.
 2. **CUDA IPC Fixture Custody:** Reference fixtures stay resident in GPU memory across disposable candidate subprocesses, allowing illegal-memory-access crashes to recover in `<250 ms` with zero PCIe reload.
-3. **Output & Input Integrity:** Output buffers are prefilled with NaN sentinels and bracketed by randomized 4 KiB canary guard zones; input buffers are hashed before and after launch to catch silent input corruption.
+3. **Output & Input Integrity:** Every byte of an output buffer is prefilled with a poison pattern, in two runs with two different patterns, so bytes the kernel never wrote are found. Output buffers are also bracketed by randomized 4 KiB canary guard zones; input buffers are hashed before and after launch to catch silent input corruption.
 4. **Adversarial Verification:** Hidden non-power-of-2 shapes (`1, 7, 15, 17, 31, 33, 127, 129, 1025`), zeros, outliers, subnormals, two-run determinism checks, and `compute-sanitizer` (`memcheck` / `racecheck`).
 5. **Physics Lie Detector:** Any timing implying DRAM bandwidth or Tensor Core throughput `> 1.05×` the empirically probed hardware ceiling (`aasm hw probe`) is automatically marked `physics_ok: false` and rejected.
 

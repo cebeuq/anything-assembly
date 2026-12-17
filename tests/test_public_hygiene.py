@@ -21,6 +21,7 @@ FORBIDDEN_INFRA_TOKENS: tuple[str, ...] = (
     "kl" + "aus-hub",
     "100." + "80." + "232.",
     "tail" + "2124a5",
+    "/us" + "ers/",  # a macOS home directory; lines are lowercased before the search
 )
 
 SCAN_TARGETS: tuple[str, ...] = (
@@ -30,6 +31,8 @@ SCAN_TARGETS: tuple[str, ...] = (
     "docs",
     "pyproject.toml",
     "docker",
+    "examples",
+    "runner",
     "tests",
     ".github",
 )

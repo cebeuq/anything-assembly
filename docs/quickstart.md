@@ -7,17 +7,11 @@
 ## 1. Install
 
 ```bash
-# Run directly with uvx (no global install)
-uvx anything-assembly --help
-
-# Or install into a project environment
-uv pip install anything-assembly
-
-# From a local git checkout
 git clone https://github.com/cebeuq/anything-assembly.git
 cd anything-assembly
 uv sync
-uv run aasm --help
+source .venv/bin/activate
+aasm --help
 ```
 
 ---
@@ -55,6 +49,9 @@ aasm ingest qwen3.5-0.8b --gpu rtx3060
 aasm ingest llama-3-8b --gpu b200
 aasm ingest /path/to/huggingface/config.json --gpu rtx5090 --save
 
+# Plan prompt processing (prefill) instead of decode, at a 270 W power limit
+aasm ingest qwen4-35b-a3b --gpu rtx3090 --mode prefill --seq-len 8192 --power-limit 270
+
 # Verify built-in multi-arch PTX/SASS theorems & emitters (SM 8.0–12.0a)
 aasm primitives --verify
 
@@ -91,6 +88,8 @@ aasm worker start --host 127.0.0.1 --port 7420
 
 aasm doctor
 aasm hw probe --devices auto
+# Load the GPU for 350 ms before each compute probe, for the rates it sustains under a power limit
+aasm hw probe --devices auto --soak-ms 350
 ```
 
 `aasm worker start` automatically compiles `aasm_run` and `libaasm.so` into `~/.cache/aasm/bin/` from the bundled C sources (linking only `libc`, `libdl`, `libpthread`, `libm`, and dynamically opening `libcuda.so.1` at runtime).
@@ -100,13 +99,16 @@ aasm hw probe --devices auto
 Start the isolated worker container bound to `127.0.0.1:7420`:
 
 ```bash
-export AASM_CUDA_ARCH=auto        # auto, or sm_80 / sm_86 / sm_89 / sm_90a / sm_100a / sm_120a
-export AASM_GPU_DEVICES=all       # or "0" / "0,1"
+export AASM_CUDA_ARCH=auto        # auto, or sm_80 / sm_86 / sm_89 (default) / sm_90a / sm_100a / sm_120a
 
 docker compose -f docker/compose.worker.yaml up -d --build
 aasm doctor
 aasm hw probe --devices auto
 ```
+
+This container sees every GPU on the host; choose GPUs per command with `--devices` or `--device`. To limit the
+container itself, use `docker/compose.worker-sm86.yaml` (Ampere `sm_86` only), which reads `AASM_GPU_DEVICES`
+(`all`, `0` or `0,1`).
 
 ### Mode C — Remote GPU Worker Over SSH Tunnel
 
@@ -134,7 +136,11 @@ aasm doctor
 
 ```bash
 # Trace any PyTorch model entrypoint, rank hotspots by (t_measured - t_SOL), and emit aasm-contract/1 drafts
+# make_model returns (model, inputs) or (model, inputs, kwargs)
 aasm trace path/to/model.py:make_model --gpu rtx4090 --save
+
+# Trace prompt processing: make_model gets mode="prefill" if it accepts it, and attention counts as causal
+aasm trace my_package.model:make_model --gpu rtx3090 --mode prefill
 
 # Inspect and cryptographically verify a signed .aasm-pack bundle offline (no GPU needed)
 aasm pack inspect dit_adaln_sm89.aasm-pack.tar.gz
@@ -155,11 +161,14 @@ y = model(x, scale, shift)   # runs native libaasm.so on torch.cuda.current_stre
 print(aasm.patch_stats(model))
 aasm.unpatch(model)          # 100% reversible
 ```
-```
+
+`pack` also takes a list. Packs for the same module are tried in order, and the first whose guards match the call
+runs it, so you can ship one pack per prompt length. `module_path` may be a glob: `layers.*.mlp` patches that block
+in every layer.
 
 ---
 
-## 5. Verify the Hardware Referee & Build Your First Kernel
+## 6. Verify the Hardware Referee & Build Your First Kernel
 
 ```bash
 # Confirm byte-identical SASS round-trip and live patched cubin execution
@@ -176,7 +185,7 @@ aasm eval my_kernel.ptx --entry my_entry --contract fused_silu_mul_f32 --device 
 aasm eval my_kernel.ptx --entry my_entry --contract-file my_oracle.py --device 0
 
 # Profile a kernel with Nsight Compute (falls back gracefully if perf counters are restricted)
-aasm ncu my_kernel.ptx --entry my_entry --device 0 --save
+aasm ncu my_kernel.ptx --entry my_entry --contract fused_silu_mul_f32 --device 0
 
 # Read back the retained Claim Card cleanly
 aasm runs show latest --section claim_card

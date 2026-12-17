@@ -106,6 +106,7 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
         "l2_mb": 72.0,
         "dram_bw_peak_gb_s": 1008.0,
         "dram_bw_gb_s": 910.0,
+        # GeForce drivers cap FP16 products summed in FP32 at half the FP16-sum rate; the L40S has no cap.
         "tc_fp16_fp32acc_tflops": 165.2,
         "tc_fp16_fp16acc_tflops": 330.3,
         "tc_fp8_tflops": 330.3,
@@ -712,7 +713,7 @@ def _work_groups(spec: dict[str, Any], bpw: float | None) -> list[dict[str, Any]
     if arch == "hybrid_deltanet_moe_transformer":
         for name, count, weights, bits in spec["linear_groups"]:
             linear(name, count, weights, bits)
-        experts(int(spec["num_layers"]), int(spec["moe_intermediate_size"]), 3, spec["expert_bpw"])
+        experts(int(spec.get("num_moe_layers", spec["num_layers"])), int(spec["moe_intermediate_size"]), 3, spec["expert_bpw"])
         n, h, k, v = spec["gdn"]
         rows.append({"name": "gdn_recurrence", "kind": "gdn", "count": n, "cells": h * k * v})
         attention(*spec["attention"])
@@ -834,7 +835,7 @@ def _compute_grouped(spec: dict[str, Any], batch_size: int, seq_len: int) -> dic
     att = next(g for g in rows if g["kind"] == "attention")
     flops = 2 * active + 6 * gdn["count"] * gdn["cells"] + 4 * att["count"] * att["heads"] * att["head_dim"] * seq_len
     fixed = gdn["count"] * gdn["cells"] * 8 + att["count"] * 4 * att["kv_heads"] * att["head_dim"] * seq_len
-    embed = int(spec["vocab_size"]) * int(spec["hidden_size"])
+    embed = 0 if spec.get("tie_word_embeddings") else int(spec["vocab_size"]) * int(spec["hidden_size"])
     return {
         "total_params": total + embed, "active_params": active, "total_linear_params": total + embed,
         "active_linear_params": sum(g["count"] * g["weights"] * used[id(g)] for g in linear), "non_linear_params": 0,
@@ -854,6 +855,72 @@ def _compute_model_metrics(spec: dict[str, Any], batch_size: int, seq_len: int |
     if arch == "sparse_moe_transformer":
         return _compute_sparse_moe(spec, batch_size, seq_len or 1)
     return _compute_dense_llm(spec, batch_size, seq_len or 1)
+
+
+def _quantized_bits(raw: dict[str, Any], tensors: str, default: float) -> float:
+    """Stored bits per weight, scales included, that ModelOpt's ``quantized_layers`` gives the named tensors."""
+    layers = (raw.get("quantization_config") or {}).get("quantized_layers") or {}
+    quant = next((q for name, q in layers.items() if tensors in name and not name.startswith("mtp.")), None)
+    algo = str((quant or {}).get("quant_algo", "")).upper()
+    if not algo:
+        return default
+    group = int(quant.get("group_size") or 0)
+    if "FP4" in algo:
+        return 4.0 + (8.0 / group if group else 0.0)  # one FP8 scale per group
+    if "INT4" in algo or "INT8" in algo:
+        return (4.0 if "INT4" in algo else 8.0) + (16.0 / group if group else 0.0)  # one FP16 scale per group
+    return 8.0 if "FP8" in algo else default
+
+
+def _hybrid_moe_spec(raw: dict[str, Any], cfg: dict[str, Any], base: dict[str, Any], n_experts: int) -> dict[str, Any]:
+    """Hybrid DeltaNet model whose MLPs are mixtures of experts, as the row-per-weight-kind spec of the presets.
+
+    ``base`` is the same model's dense hybrid spec. N-gram (per-layer) embeddings and the MTP head are not counted.
+    """
+    d, layers = base["hidden_size"], base["num_layers"]
+    n_gdn, n_fa = base["num_gdn_layers"], base["num_fa_layers"]
+    stored = 32.0 if "32" in str(cfg.get("dtype") or cfg.get("torch_dtype") or "") else 16.0
+    groups: list[list[Any]] = []
+
+    def group(name: str, count: int, *parts: tuple[str, int]) -> None:
+        weights = sum(n for _, n in parts)
+        if count and weights:
+            groups.append([name, count, weights, sum(n * _quantized_bits(raw, t, stored) for t, n in parts) / weights])
+
+    v_total = base["gdn_heads"] * base["gdn_v_dim"]
+    group("gdn_projections", n_gdn, ("linear_attn.in_proj_qkv", base["gdn_conv_dim"] * d),
+          ("linear_attn.in_proj_z", v_total * d), ("linear_attn.out_proj", d * base["gdn_out_in"]))
+    group("gdn_small", n_gdn, ("linear_attn.in_proj_ba", 2 * base["gdn_heads"] * d),
+          ("linear_attn.conv1d", base["gdn_conv_dim"] * base["gdn_conv_k"]))
+    group("attention_projections", n_fa, ("self_attn.q_proj", base["fa_qkv_rows"] * d), ("self_attn.o_proj", d * base["fa_out_in"]))
+    hc, rank = int(cfg.get("hc_count") or 1), int(cfg.get("hc_lowrank") or 0)
+    if hc > 1 and rank:  # two per layer, one around attention and one around the MLP
+        group("hyper_connections", 2 * layers, ("_hyper_connection", (rank + 2 * hc) * hc * d + hc * d * rank))
+        group("final_hyper_connection", 1, ("hyper_connection_mixer", 2 * rank * hc * d))
+    dense = len(cfg.get("mlp_only_layers") or []) or int(cfg.get("first_k_dense_replace") or 0)
+    shared = int(cfg.get("shared_expert_intermediate_size") or 0)
+    group("mlp", dense, ("mlp.up_proj", 3 * base["intermediate_size"] * d))
+    group("shared_expert", layers - dense, ("mlp.shared_expert.", 3 * shared * d))
+    group("router", layers - dense, ("mlp.gate", (n_experts + (1 if shared else 0)) * d))
+    return {
+        "id": base["id"],
+        "name": base["name"],
+        "kind": "llm",
+        "architecture": "hybrid_deltanet_moe_transformer",
+        "hidden_size": d,
+        "num_layers": layers,
+        "num_moe_layers": layers - dense,
+        "vocab_size": base["vocab_size"],
+        "num_experts": n_experts,
+        "num_experts_per_tok": int(cfg.get("num_experts_per_tok") or cfg.get("top_k") or 2),
+        "moe_intermediate_size": int(cfg.get("moe_intermediate_size") or base["intermediate_size"]),
+        "linear_groups": groups,
+        "expert_bpw": _quantized_bits(raw, "mlp.experts", stored),
+        "lm_head_bpw": _quantized_bits(raw, "lm_head", stored),
+        "gdn": [n_gdn, base["gdn_heads"], base["gdn_k_dim"], base["gdn_v_dim"]],
+        "attention": [n_fa, base["num_heads"], base["num_kv_heads"], base["head_dim"]],
+        "tie_word_embeddings": base["tie_word_embeddings"],
+    }
 
 
 def _normalize_config_json(raw: dict[str, Any], fallback_name: str) -> dict[str, Any]:
@@ -927,7 +994,11 @@ def _normalize_config_json(raw: dict[str, Any], fallback_name: str) -> dict[str,
     else:
         mlp_m = 2 if model_type in non_gated_types else 3
 
-    # Detect Hybrid DeltaNet / Linear Attention
+    n_experts = int(
+        cfg.get("num_local_experts") or cfg.get("n_routed_experts") or cfg.get("num_experts") or cfg.get("n_experts") or 0
+    )
+
+    # Detect Hybrid DeltaNet / Linear Attention, with dense or mixture-of-experts MLPs
     layer_types = cfg.get("layer_types")
     if isinstance(layer_types, list) and any("linear" in str(t) or "deltanet" in str(t) for t in layer_types):
         n_gdn = sum(1 for t in layer_types if "linear" in str(t) or "deltanet" in str(t))
@@ -938,7 +1009,7 @@ def _normalize_config_json(raw: dict[str, Any], fallback_name: str) -> dict[str,
         gdn_k_heads = int(cfg.get("linear_num_key_heads", gdn_v_heads))
         qkv_dim = gdn_k_heads * gdn_k_dim * 2 + gdn_v_heads * gdn_v_dim
         v_total = gdn_v_heads * gdn_v_dim
-        return {
+        hybrid = {
             "id": str(cfg.get("id") or fallback_name),
             "name": str(cfg.get("name") or cfg.get("_name_or_path") or fallback_name),
             "kind": "llm",
@@ -964,9 +1035,9 @@ def _normalize_config_json(raw: dict[str, Any], fallback_name: str) -> dict[str,
             "mlp_matrices": mlp_m,
             "tie_word_embeddings": tie,
         }
+        return _hybrid_moe_spec(raw, cfg, hybrid, n_experts) if n_experts > 1 else hybrid
 
     # Detect Sparse MoE
-    n_experts = int(cfg.get("num_local_experts") or cfg.get("n_routed_experts") or cfg.get("num_experts") or 0)
     if n_experts > 1:
         moe_inter = int(cfg.get("moe_intermediate_size") or inter)
         return {
@@ -1293,10 +1364,9 @@ def analyze_model(
     """Compute exact roofline model, DRAM traffic across BF16/BF12/W4A16, SOL ceilings, and aasm rung plan.
 
     Args:
-        target: Built-in preset name (`qwen3.5-0.8b`, `dinov2-vit-b14`, `llama-3-8b`,
-            `qwen3-1.7b`, `ergo-1.1t`), path to a HuggingFace `config.json` (or model directory),
+        target: Built-in preset name (one of `PRESET_NAMES`), path to a HuggingFace `config.json` (or model directory),
             or path to a custom JSON architecture spec.
-        gpu: Target GPU profile (`rtx3060`, `rtx3090`, `rtx4090`, `a100-80g`, `cmp170hx`, `h100`).
+        gpu: Target GPU profile (a key of `GPU_PROFILES`, such as `rtx3060` or `rtx4090`).
         batch_size: Tokens per decode step (LLM) or images per batch (Vision). Default 1.
         seq_len: Optional context length (LLM) or token count override (Vision). Prompt length in prefill mode.
         mode: `decode` (default) or `prefill`, which adds a `prefill` section with one row per layer kind.

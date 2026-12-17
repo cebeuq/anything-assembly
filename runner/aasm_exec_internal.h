@@ -26,6 +26,12 @@ typedef struct {
 } aasm_run_config;
 
 typedef struct {
+    char entry[65];
+    int block_threads, registers, static_bytes, local_bytes, active_blocks_per_sm;
+    uint32_t dynamic_bytes;
+} aasm_launch_info;
+
+typedef struct {
     uint32_t steps, buffer_count, image_count, launch_count;
     char oracle[65], policy[65], target[8];
     char (*images)[65];
@@ -42,6 +48,9 @@ void aasm_spec_free(aasm_spec *spec);
 int aasm_create_parsed(aasm_spec *spec, const aasm_image_v1 *images,
                        uint32_t count, aasm_plan_v1 **out);
 int aasm_load_driver(const aasm_cuda **out, int runner);
+int aasm_check_launch(CUdevice device, CUfunction fn, const char *entry,
+                      const uint32_t block[3], uint32_t smem, int first, aasm_launch_info *info);
+void aasm_copy_launch_info(const aasm_spec *spec, aasm_launch_info *dest);
 const char *aasm_cuda_error(void);
 #pragma GCC visibility pop
 #endif

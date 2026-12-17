@@ -13,6 +13,7 @@ import sys
 from typing import Any
 
 from anything_assembly.client import WorkerConnectionError, confirm_measurement_policy, connect_worker
+from anything_assembly.contracts import BUILTIN_CONTRACTS
 from anything_assembly.evidence import list_runs, read_run, resolve_runs_dir, save_run
 from anything_assembly.setup_wizard import SUPPORTED_CLIENTS, run_setup
 
@@ -552,13 +553,13 @@ def _format_human_sass_profile(data: dict[str, Any]) -> str:
 
 
 def _format_human_primitives(data: dict[str, Any]) -> str:
-    lines = ["anything-assembly Built-in SM86 PTX/SASS Primitives:"]
+    lines = ["anything-assembly Built-in PTX/SASS Primitives:"]
     for p in data.get("primitives", []):
         lines.append(f"  - {p}")
     verified = data.get("verified")
     if isinstance(verified, dict):
         lines.append("")
-        lines.append("Self-Verification: PASSED")
+        lines.append(f"Self-Verification: {'PASSED' if data.get('ok') else 'FAILED'}")
         for k, v in verified.items():
             lines.append(f"  {k}: {v}")
     return "\n".join(lines)
@@ -643,6 +644,7 @@ def _power_payload(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _build_parser() -> argparse.ArgumentParser:
+    contract_help = f"Built-in contract name ({', '.join(BUILTIN_CONTRACTS)})"
     json_parent = argparse.ArgumentParser(add_help=False)
     json_parent.add_argument(
         "--json",
@@ -736,7 +738,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_guid.add_argument("topic", nargs="?")
     p_guid.add_argument("--list", action="store_true", default=False)
 
-    p_prim = sub.add_parser("primitives", parents=[json_parent], help="Inspect or self-verify built-in SM86 PTX/SASS primitives")
+    p_prim = sub.add_parser("primitives", parents=[json_parent], help="Inspect or self-verify built-in PTX/SASS primitives (SM 8.0 to SM 12.0)")
     p_prim.add_argument("--verify", action="store_true", default=False, help="Run local mathematical & codegen self-tests")
 
     p_trace = sub.add_parser(
@@ -746,6 +748,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_trace.add_argument("target", help="Python target spec: path/to/file.py:factory_fn or module.path:factory_fn")
     p_trace.add_argument("--gpu", default="rtx3060", help="Target GPU profile for SOL roofline ranking (default: rtx3060)")
+    p_trace.add_argument("--mode", choices=["auto", "decode", "prefill"], default="auto",
+                         help="Pass to run: passed on to a factory with a 'mode' parameter; prefill counts attention as causal")
     p_trace.add_argument("--warmup", type=int, default=5, help="Warmup iterations before timing (default: 5)")
     p_trace.add_argument("--runs", type=int, default=15, help="Timed iterations per region (default: 15)")
     p_trace.add_argument("--export-pt2", default=None, help="Optional output path to export .pt2 bundle via torch.export")
@@ -798,6 +802,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_hw = sub.add_parser("hw", parents=[json_parent], help="Hardware probes and speed-of-light ceilings")
     p_hw.add_argument("action", choices=["probe"])
     p_hw.add_argument("--devices", default="auto", help="Comma-separated GPU indices or 'auto' (default: auto)")
+    p_hw.add_argument("--soak-ms", type=int, default=0, metavar="MS",
+                      help="Load the GPU this long before each compute probe, for sustained rates at the power limit (default: 0)")
     p_hw.add_argument("--no-save", action="store_true", default=False, help="Do not persist output to .aasm/runs/")
     p_hw.add_argument("--root", default=None, help="Project root for Evidence Store")
 
@@ -815,7 +821,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_ncu = sub.add_parser("ncu", parents=[json_parent], help="Profile a PTX kernel with Nsight Compute (ncu) for hardware roofline & warp stall counters")
     p_ncu.add_argument("ptx_file", help="Path to .ptx file")
-    p_ncu.add_argument("--contract", default=None, help="Built-in contract name (vec_add_f32, fused_silu_mul_f32, fused_rmsnorm_res_f32)")
+    p_ncu.add_argument("--contract", default=None, help=contract_help)
     p_ncu.add_argument("--contract-file", default=None, help="Optional Python custom contract oracle file")
     p_ncu.add_argument("--entry", required=True)
     p_ncu.add_argument("--arch", default="auto")
@@ -837,7 +843,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_ev = sub.add_parser("eval", parents=[json_parent], help="Verify & benchmark a PTX kernel against a referee contract")
     p_ev.add_argument("ptx_file")
-    p_ev.add_argument("--contract", default=None, help="Built-in contract name (vec_add_f32, fused_silu_mul_f32, fused_rmsnorm_res_f32)")
+    p_ev.add_argument("--contract", default=None, help=contract_help)
     p_ev.add_argument("--contract-file", default=None, help="Optional Python custom contract oracle file")
     p_ev.add_argument("--entry", required=True)
     p_ev.add_argument("--arch", default="auto")
@@ -941,50 +947,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "sass-profile":
         res = profile_cubin_local(args.cubin_file)
         if res.get("ok"):
-            res = _maybe_save_run("sass-profile", res, args.root, enabled=bool(args.save))
+            res = _maybe_save_run("sass_profile", res, args.root, enabled=bool(args.save))
         emit(res, as_json, cmd="sass-profile")
         return 0 if res.get("ok") else 1
 
     if args.cmd == "primitives":
-        from anything_assembly.primitives import (
-            decode_ampere_ctrl,
-            encode_ampere_ctrl,
-            verify_0x6400_q8_unpack,
-            verify_12bit_bf16_theorem_stdlib,
-            verify_arch_kernels,
-        )
-        from anything_assembly.primitives.vit_mma import generate_dinov2_ptx
+        from anything_assembly.primitives import PRIMITIVE_MODULES, verify_all_primitives
 
-        info: dict[str, Any] = {
-            "ok": True,
-            "primitives": [
-                "anything_assembly.primitives.ptx_mma (Multi-SM mma.sync.m16n8k16 W4A16 + dynamic Split-K L2 atomic + Tree Attention)",
-                "anything_assembly.primitives.lossless_bf16 (100% bit-exact 12-bit MMA BF16 + 0x6400 Q8 Cauchy-Schwarz)",
-                "anything_assembly.primitives.vit_mma (Multi-arch 128x64/128x32 3-stage cp.async XOR-swizzled GEMMs + FlashAttention-2)",
-                "anything_assembly.primitives.arch_kernels (Ada sm_89 FP8, Hopper sm_90a wgmma+TMA, Blackwell sm_120a FP4 & sm_100a tcgen05 TMEM)",
-                "anything_assembly.primitives.sass_hmma (Direct ELF64 arch detector + 23-bit Ampere/Ada control-code HMMA binary scheduler)",
-            ],
-        }
-        if args.verify:
-            bf16_ok = verify_12bit_bf16_theorem_stdlib()
-            q8_ok = verify_0x6400_q8_unpack()
-            hi = encode_ampere_ctrl(0, stall=4, yld=1, reuse=0x2)
-            ctrl = decode_ampere_ctrl(hi)
-            arch_checks = verify_arch_kernels()
-            assert bf16_ok and q8_ok and arch_checks["ok"]
-            assert ctrl["stall"] == 4 and ctrl["yield"] == 1 and ctrl["reuse"] == 2
-            vit_ptx = generate_dinov2_ptx()
-            assert "aasm_vit_flash_attn_f16" in vit_ptx and "mma.sync.aligned.m16n8k16" in vit_ptx
-            info["verified"] = {
-                "lossless_12bit_bf16_bit_exact": bf16_ok,
-                "bf16_states_proven": 2 * 15 * 128,
-                "q8_0x6400_exact": q8_ok,
-                "ampere_ctrl_roundtrip": True,
-                "vit_mma_ptx_lines": len(vit_ptx.splitlines()),
-                "multi_arch_kernels": arch_checks,
-            }
+        info = verify_all_primitives() if args.verify else {"ok": True, "primitives": list(PRIMITIVE_MODULES)}
         emit(info, as_json, cmd="primitives")
-        return 0
+        return 0 if info["ok"] else 1
 
     if args.cmd == "guidance":
         topics = sorted(p.stem.replace("_", "/") for p in GUIDANCE_DIR.glob("*.md"))
@@ -1010,10 +982,12 @@ def main(argv: list[str] | None = None) -> int:
         from anything_assembly.trace import load_python_entrypoint, trace_pytorch_model
 
         try:
-            model_or_fn, sample_inputs = load_python_entrypoint(args.target)
+            model_or_fn, sample_inputs, sample_kwargs = load_python_entrypoint(args.target, mode=args.mode)
             res = trace_pytorch_model(
                 model_or_fn,
                 sample_inputs,
+                example_kwargs=sample_kwargs,
+                mode=args.mode,
                 gpu=args.gpu,
                 warmup=args.warmup,
                 runs=args.runs,
@@ -1099,7 +1073,11 @@ def main(argv: list[str] | None = None) -> int:
                 res = client.get("/doctor")
             elif args.cmd == "hw":
                 devs = _parse_devices_arg(args.devices)
-                res = client.post("/hw/probe", {"devices": devs})
+                probe: dict[str, Any] = {"devices": devs}
+                if args.soak_ms:
+                    probe["soak_ms"] = args.soak_ms
+                    client.timeout = 600.0  # several probes soak, one after another, on every GPU
+                res = client.post("/hw/probe", probe)
             elif args.cmd == "build":
                 src = Path(args.ptx_file).read_text(encoding="utf-8")
                 res = client.post("/build", {"ptx": src, "arch": args.arch})

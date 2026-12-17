@@ -5,7 +5,7 @@ Uses anything-assembly (`aasm`) PTX conventions: zero register spills, warp-shuf
 fused GroupedCausalConv + residual + RMSNorm, sliding-window GQA (16Q/2KV, head_dim=128,
 RoPE theta=1e7, partial=1.0), 2-stage top-16 extraction, and fused CandidateSelector greedy_path.
 """
-import os, struct, subprocess
+import os, shutil, struct, subprocess
 
 class PtxBuilder:
     def __init__(self):
@@ -62,7 +62,7 @@ class PtxBuilder:
 """)
 
     # 2. df_embed_nvfp4: embed M tokens (from target NVFP4 embed table) into single-stream [M, 2048] f32
-    # Grid = (M, 1), Block = 256 (each thread decodes 8 elements = 4 bytes, E4M3 scale idx = tid >> 1)
+    # Grid = (M, 1), Block = 256 (each thread decodes 8 elements = 4 bytes via 7-insn prmt.b32 E2M1 LUT)
     def emit_df_embed_nvfp4(self):
         self.emit("""
 .visible .entry df_embed_nvfp4(
@@ -72,11 +72,11 @@ class PtxBuilder:
     .param .u64 p_toks,
     .param .u64 p_out
 ) {
-    .reg .pred %p_nz, %p_neg;
-    .reg .u16 %rs_sc;
-    .reg .u32 %r_tid, %r_m, %r_tok, %r_w, %r_sc_idx, %r_b, %r_e, %r_m3, %r_bits, %r_nib, %r_mag, %r_sgn;
+    .reg .b16 %rh_0, %rh_1;
+    .reg .b32 %r_tid, %r_m, %r_tok, %r_w, %r_wh, %r_sc_idx, %r_b;
+    .reg .b32 %r_clo, %r_chi, %r_c80, %r_zero, %r_sel, %r_mag, %r_sgn, %r_s7, %r_hi4, %r_b0, %r_b1;
     .reg .u64 %rd_ew, %rd_es, %rd_es2, %rd_toks, %rd_out, %rd_off, %rd_a;
-    .reg .f32 %f_s2, %f_sc, %f_tot, %f_v;
+    .reg .f32 %f_s2, %f_sc, %f_tot, %f_o<8>;
 
     ld.param.u64 %rd_ew, [p_ew];
     ld.param.u64 %rd_es, [p_es];
@@ -91,58 +91,68 @@ class PtxBuilder:
     add.u64 %rd_a, %rd_toks, %rd_off;
     ld.global.u32 %r_tok, [%rd_a];
 
-    ld.global.f32 %f_s2, [%rd_es2];
+    ld.global.ca.f32 %f_s2, [%rd_es2];
+    mul.f32 %f_s2, %f_s2, 0f43800000; // fold 256.0 for branchless E4M3FN shl 7
 
     shr.u32 %r_sc_idx, %r_tid, 1;
     mul.wide.u32 %rd_off, %r_tok, 128;
     add.u64 %rd_a, %rd_es, %rd_off;
     cvt.u64.u32 %rd_off, %r_sc_idx;
     add.u64 %rd_a, %rd_a, %rd_off;
-    ld.global.u8 %rs_sc, [%rd_a];
-    cvt.u32.u16 %r_b, %rs_sc;
-    and.b32 %r_e, %r_b, 120;
-    shr.u32 %r_e, %r_e, 3;
-    and.b32 %r_m3, %r_b, 7;
-    setp.ne.u32 %p_nz, %r_e, 0;
-    @%p_nz bra $L_sc_norm;
-    cvt.rn.f32.u32 %f_sc, %r_m3;
-    mul.f32 %f_sc, %f_sc, 0f3B000000;
-    bra $L_sc_done;
-$L_sc_norm:
-    add.u32 %r_e, %r_e, 120;
-    shl.b32 %r_e, %r_e, 23;
-    shl.b32 %r_m3, %r_m3, 20;
-    or.b32 %r_bits, %r_e, %r_m3;
-    mov.b32 %f_sc, %r_bits;
-$L_sc_done:
+    ld.global.ca.u8 %r_b, [%rd_a];
+    and.b32 %r_b, %r_b, 0x7F;
+    shl.b32 %r_b, %r_b, 7;
+    cvt.u16.u32 %rh_0, %r_b;
+    cvt.f32.f16 %f_sc, %rh_0; // exact E4M3FN / 256.0 (no .ftz: preserves subnormals)
     mul.f32 %f_tot, %f_sc, %f_s2;
 
     mul.wide.u32 %rd_off, %r_tok, 1024;
     add.u64 %rd_a, %rd_ew, %rd_off;
     mul.wide.u32 %rd_off, %r_tid, 4;
     add.u64 %rd_a, %rd_a, %rd_off;
-    ld.global.u32 %r_w, [%rd_a];
+    ld.global.ca.u32 %r_w, [%rd_a];
+
+    mov.b32 %r_clo, 0x3E3C3800;
+    mov.b32 %r_chi, 0x46444240;
+    mov.b32 %r_c80, 0x80808080;
+    mov.b32 %r_zero, 0;
+
+    // Low 4 nibbles -> o0..o3
+    and.b32  %r_sel, %r_w, 0x7777;
+    prmt.b32 %r_mag, %r_clo, %r_chi, %r_sel;
+    prmt.b32 %r_sgn, %r_c80, %r_c80, %r_w;
+    shl.b32  %r_s7,  %r_sgn, 7;
+    lop3.b32 %r_hi4, %r_mag, %r_s7, %r_c80, 0xF8;
+    prmt.b32 %r_b0,  %r_hi4, %r_zero, 0x1404;
+    prmt.b32 %r_b1,  %r_hi4, %r_zero, 0x3424;
+    mov.b32 {%rh_0, %rh_1}, %r_b0; cvt.f32.f16 %f_o0, %rh_0; cvt.f32.f16 %f_o1, %rh_1;
+    mov.b32 {%rh_0, %rh_1}, %r_b1; cvt.f32.f16 %f_o2, %rh_0; cvt.f32.f16 %f_o3, %rh_1;
+    mul.f32 %f_o0, %f_o0, %f_tot; mul.f32 %f_o1, %f_o1, %f_tot;
+    mul.f32 %f_o2, %f_o2, %f_tot; mul.f32 %f_o3, %f_o3, %f_tot;
+
+    // High 4 nibbles -> o4..o7
+    shr.u32  %r_wh,  %r_w, 16;
+    and.b32  %r_sel, %r_wh, 0x7777;
+    prmt.b32 %r_mag, %r_clo, %r_chi, %r_sel;
+    prmt.b32 %r_sgn, %r_c80, %r_c80, %r_wh;
+    shl.b32  %r_s7,  %r_sgn, 7;
+    lop3.b32 %r_hi4, %r_mag, %r_s7, %r_c80, 0xF8;
+    prmt.b32 %r_b0,  %r_hi4, %r_zero, 0x1404;
+    prmt.b32 %r_b1,  %r_hi4, %r_zero, 0x3424;
+    mov.b32 {%rh_0, %rh_1}, %r_b0; cvt.f32.f16 %f_o4, %rh_0; cvt.f32.f16 %f_o5, %rh_1;
+    mov.b32 {%rh_0, %rh_1}, %r_b1; cvt.f32.f16 %f_o6, %rh_0; cvt.f32.f16 %f_o7, %rh_1;
+    mul.f32 %f_o4, %f_o4, %f_tot; mul.f32 %f_o5, %f_o5, %f_tot;
+    mul.f32 %f_o6, %f_o6, %f_tot; mul.f32 %f_o7, %f_o7, %f_tot;
 
     mul.wide.u32 %rd_off, %r_m, 8192;
     add.u64 %rd_out, %rd_out, %rd_off;
     mul.wide.u32 %rd_off, %r_tid, 32;
     add.u64 %rd_out, %rd_out, %rd_off;
+    st.global.v4.f32 [%rd_out], {%f_o0, %f_o1, %f_o2, %f_o3};
+    st.global.v4.f32 [%rd_out+16], {%f_o4, %f_o5, %f_o6, %f_o7};
+    ret;
+}
 """)
-        lut = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
-        fhex = [f"0f{struct.unpack('<I', struct.pack('<f', x))[0]:08X}" for x in lut]
-        for k in range(8):
-            self.emit(f"    bfe.u32 %r_nib, %r_w, {k*4}, 4;")
-            self.emit("    and.b32 %r_mag, %r_nib, 7;")
-            self.emit("    and.b32 %r_sgn, %r_nib, 8;")
-            self.emit(f"    mov.f32 %f_v, {fhex[0]};")
-            for idx in range(1, 8):
-                self.emit(f"    setp.eq.u32 %p_nz, %r_mag, {idx};")
-                self.emit(f"    selp.f32 %f_v, {fhex[idx]}, %f_v, %p_nz;")
-            self.emit("    setp.ne.u32 %p_neg, %r_sgn, 0;")
-            self.emit("    mul.f32 %f_v, %f_v, %f_tot;")
-            self.emit("    @%p_neg neg.f32 %f_v, %f_v;")
-            self.emit(f"    st.global.f32 [%rd_out+{k*4}], %f_v;")
-        self.emit("    ret;\n}\n")
 
     # 3. df_rmsnorm_f32_to_f16: Standard RMSNorm (NO +1.0!), H=2048, eps=1e-6
     # Grid = (M, 1), Block = 256 (8 f32 per thread at stride 256 -> coalesced!)
@@ -727,7 +737,7 @@ $L_df_ret:
     .param .u64 p_s1_ids
 ) {
     .shared .align 16 .b8 smem[64];
-    .reg .pred %p_lp, %p_gt, %p_l0, %p_eq;
+    .reg .pred %p_lp, %p_gt, %p_l0, %p_eq, %p_ti, %p_sw;
     .reg .u32 %r_tid, %r_lane, %r_wid, %r_blk, %r_s, %r_i, %r_end, %r_bi, %r_sh, %r_gi, %r_ti<4>;
     .reg .u64 %rd_log, %rd_sv, %rd_si, %rd_o, %rd_a, %rd_sm;
     .reg .f32 %f_v, %f_bv, %f_sh, %f_gv, %f_tv<4>;
@@ -745,7 +755,7 @@ $L_df_ret:
     mul.wide.u32 %rd_o, %r_s, 993280; add.u64 %rd_log, %rd_log, %rd_o;
 
     mov.f32 %f_tv0, 0fFF7FFFFF; mov.f32 %f_tv1, 0fFF7FFFFF; mov.f32 %f_tv2, 0fFF7FFFFF; mov.f32 %f_tv3, 0fFF7FFFFF;
-    mov.u32 %r_ti0, 0; mov.u32 %r_ti1, 0; mov.u32 %r_ti2, 0; mov.u32 %r_ti3, 0;
+    mov.u32 %r_ti0, 0xFFFFFFFF; mov.u32 %r_ti1, 0xFFFFFFFF; mov.u32 %r_ti2, 0xFFFFFFFF; mov.u32 %r_ti3, 0xFFFFFFFF;
 
     mul.lo.u32 %r_i, %r_blk, 3880;
     add.u32 %r_end, %r_i, 3880;
@@ -791,8 +801,8 @@ $L_s1_done:
             for off in (16, 8, 4, 2, 1):
                 self.emit(f"    shfl.sync.bfly.b32 %f_sh, %f_bv, {off}, 31, 0xffffffff;")
                 self.emit(f"    shfl.sync.bfly.b32 %r_sh, %r_bi, {off}, 31, 0xffffffff;")
-                self.emit("    setp.gt.f32 %p_gt, %f_sh, %f_bv;")
-                self.emit("    selp.f32 %f_bv, %f_sh, %f_bv, %p_gt; selp.u32 %r_bi, %r_sh, %r_bi, %p_gt;")
+                self.emit("    setp.gt.f32 %p_gt, %f_sh, %f_bv; setp.eq.f32 %p_ti, %f_sh, %f_bv; setp.lt.and.u32 %p_ti, %r_sh, %r_bi, %p_ti; or.pred %p_sw, %p_gt, %p_ti;")
+                self.emit("    selp.f32 %f_bv, %f_sh, %f_bv, %p_sw; selp.u32 %r_bi, %r_sh, %r_bi, %p_sw;")
             self.emit(f"    setp.eq.u32 %p_l0, %r_lane, 0; @!%p_l0 bra {lw};")
             self.emit("    mov.u64 %rd_sm, smem; mul.wide.u32 %rd_o, %r_wid, 4; add.u64 %rd_sm, %rd_sm, %rd_o;")
             self.emit("    st.shared.f32 [%rd_sm], %f_bv; st.shared.u32 [%rd_sm+32], %r_bi;")
@@ -800,8 +810,8 @@ $L_s1_done:
             self.emit("    mov.u64 %rd_sm, smem; ld.shared.f32 %f_gv, [%rd_sm]; ld.shared.u32 %r_gi, [%rd_sm+32];")
             for w in range(1, 8):
                 self.emit(f"    ld.shared.f32 %f_sh, [%rd_sm+{w*4}]; ld.shared.u32 %r_sh, [%rd_sm+{32+w*4}];")
-                self.emit("    setp.gt.f32 %p_gt, %f_sh, %f_gv;")
-                self.emit("    selp.f32 %f_gv, %f_sh, %f_gv, %p_gt; selp.u32 %r_gi, %r_sh, %r_gi, %p_gt;")
+                self.emit("    setp.gt.f32 %p_gt, %f_sh, %f_gv; setp.eq.f32 %p_ti, %f_sh, %f_gv; setp.lt.and.u32 %p_ti, %r_sh, %r_gi, %p_ti; or.pred %p_sw, %p_gt, %p_ti;")
+                self.emit("    selp.f32 %f_gv, %f_sh, %f_gv, %p_sw; selp.u32 %r_gi, %r_sh, %r_gi, %p_sw;")
             self.emit("    bar.sync 0;")
             self.emit(f"    setp.eq.u32 %p_eq, %r_tid, 0; @!%p_eq bra {le};")
             self.emit(f"    st.global.f32 [%rd_sv+{k*4}], %f_gv; st.global.u32 [%rd_si+{k*4}], %r_gi;")
@@ -810,7 +820,7 @@ $L_s1_done:
             self.emit("    @%p_eq mov.f32 %f_tv0, %f_tv1; @%p_eq mov.u32 %r_ti0, %r_ti1;")
             self.emit("    @%p_eq mov.f32 %f_tv1, %f_tv2; @%p_eq mov.u32 %r_ti1, %r_ti2;")
             self.emit("    @%p_eq mov.f32 %f_tv2, %f_tv3; @%p_eq mov.u32 %r_ti2, %r_ti3;")
-            self.emit("    @%p_eq mov.f32 %f_tv3, 0fFF7FFFFF; @%p_eq mov.u32 %r_ti3, 0;")
+            self.emit("    @%p_eq mov.f32 %f_tv3, 0fFF7FFFFF; @%p_eq mov.u32 %r_ti3, 0xFFFFFFFF;")
         self.emit("    ret;\n}\n")
 
     # 9b. df_topk16_stage2: Grid = (7, 1), Block = 256
@@ -823,7 +833,7 @@ $L_s1_done:
     .param .u64 p_cand_ids
 ) {
     .shared .align 16 .b8 smem[64];
-    .reg .pred %p_gt, %p_l0, %p_eq;
+    .reg .pred %p_gt, %p_l0, %p_eq, %p_ti, %p_sw;
     .reg .u32 %r_tid, %r_lane, %r_wid, %r_s, %r_bi, %r_sh, %r_gi, %r_ti<4>;
     .reg .u64 %rd_sv, %rd_si, %rd_cv, %rd_ci, %rd_o, %rd_sm;
     .reg .f32 %f_bv, %f_sh, %f_gv, %f_tv<4>;
@@ -854,8 +864,8 @@ $L_s1_done:
             for off in (16, 8, 4, 2, 1):
                 self.emit(f"    shfl.sync.bfly.b32 %f_sh, %f_bv, {off}, 31, 0xffffffff;")
                 self.emit(f"    shfl.sync.bfly.b32 %r_sh, %r_bi, {off}, 31, 0xffffffff;")
-                self.emit("    setp.gt.f32 %p_gt, %f_sh, %f_bv;")
-                self.emit("    selp.f32 %f_bv, %f_sh, %f_bv, %p_gt; selp.u32 %r_bi, %r_sh, %r_bi, %p_gt;")
+                self.emit("    setp.gt.f32 %p_gt, %f_sh, %f_bv; setp.eq.f32 %p_ti, %f_sh, %f_bv; setp.lt.and.u32 %p_ti, %r_sh, %r_bi, %p_ti; or.pred %p_sw, %p_gt, %p_ti;")
+                self.emit("    selp.f32 %f_bv, %f_sh, %f_bv, %p_sw; selp.u32 %r_bi, %r_sh, %r_bi, %p_sw;")
             self.emit(f"    setp.eq.u32 %p_l0, %r_lane, 0; @!%p_l0 bra {lw};")
             self.emit("    mov.u64 %rd_sm, smem; mul.wide.u32 %rd_o, %r_wid, 4; add.u64 %rd_sm, %rd_sm, %rd_o;")
             self.emit("    st.shared.f32 [%rd_sm], %f_bv; st.shared.u32 [%rd_sm+32], %r_bi;")
@@ -863,8 +873,8 @@ $L_s1_done:
             self.emit("    mov.u64 %rd_sm, smem; ld.shared.f32 %f_gv, [%rd_sm]; ld.shared.u32 %r_gi, [%rd_sm+32];")
             for w in range(1, 8):
                 self.emit(f"    ld.shared.f32 %f_sh, [%rd_sm+{w*4}]; ld.shared.u32 %r_sh, [%rd_sm+{32+w*4}];")
-                self.emit("    setp.gt.f32 %p_gt, %f_sh, %f_gv;")
-                self.emit("    selp.f32 %f_gv, %f_sh, %f_gv, %p_gt; selp.u32 %r_gi, %r_sh, %r_gi, %p_gt;")
+                self.emit("    setp.gt.f32 %p_gt, %f_sh, %f_gv; setp.eq.f32 %p_ti, %f_sh, %f_gv; setp.lt.and.u32 %p_ti, %r_sh, %r_gi, %p_ti; or.pred %p_sw, %p_gt, %p_ti;")
+                self.emit("    selp.f32 %f_gv, %f_sh, %f_gv, %p_sw; selp.u32 %r_gi, %r_sh, %r_gi, %p_sw;")
             self.emit("    bar.sync 0;")
             self.emit(f"    setp.eq.u32 %p_eq, %r_tid, 0; @!%p_eq bra {le};")
             self.emit(f"    st.global.f32 [%rd_cv+{k*4}], %f_gv; st.global.u32 [%rd_ci+{k*4}], %r_gi;")
@@ -873,10 +883,190 @@ $L_s1_done:
             self.emit("    @%p_eq mov.f32 %f_tv0, %f_tv1; @%p_eq mov.u32 %r_ti0, %r_ti1;")
             self.emit("    @%p_eq mov.f32 %f_tv1, %f_tv2; @%p_eq mov.u32 %r_ti1, %r_ti2;")
             self.emit("    @%p_eq mov.f32 %f_tv2, %f_tv3; @%p_eq mov.u32 %r_ti2, %r_ti3;")
-            self.emit("    @%p_eq mov.f32 %f_tv3, 0fFF7FFFFF; @%p_eq mov.u32 %r_ti3, 0;")
+            self.emit("    @%p_eq mov.f32 %f_tv3, 0fFF7FFFFF; @%p_eq mov.u32 %r_ti3, 0xFFFFFFFF;")
         self.emit("    ret;\n}\n")
 
-    # 9c. df_candidate_select: Grid = (1, 1), Block = 256 (tid = r in 0..255 = state_rank!)
+    # 9b2. df_rescore_topk16_exact: exact 4+4 FP32 rescore of the 16 candidate rows per position,
+    #      re-sorted descending with lowest token ID tie-break.
+    # Grid = (M, 1), Block = (256, 1) (also supports any multiple-of-32 block size: 32/64/128/256).
+    def emit_df_rescore_topk16_exact(self):
+        self.emit("""
+.visible .entry df_rescore_topk16_exact(
+    .param .u64 p_Lo4,
+    .param .u64 p_S,
+    .param .u64 p_X,
+    .param .u64 p_SumX,
+    .param .u64 p_Approx,
+    .param .u64 p_TopkIds,
+    .param .u64 p_TopkVals,
+    .param .u32 p_M
+) {
+    // smem: X[2048] f16 (4096 B) + SumX[16] f32 (64 B) + vals[16] f32 (64 B) + ids[16] u32 (64 B) = 4288 B
+    .shared .align 16 .b8 smem[4288];
+    .reg .pred %p_oob, %p_lp, %p_ok, %p_ap, %p_t4, %p_t0, %p_gt, %p_eq, %p_sw, %p_in;
+    .reg .b16 %rh_0, %rh_1;
+    .reg .b32 %r_tid, %r_ntid, %r_wid, %r_lane, %r_nw, %r_m, %r_M, %r_i, %r_w, %r_cand, %r_t4, %r_lg;
+    .reg .b32 %r_tok, %r_stok, %r_rnt, %r_rg, %r_la, %r_kt, %r_l<4>, %r_rx, %r_rs, %r_c0, %r_c1, %r_tmp;
+    .reg .b32 %r_si, %r_sj, %r_ki, %r_idj;
+    .reg .u64 %rd_L4, %rd_S, %rd_X, %rd_SX, %rd_Ap, %rd_TI, %rd_TV, %rd_o, %rd_a, %rd_sm, %rd_lp, %rd_sp, %rd_xp;
+    .reg .f32 %f_tot, %f_gs, %f_rs, %f_sx, %f_w0, %f_w1, %f_x0, %f_x1, %f_sh, %f_ap, %f_ex, %f_kv, %f_vj;
+
+    ld.param.u64 %rd_L4, [p_Lo4];
+    ld.param.u64 %rd_S, [p_S];
+    ld.param.u64 %rd_X, [p_X];
+    ld.param.u64 %rd_SX, [p_SumX];
+    ld.param.u64 %rd_Ap, [p_Approx];
+    ld.param.u64 %rd_TI, [p_TopkIds];
+    ld.param.u64 %rd_TV, [p_TopkVals];
+    ld.param.u32 %r_M, [p_M];
+
+    mov.u32 %r_m, %ctaid.x;
+    setp.ge.u32 %p_oob, %r_m, %r_M;
+    @%p_oob bra $L_rs_ret;
+
+    mov.u32 %r_tid, %tid.x;
+    mov.u32 %r_ntid, %ntid.x;
+    shr.u32 %r_wid, %r_tid, 5;
+    and.b32 %r_lane, %r_tid, 31;
+    shr.u32 %r_nw, %r_ntid, 5;
+    and.b32 %r_t4, %r_lane, 3;
+    shr.u32 %r_lg, %r_lane, 2;
+
+    // Stage X[m, 0..2047] f16 (1024 u32s) into smem[0..4095]
+    mul.wide.u32 %rd_o, %r_m, 4096; add.u64 %rd_a, %rd_X, %rd_o;
+    mov.u64 %rd_sm, smem;
+    mov.u32 %r_i, %r_tid;
+$L_rs_lx:
+    setp.ge.u32 %p_lp, %r_i, 1024;
+    @%p_lp bra $L_rs_lsx;
+    mul.wide.u32 %rd_o, %r_i, 4;
+    add.u64 %rd_lp, %rd_a, %rd_o; ld.global.ca.u32 %r_tmp, [%rd_lp];
+    add.u64 %rd_xp, %rd_sm, %rd_o; st.shared.u32 [%rd_xp], %r_tmp;
+    add.u32 %r_i, %r_i, %r_ntid;
+    bra $L_rs_lx;
+
+$L_rs_lsx:
+    setp.lt.u32 %p_lp, %r_tid, 16;
+    @!%p_lp bra $L_rs_sxd;
+    mul.wide.u32 %rd_o, %r_m, 64; add.u64 %rd_a, %rd_SX, %rd_o;
+    mul.wide.u32 %rd_o, %r_tid, 4; add.u64 %rd_a, %rd_a, %rd_o;
+    ld.global.ca.f32 %f_sx, [%rd_a];
+    add.u64 %rd_xp, %rd_sm, %rd_o; st.shared.f32 [%rd_xp+4096], %f_sx;
+$L_rs_sxd:
+    bar.sync 0;
+
+    // Score 16 candidates: 8 per warp (4 lanes = tid4 0..3 per candidate), warp-uniform loop over w=0..1
+    setp.ne.u64 %p_ap, %rd_Ap, 0;
+    setp.eq.u32 %p_t4, %r_t4, 0;
+    mov.u32 %r_w, %r_wid;
+$L_rs_wl:
+    setp.ge.u32 %p_lp, %r_w, 2;
+    @%p_lp bra $L_rs_wd;
+    shl.b32 %r_cand, %r_w, 3; add.u32 %r_cand, %r_cand, %r_lg;
+    mad.lo.u32 %r_i, %r_m, 16, %r_cand; mul.wide.u32 %rd_o, %r_i, 4;
+    add.u64 %rd_a, %rd_TI, %rd_o; ld.global.ca.u32 %r_tok, [%rd_a];
+    setp.lt.u32 %p_ok, %r_tok, 248320;
+    selp.u32 %r_stok, %r_tok, 0, %p_ok;
+
+    shr.u32 %r_rnt, %r_stok, 3; and.b32 %r_rg, %r_stok, 7;
+    shl.b32 %r_la, %r_rg, 2; add.u32 %r_la, %r_la, %r_t4;
+    mul.wide.u32 %rd_o, %r_rnt, 8192; add.u64 %rd_lp, %rd_L4, %rd_o;
+    mul.wide.u32 %rd_o, %r_la, 16; add.u64 %rd_lp, %rd_lp, %rd_o;
+    mul.wide.u32 %rd_o, %r_rnt, 256; add.u64 %rd_sp, %rd_S, %rd_o;
+    mul.wide.u32 %rd_o, %r_rg, 2; add.u64 %rd_sp, %rd_sp, %rd_o;
+    mul.wide.u32 %rd_o, %r_t4, 4; add.u64 %rd_xp, %rd_sm, %rd_o;
+
+    mov.f32 %f_tot, 0f00000000;
+    mov.u32 %r_kt, 0;
+$L_rs_kl:
+    ld.global.ca.v4.u32 {%r_l0, %r_l1, %r_l2, %r_l3}, [%rd_lp];
+    ld.global.ca.u16 %r_rs, [%rd_sp]; shl.b32 %r_rs, %r_rs, 16; mov.b32 %f_rs, %r_rs;
+    mov.f32 %f_gs, 0f00000000;
+""")
+        for p in range(4):
+            for q, sh in enumerate((0, 4, 8, 12)):
+                xoff = p * 64 + q * 16
+                self.emit(f"    ld.shared.u32 %r_rx, [%rd_xp+{xoff}];")
+                if sh == 0:
+                    self.emit(f"    and.b32 %r_c0, %r_l{p}, 0xF; shr.u32 %r_c1, %r_l{p}, 16; and.b32 %r_c1, %r_c1, 0xF;")
+                else:
+                    self.emit(f"    shr.u32 %r_c0, %r_l{p}, {sh}; and.b32 %r_c0, %r_c0, 0xF; shr.u32 %r_c1, %r_l{p}, {sh+16}; and.b32 %r_c1, %r_c1, 0xF;")
+                self.emit("    cvt.rn.f32.u32 %f_w0, %r_c0; cvt.rn.f32.u32 %f_w1, %r_c1;")
+                self.emit("    mov.b32 {%rh_0, %rh_1}, %r_rx; cvt.f32.f16 %f_x0, %rh_0; cvt.f32.f16 %f_x1, %rh_1;")
+                self.emit("    fma.rn.f32 %f_gs, %f_w0, %f_x0, %f_gs; fma.rn.f32 %f_gs, %f_w1, %f_x1, %f_gs;")
+        self.emit("""    shfl.sync.bfly.b32 %f_sh, %f_gs, 2, 31, 0xffffffff; add.f32 %f_gs, %f_gs, %f_sh;
+    shfl.sync.bfly.b32 %f_sh, %f_gs, 1, 31, 0xffffffff; add.f32 %f_gs, %f_gs, %f_sh;
+    mul.wide.u32 %rd_o, %r_kt, 4; add.u64 %rd_a, %rd_sm, %rd_o; ld.shared.f32 %f_sx, [%rd_a+4096];
+    fma.rn.f32 %f_gs, %f_sx, 0fC0F00000, %f_gs; // -7.5f * SumX[m, kt]
+    fma.rn.f32 %f_tot, %f_gs, %f_rs, %f_tot;
+    add.u64 %rd_lp, %rd_lp, 512; add.u64 %rd_sp, %rd_sp, 16; add.u64 %rd_xp, %rd_xp, 256;
+    add.u32 %r_kt, %r_kt, 1; setp.lt.u32 %p_lp, %r_kt, 16; @%p_lp bra $L_rs_kl;
+
+    @!%p_t4 bra $L_rs_wn;
+    and.pred %p_sw, %p_ap, %p_ok;
+    @%p_sw bra $L_rs_g_ap;
+    mad.lo.u32 %r_i, %r_m, 16, %r_cand; mul.wide.u32 %rd_o, %r_i, 4;
+    add.u64 %rd_a, %rd_TV, %rd_o; ld.global.ca.f32 %f_ap, [%rd_a];
+    bra $L_rs_g_dn;
+$L_rs_g_ap:
+    mul.wide.u32 %rd_o, %r_m, 993280; add.u64 %rd_a, %rd_Ap, %rd_o;
+    mul.wide.u32 %rd_o, %r_stok, 4; add.u64 %rd_a, %rd_a, %rd_o;
+    ld.global.ca.f32 %f_ap, [%rd_a];
+$L_rs_g_dn:
+    add.f32 %f_ex, %f_ap, %f_tot;
+    selp.f32 %f_ex, %f_ex, 0fFF7FFFFF, %p_ok;
+    mul.wide.u32 %rd_o, %r_cand, 4; add.u64 %rd_a, %rd_sm, %rd_o;
+    st.shared.f32 [%rd_a+4160], %f_ex;
+    st.shared.u32 [%rd_a+4224], %r_tok;
+$L_rs_wn:
+    add.u32 %r_w, %r_w, %r_nw;
+    bra $L_rs_wl;
+
+$L_rs_wd:
+    bar.sync 0;
+
+    // Insertion sort 16 items descending by val, ties broken by lowest token ID
+    setp.eq.u32 %p_t0, %r_tid, 0;
+    @!%p_t0 bra $L_rs_st;
+    mov.u32 %r_si, 1;
+$L_rs_so:
+    mul.wide.u32 %rd_o, %r_si, 4; add.u64 %rd_a, %rd_sm, %rd_o;
+    ld.shared.f32 %f_kv, [%rd_a+4160]; ld.shared.u32 %r_ki, [%rd_a+4224];
+    mov.u32 %r_sj, %r_si;
+$L_rs_si:
+    setp.eq.u32 %p_in, %r_sj, 0; @%p_in bra $L_rs_sp;
+    sub.u32 %r_tmp, %r_sj, 1;
+    mul.wide.u32 %rd_o, %r_tmp, 4; add.u64 %rd_a, %rd_sm, %rd_o;
+    ld.shared.f32 %f_vj, [%rd_a+4160]; ld.shared.u32 %r_idj, [%rd_a+4224];
+    // Move j-1 right if (kv > vj) || (kv == vj && ki < idj)
+    setp.gt.f32 %p_gt, %f_kv, %f_vj;
+    setp.eq.f32 %p_eq, %f_kv, %f_vj;
+    setp.lt.and.u32 %p_eq, %r_ki, %r_idj, %p_eq;
+    or.pred %p_sw, %p_gt, %p_eq;
+    @!%p_sw bra $L_rs_sp;
+    st.shared.f32 [%rd_a+4164], %f_vj; st.shared.u32 [%rd_a+4228], %r_idj;
+    mov.u32 %r_sj, %r_tmp;
+    bra $L_rs_si;
+$L_rs_sp:
+    mul.wide.u32 %rd_o, %r_sj, 4; add.u64 %rd_a, %rd_sm, %rd_o;
+    st.shared.f32 [%rd_a+4160], %f_kv; st.shared.u32 [%rd_a+4224], %r_ki;
+    add.u32 %r_si, %r_si, 1; setp.lt.u32 %p_lp, %r_si, 16; @%p_lp bra $L_rs_so;
+
+$L_rs_st:
+    bar.sync 0;
+    setp.lt.u32 %p_lp, %r_tid, 16;
+    @!%p_lp bra $L_rs_ret;
+    mul.wide.u32 %rd_o, %r_tid, 4; add.u64 %rd_a, %rd_sm, %rd_o;
+    ld.shared.f32 %f_ex, [%rd_a+4160]; ld.shared.u32 %r_tok, [%rd_a+4224];
+    mad.lo.u32 %r_i, %r_m, 16, %r_tid; mul.wide.u32 %rd_o, %r_i, 4;
+    add.u64 %rd_a, %rd_TV, %rd_o; st.global.f32 [%rd_a], %f_ex;
+    add.u64 %rd_a, %rd_TI, %rd_o; st.global.u32 [%rd_a], %r_tok;
+$L_rs_ret:
+    ret;
+}
+""")
+
+    # 9c. df_candidate_select: Grid = (1, 1), Block = 256 (coalesced v4.u32 reads of sel_proj [256, 2048]!)
     def emit_df_candidate_select(self):
         self.emit("""
 .visible .entry df_candidate_select(
@@ -889,13 +1079,14 @@ $L_s1_done:
     .param .u64 p_anchor_ptr,
     .param .u64 p_out_toks
 ) {
-    .shared .align 16 .b8 smem[32];
-    .reg .pred %p_lp, %p_l0, %p_gt, %p_t0;
-    .reg .u16 %rs_bf;
-    .reg .f16 %rh_h;
-    .reg .u32 %r_r, %r_lane, %r_wid, %r_j, %r_c, %r_prev, %r_cid, %r_best, %r_bf;
-    .reg .u64 %rd_hid, %rd_proj, %rd_pred, %rd_succ, %rd_cv, %rd_ci, %rd_anc, %rd_out, %rd_a, %rd_p, %rd_o, %rd_sm;
-    .reg .f32 %f_hp<7>, %f_w, %f_h, %f_pr, %f_ctx, %f_su, %f_dot, %f_sh, %f_t, %f_ul, %f_sc, %f_best;
+    // smem: hid[7, 2048] f16 (28672 B) + hp[7, 256] f32 (7168 B) = 35840 B (reuses [0..31] in phase 2!)
+    .shared .align 16 .b8 smem[35840];
+    .reg .pred %p_lp, %p_ri, %p_l0, %p_gt, %p_eq, %p_sw, %p_t0;
+    .reg .b16 %rs_bf, %rh_0, %rh_1;
+    .reg .b32 %r_r, %r_lane, %r_wid, %r_ri, %r_row, %r_jb, %r_c, %r_prev, %r_cid, %r_best, %r_bf;
+    .reg .b32 %r_w<4>, %r_x<4>;
+    .reg .u64 %rd_hid, %rd_proj, %rd_pred, %rd_succ, %rd_cv, %rd_ci, %rd_anc, %rd_out, %rd_a, %rd_p, %rd_o, %rd_sm, %rd_xh;
+    .reg .f32 %f_hp<7>, %f_w<8>, %f_h0, %f_h1, %f_pr, %f_ctx, %f_su, %f_dot, %f_sh, %f_t, %f_ul, %f_sc, %f_best;
 
     ld.param.u64 %rd_hid, [p_hid_f16];
     ld.param.u64 %rd_proj, [p_sel_proj];
@@ -910,29 +1101,57 @@ $L_s1_done:
     and.b32 %r_lane, %r_r, 31;
     shr.u32 %r_wid, %r_r, 5;
     setp.eq.u32 %p_t0, %r_r, 0;
+    setp.eq.u32 %p_l0, %r_lane, 0;
+    mov.u64 %rd_sm, smem;
 
-    mul.wide.u32 %rd_o, %r_r, 4096; add.u64 %rd_p, %rd_proj, %rd_o;
+    // Stage hid_f16[0..6, 0..2047] into smem[0..28671] (256 threads x 16 B = 4096 B per slot, 100% coalesced!)
+    mul.wide.u32 %rd_o, %r_r, 16;
+    add.u64 %rd_a, %rd_hid, %rd_o;
+    add.u64 %rd_xh, %rd_sm, %rd_o;
+""")
+        for s in range(7):
+            self.emit(f"    ld.global.ca.v4.u32 {{%r_x0,%r_x1,%r_x2,%r_x3}}, [%rd_a+{s*4096}];")
+            self.emit(f"    st.shared.v4.u32 [%rd_xh+{s*4096}], {{%r_x0,%r_x1,%r_x2,%r_x3}};")
+        self.emit("""    bar.sync 0;
+
+    // Phase 1: Each warp computes 32 rows of sel_proj[256, 2048] @ hid[7, 2048]^T with contiguous v4.u32 loads across lanes!
+    mov.u32 %r_ri, 0;
+$L_cs_ri:
+    mad.lo.u32 %r_row, %r_wid, 32, %r_ri;
+    mul.wide.u32 %rd_o, %r_row, 4096; add.u64 %rd_p, %rd_proj, %rd_o;
+    mul.wide.u32 %rd_o, %r_lane, 16; add.u64 %rd_p, %rd_p, %rd_o; add.u64 %rd_xh, %rd_sm, %rd_o;
     mov.f32 %f_hp0, 0f00000000; mov.f32 %f_hp1, 0f00000000; mov.f32 %f_hp2, 0f00000000;
     mov.f32 %f_hp3, 0f00000000; mov.f32 %f_hp4, 0f00000000; mov.f32 %f_hp5, 0f00000000; mov.f32 %f_hp6, 0f00000000;
-    mov.u32 %r_j, 0;
-    mov.u64 %rd_a, %rd_hid;
-$L_cs_j:
-    ld.global.u16 %rs_bf, [%rd_p]; cvt.u32.u16 %r_bf, %rs_bf; shl.b32 %r_bf, %r_bf, 16; mov.b32 %f_w, %r_bf;
-    ld.global.b16 %rh_h, [%rd_a];       cvt.f32.f16 %f_h, %rh_h; fma.rn.f32 %f_hp0, %f_h, %f_w, %f_hp0;
-    ld.global.b16 %rh_h, [%rd_a+4096];  cvt.f32.f16 %f_h, %rh_h; fma.rn.f32 %f_hp1, %f_h, %f_w, %f_hp1;
-    ld.global.b16 %rh_h, [%rd_a+8192];  cvt.f32.f16 %f_h, %rh_h; fma.rn.f32 %f_hp2, %f_h, %f_w, %f_hp2;
-    ld.global.b16 %rh_h, [%rd_a+12288]; cvt.f32.f16 %f_h, %rh_h; fma.rn.f32 %f_hp3, %f_h, %f_w, %f_hp3;
-    ld.global.b16 %rh_h, [%rd_a+16384]; cvt.f32.f16 %f_h, %rh_h; fma.rn.f32 %f_hp4, %f_h, %f_w, %f_hp4;
-    ld.global.b16 %rh_h, [%rd_a+20480]; cvt.f32.f16 %f_h, %rh_h; fma.rn.f32 %f_hp5, %f_h, %f_w, %f_hp5;
-    ld.global.b16 %rh_h, [%rd_a+24576]; cvt.f32.f16 %f_h, %rh_h; fma.rn.f32 %f_hp6, %f_h, %f_w, %f_hp6;
-    add.u64 %rd_p, %rd_p, 2;
-    add.u64 %rd_a, %rd_a, 2;
-    add.u32 %r_j, %r_j, 1;
-    setp.lt.u32 %p_lp, %r_j, 2048;
-    @%p_lp bra $L_cs_j;
-
-    ld.global.u32 %r_prev, [%rd_anc];
+    mov.u32 %r_jb, 0;
+$L_cs_jb:
+    ld.global.ca.v4.u32 {%r_w0,%r_w1,%r_w2,%r_w3}, [%rd_p];
 """)
+        for k in range(4):
+            self.emit(f"    shl.b32 %r_bf, %r_w{k}, 16; mov.b32 %f_w{2*k}, %r_bf; and.b32 %r_bf, %r_w{k}, 0xFFFF0000; mov.b32 %f_w{2*k+1}, %r_bf;")
+        for s in range(7):
+            self.emit(f"    ld.shared.v4.u32 {{%r_x0,%r_x1,%r_x2,%r_x3}}, [%rd_xh+{s*4096}];")
+            for k in range(4):
+                self.emit(f"    mov.b32 {{%rh_0,%rh_1}}, %r_x{k}; cvt.f32.f16 %f_h0, %rh_0; cvt.f32.f16 %f_h1, %rh_1;")
+                self.emit(f"    fma.rn.f32 %f_hp{s}, %f_h0, %f_w{2*k}, %f_hp{s}; fma.rn.f32 %f_hp{s}, %f_h1, %f_w{2*k+1}, %f_hp{s};")
+        self.emit("    add.u64 %rd_p, %rd_p, 512; add.u64 %rd_xh, %rd_xh, 512;")
+        self.emit("    add.u32 %r_jb, %r_jb, 1; setp.lt.u32 %p_lp, %r_jb, 8; @%p_lp bra $L_cs_jb;")
+        for s in range(7):
+            for off in (16, 8, 4, 2, 1):
+                self.emit(f"    shfl.sync.bfly.b32 %f_sh, %f_hp{s}, {off}, 31, 0xffffffff; add.f32 %f_hp{s}, %f_hp{s}, %f_sh;")
+        self.emit("    @!%p_l0 bra $L_cs_rn;")
+        self.emit("    mul.wide.u32 %rd_o, %r_row, 4; add.u64 %rd_a, %rd_sm, %rd_o;")
+        for s in range(7):
+            self.emit(f"    st.shared.f32 [%rd_a+{28672 + s*1024}], %f_hp{s};")
+        self.emit("""$L_cs_rn:
+    add.u32 %r_ri, %r_ri, 1; setp.lt.u32 %p_ri, %r_ri, 32; @%p_ri bra $L_cs_ri;
+    bar.sync 0;
+
+    // Phase 2: Thread r owns state_rank r in 0..255
+    mul.wide.u32 %rd_o, %r_r, 4; add.u64 %rd_a, %rd_sm, %rd_o;
+""")
+        for s in range(7):
+            self.emit(f"    ld.shared.f32 %f_hp{s}, [%rd_a+{28672 + s*1024}];")
+        self.emit("    bar.sync 0;\n    ld.global.u32 %r_prev, [%rd_anc];")
         for s in range(7):
             lp_c = self.lbl(f"csc_{s}")
             ls_w = self.lbl(f"csw_{s}")
@@ -940,7 +1159,7 @@ $L_cs_j:
             self.emit("    mul.wide.u32 %rd_o, %r_r, 2; add.u64 %rd_a, %rd_a, %rd_o;")
             self.emit("    ld.global.u16 %rs_bf, [%rd_a]; cvt.u32.u16 %r_bf, %rs_bf; shl.b32 %r_bf, %r_bf, 16; mov.b32 %f_pr, %r_bf;")
             self.emit(f"    mul.f32 %f_ctx, %f_pr, %f_hp{s};")
-            self.emit("    mov.f32 %f_best, 0fFF7FFFFF; mov.u32 %r_best, 0;")
+            self.emit("    mov.f32 %f_best, 0fFF7FFFFF; mov.u32 %r_best, 0xFFFFFFFF;")
             self.emit("    mov.u32 %r_c, 0;")
             self.emit(f"{lp_c}:")
             self.emit(f"    mul.wide.u32 %rd_o, %r_c, 4; add.u64 %rd_a, %rd_ci, %rd_o; ld.global.u32 %r_cid, [%rd_a+{s*64}];")
@@ -960,8 +1179,8 @@ $L_cs_j:
                 self.emit(f"    ld.shared.f32 %f_t, [%rd_sm+{w*4}]; add.f32 %f_dot, %f_dot, %f_t;")
             self.emit("    bar.sync 0;")
             self.emit("    add.f32 %f_sc, %f_ul, %f_dot;")
-            self.emit("    setp.gt.f32 %p_gt, %f_sc, %f_best;")
-            self.emit("    selp.f32 %f_best, %f_sc, %f_best, %p_gt; selp.u32 %r_best, %r_cid, %r_best, %p_gt;")
+            self.emit("    setp.gt.f32 %p_gt, %f_sc, %f_best; setp.eq.f32 %p_eq, %f_sc, %f_best; setp.lt.and.u32 %p_eq, %r_cid, %r_best, %p_eq; or.pred %p_sw, %p_gt, %p_eq;")
+            self.emit("    selp.f32 %f_best, %f_sc, %f_best, %p_sw; selp.u32 %r_best, %r_cid, %r_best, %p_sw;")
             self.emit("    add.u32 %r_c, %r_c, 1; setp.lt.u32 %p_lp, %r_c, 16;")
             self.emit(f"    @%p_lp bra {lp_c};")
             self.emit("    mov.u32 %r_prev, %r_best;")
@@ -1069,6 +1288,8 @@ $L_gqa8_dn:
 
     // Zero BlockOut[m, 0..2047] from kvh==0 CTA (256 threads * 8 floats = 2048 floats!)
     setp.ne.u32 %p_k0, %r_kvh, 0;
+    @%p_k0 bra $L_gqa8_ret;
+    setp.eq.u64 %p_k0, %rd_ZB, 0;
     @%p_k0 bra $L_gqa8_ret;
     mul.wide.u32 %rd_o, %r_m, 8192; add.u64 %rd_zp, %rd_ZB, %rd_o;
     mul.wide.u32 %rd_o, %r_tid, 32; add.u64 %rd_zp, %rd_zp, %rd_o;
@@ -1417,6 +1638,7 @@ $L_fma_loop:
 
         self.emit("$L_fma_zbo:")
         self.emit("    setp.ne.u32 %p_k0, %r_kvh, 0; @%p_k0 bra $L_fma_ret;")
+        self.emit("    setp.eq.u64 %p_k0, %rd_ZB, 0; @%p_k0 bra $L_fma_ret;")
         for dm in (0, 1):
             lsk = self.lbl(f"zb_{dm}")
             self.emit(f"    add.u32 %r_mt, %r_m0, {dm}; setp.ge.u32 %p_ok, %r_mt, %r_M; @%p_ok bra {lsk};")
@@ -1439,6 +1661,7 @@ def main():
     b.emit_df_gqa_attn()
     b.emit_df_topk16_stage1()
     b.emit_df_topk16_stage2()
+    b.emit_df_rescore_topk16_exact()
     b.emit_df_candidate_select()
     b.emit_qsa_flash_gqa8_batch()
     b.emit_router_gemv_bf16_v2()
@@ -1450,11 +1673,14 @@ def main():
     with open(ptx_path, "w") as f:
         f.write(b.text())
     print(f"Wrote {len(b.lines)} lines to {ptx_path}")
-    r = subprocess.run(["ptxas", "-arch=sm_86", "-O3", "-v", ptx_path, "-o", cubin_path], capture_output=True, text=True)
-    print(r.stderr)
-    if r.returncode != 0:
-        raise RuntimeError("ptxas failed!")
-    print(f"ptxas assembled cleanly -> {cubin_path}")
+    if shutil.which("ptxas") is None:
+        print("ptxas not found on PATH; skipped .cubin assembly.")
+    else:
+        r = subprocess.run(["ptxas", "-arch=sm_86", "-O3", "-v", ptx_path, "-o", cubin_path], capture_output=True, text=True)
+        print(r.stderr)
+        if r.returncode != 0:
+            raise RuntimeError("ptxas failed!")
+        print(f"ptxas assembled cleanly -> {cubin_path}")
 
 if __name__ == "__main__":
     main()

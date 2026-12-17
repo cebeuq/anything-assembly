@@ -1,85 +1,239 @@
 #!/usr/bin/env python3
+"""Speed and accuracy of the Qwen4-35B-A3B engine, one request at a time, with HyperQwen's prompts and scoring.
+
+    python run_full_bench.py --require-power-limit 270            # everything; void if the card may draw more
+    python run_full_bench.py --quick --phases base_b1,prefill     # a few minutes; not comparable with a full run
+    python run_full_bench.py --phases nll --nll-files a.txt b.txt --win 2048 8192 --ab-fp32
+    python run_full_bench.py --rescore bench_results_humaneval_dflash.json      # score saved answers again, no GPU
+
+HYPERQWEN_BENCH_DIR holds HyperQwen's board.py, al_eval.py and suites.py plus HumanEval.jsonl.gz and
+gsm8k_test.parquet (read with pyarrow). HumanEval runs model-written code in a child process with time and memory
+limits, not in a sandbox: run it where that is acceptable.
+
+How a run is counted
+  The prefill yields the first token, so n tokens are n-1 decoded ones.
+  decode_tps       (n-1) / the engine's decode time
+  wall_decode_tps  (n-1) / (return to Python - first token), HyperQwen's formula with a first chunk of one token
+  whole_tps        n / the whole call, prefill included (what HyperQwen's al_eval prints, there with HTTP on top)
+  al               (n-1) / verify steps: tokens per decode step, 1.00 without a drafter
+  al_hq            n / (verify steps + 1): HyperQwen's version, which counts the prefill as a step
+
+Files, next to --out: the results; *_details.json with the token ids and text of every timed answer;
+*_humaneval_MODE.json and *_gsm8k_MODE.json in the format of HyperQwen's suites.py; *_telemetry.csv with every
+nvidia-smi sample. Exit code 0: fine, 1: a phase or a check failed, 3: the run is void.
 """
-Complete Head-to-Head Benchmark & Verification Suite vs syv-ai/HyperQwen on RTX 3090 (B=1).
-Measures (single engine load, honest wall-clock + CUDA-event timing + live nvidia-smi telemetry):
-  1. Base no-drafter B=1 (mode=0): 256-tok decode tok/s, ms/step, % DRAM SOL + 2,048-tok prefill tok/s
-  2. qa_eval (all 65 arithmetic questions): exact accuracy in Base (mode=0), MTP (mode=1), DFlash2 (mode=3)
-  3. al_eval (exact prose, math, code categories, 400 max_tokens, non-thinking) in MTP + DFlash2
-  4. board.py (exact essay, quicksort, 20 JSON, 30-line rename, 256 new tokens) in non-thinking & thinking
-  5. copy_bench.py (exact 220-line suites.py: rename:text:output_text, insert, repeat, json:40) + exact output check
-  6. suites.py HumanEval-164 (all 164 problems, 512 max_tokens, sandboxed test execution -> pass@1 + mean/pooled tok/s)
-  7. suites.py GSM8K-200 (first 200 problems, 512 max_tokens, exact numeric scoring -> accuracy + mean/pooled tok/s)
-  8. Exact greedy parity checks & coherent sample outputs
-Saves full structured JSON to bench_results.json in this directory.
-"""
-import ast, ctypes, gzip, json, os, random, re, signal, subprocess, sys, tempfile, threading, time
-import pyarrow.parquet as pq
-from test_spec import SpecEnginePy
-from run_b1 import load_tokenizer, format_prompt
+import argparse
+import ast
+import csv
+import difflib
+import gzip
+import json
+import math
+import os
+import random
+import re
+import signal
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+from pathlib import Path
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-HQ_DIR = os.environ.get("HYPERQWEN_BENCH_DIR", os.path.join(HERE, "hq_bench"))
-OUT_JSON = os.path.join(HERE, "bench_results.json")
+# Use the repo's own anything_assembly when this file is still inside the repo, else the installed one.
+_parents = Path(__file__).resolve().parents
+if len(_parents) > 2 and (_parents[2] / "src" / "anything_assembly").is_dir():
+    sys.path.insert(0, str(_parents[2] / "src"))
 
-def load_var(path, name):
-    tree = ast.parse(open(path, encoding="utf-8").read())
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
-            return ast.literal_eval(node.value)
-    raise KeyError(f"{name} not found in {path}")
+from run_b1 import DEFAULT_MAX_SEQ, EOS_IDS, SpecEngine, encode_plain, format_prompt, int32s, load_manifest, load_tokenizer
 
-class GpuTelemetry:
-    def __init__(self, interval=0.5):
-        self.interval = interval
-        self.samples = []
-        self._stop = threading.Event()
-        self._th = None
+HERE = Path(__file__).resolve().parent
+HQ_DIR = Path(os.environ.get("HYPERQWEN_BENCH_DIR", HERE / "hq_bench"))
+HE_TIMEOUT = float(os.environ.get("HE_TIMEOUT", "5"))
 
-    def _run(self):
-        while not self._stop.is_set():
-            try:
-                out = subprocess.check_output([
-                    "nvidia-smi",
-                    "--query-gpu=power.draw,power.limit,clocks.current.sm,clocks.current.memory,temperature.gpu,memory.used",
-                    "--format=csv,noheader,nounits"
-                ], text=True, timeout=2).strip()
-                parts = [float(x.strip()) for x in out.split(",")]
-                if len(parts) == 6:
-                    self.samples.append({
-                        "power_w": parts[0], "power_cap_w": parts[1],
-                        "sm_mhz": parts[2], "mem_mhz": parts[3],
-                        "temp_c": parts[4], "vram_mib": parts[5]
-                    })
-            except Exception:
-                pass
-            self._stop.wait(self.interval)
+# mtp_vocab_nt: the MTP drafter picks among the first 16,384 x 8 token ids. It limits drafts, never answers.
+MODES = {
+    "base": dict(mode=0, max_k=1, enable_lookup=0, mtp_vocab_nt=16384),
+    "mtp": dict(mode=1, max_k=8, enable_lookup=1, mtp_vocab_nt=16384),
+    "dflash": dict(mode=3, max_k=7, enable_lookup=1, mtp_vocab_nt=16384),
+}
+PREFILL_SIZES = (512, 1024, 2048, 4096, 8192, 16384)
+COPY_TASKS = ("rename:text:output_text", "insert", "repeat", "json:40")
+SOAK_MS = 350
+MAX_UNLOCK_RATIO = 0.75     # FP32 / FP16 accumulation rate of the tensor cores: 0.5 on a stock GeForce card
+NLL_TARGET = 0.002          # nats per token that FP16 accumulation may cost
+TIE = 0.13                  # logits closer than one bf16 step count as a tie (HyperQwen's repeat_check)
+
+
+# ---------------------------------------------------------------- one request
+
+def measure(eng, ids, max_new, mode):
+    """Generate, and work out the rates of this one run."""
+    t0 = time.perf_counter()
+    out, st = eng.generate(ids, max_new=max_new, **MODES[mode])
+    whole_s = time.perf_counter() - t0
+    if st.total_tokens != len(out):
+        raise RuntimeError(f"the engine returned {len(out)} tokens and reports {st.total_tokens}")
+    n, steps, decode_s = len(out), st.verify_steps, st.decode_ms / 1000.0
+    after_first_s = whole_s - st.prefill_ms / 1000.0
+    return {
+        "mode": mode, "prompt_tokens": len(ids), "tokens": n, "first_tokens": 1, "verify_steps": steps,
+        "drafted": st.total_drafted, "accepted": st.total_accepted,
+        "lookup_steps": st.lookup_steps, "lookup_accepted": st.lookup_accepted,
+        "prefill_ms": st.prefill_ms, "decode_s": decode_s, "after_first_s": after_first_s, "whole_s": whole_s,
+        "decode_tps": (n - 1) / decode_s if n > 1 and decode_s > 0 else 0.0,
+        "wall_decode_tps": (n - 1) / after_first_s if n > 1 and after_first_s > 0 else 0.0,
+        "finish": "eos" if out[-1] in EOS_IDS else "length", "ids": out,
+    }
+
+
+def per(a, b, digits=2):
+    return round(a / b, digits) if b else None
+
+
+def pooled(runs):
+    """Rates over several runs together: all tokens over all time, so long answers weigh more."""
+    total = lambda key: sum(r[key] for r in runs)
+    n, steps = total("tokens"), total("verify_steps")
+    decoded = n - total("first_tokens")
+    return {
+        "decode_tps": per(decoded, total("decode_s"), 1), "wall_decode_tps": per(decoded, total("after_first_s"), 1),
+        "whole_tps": per(n, total("whole_s"), 1), "al": per(decoded, steps), "al_hq": per(n, steps + len(runs)),
+        "ms_per_step": per(1000 * total("decode_s"), steps, 3), "tokens": n, "verify_steps": steps,
+        "lookup_steps": total("lookup_steps"), "lookup_accepted": total("lookup_accepted"),
+    }
+
+
+def show(r):
+    return f"{r['decode_tps'] or 0:7.1f} tok/s  AL={r['al'] or 0:5.2f}  {r['ms_per_step'] or 0:6.3f} ms/step"
+
+
+def answer_text(tok, ids):
+    """The answer without its end token. Nothing else is dropped, so a "</think>" stays visible."""
+    return tok.decode([i for i in ids if i not in EOS_IDS], skip_special_tokens=False)
+
+
+def first_diff(a, b):
+    """Index of the first token where two answers differ, None if they are the same."""
+    if a == b:
+        return None
+    return next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+
+
+def parity(ids_by_mode):
+    """Each pair of modes: where their answers part."""
+    names = [m for m in MODES if m in ids_by_mode]
+    out = {}
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            at = first_diff(ids_by_mode[a], ids_by_mode[b])
+            out[f"{a}_vs_{b}"] = {"same": at is None, "first_diff": at, "tokens": [len(ids_by_mode[a]), len(ids_by_mode[b])]}
+    return out
+
+
+def spread(values, digits=3):
+    return {"median": round(statistics.median(values), digits), "mean": round(statistics.fmean(values), digits),
+            "std": round(statistics.stdev(values), digits) if len(values) > 1 else 0.0,
+            "min": round(min(values), digits), "max": round(max(values), digits), "n": len(values)}
+
+
+# ---------------------------------------------------------------- power and clocks
+
+class Telemetry:
+    """nvidia-smi samples over the whole run. A phase is a time window of them."""
+    PERIOD_MS = 100
+    MAX_GAP_S = 2.0
+
+    def __init__(self, physics, device, required_w):
+        self.physics, self.device, self.required_w = physics, device, required_w
+        self.windows = {}
+        self.start()
 
     def start(self):
-        self._stop.clear()
-        self._th = threading.Thread(target=self._run, daemon=True)
-        self._th.start()
+        """Begin sampling, and wait for the first sample so that the run is covered from its start."""
+        self.bad_snaps, self.ended = [], None
+        self.sampler = self.physics.PowerSampler(self.device, period_ms=self.PERIOD_MS)
+        self.wait(lambda rows: rows)
+        self.began = self.sampler.rows[0][0] if self.sampler.rows else time.time()
+
+    def wait(self, ready):
+        deadline = time.time() + 10   # nvidia-smi may hold back a few seconds of output
+        while self.sampler.fields and not ready(self.sampler.rows) and time.time() < deadline:
+            time.sleep(0.05)
+
+    def rows(self):
+        return list(self.sampler.rows)
+
+    def check_now(self, where):
+        """One direct query. The samples can arrive late, this does not."""
+        snap = self.physics.capture_telemetry(self.device)
+        why = self.physics.check_power_limit(snap, self.required_w) if self.required_w is not None else None
+        if why:
+            self.bad_snaps.append(f"{where}: {why} (enforced {snap.get('enforced_power_limit_w')} W, required {self.required_w:g} W)")
+        return snap
+
+    def void_reasons(self):
+        """Why the samples so far do not show a card held at the required limit."""
+        if self.required_w is None:
+            return []
+        out, rows = list(self.bad_snaps), self.rows()
+        if not rows:
+            return [*out, "nvidia-smi gave no samples"]
+        over = [s["enforced_power_limit_w"] for _, s in rows if self.physics.check_power_limit(s, self.required_w) == "power_limit_above_required"]
+        lost = sum(s["enforced_power_limit_w"] is None for _, s in rows)
+        if over:
+            out.append(f"{len(over)} of {len(rows)} samples have an enforced limit above {self.required_w:g} W, up to {max(over):g} W")
+        if lost:
+            out.append(f"{lost} of {len(rows)} samples have no readable power limit")
+        times = [self.began, *(t for t, _ in rows), *([self.ended] if self.ended else [])]
+        gap = max(b - a for a, b in zip(times, times[1:]))
+        if gap > self.MAX_GAP_S:
+            out.append(f"no nvidia-smi sample for {gap:.1f} s (at most {self.MAX_GAP_S:g} s allowed)")
+        return out
 
     def stop(self):
-        self._stop.set()
-        if self._th:
-            self._th.join(timeout=3)
-        if not self.samples:
-            return {}
-        active = [s for s in self.samples if s["power_w"] > 100.0] or self.samples
-        return {
-            "n_samples": len(self.samples),
-            "n_active": len(active),
-            "power_cap_w": active[-1]["power_cap_w"],
-            "mean_active_power_w": round(sum(s["power_w"] for s in active) / len(active), 1),
-            "peak_power_w": round(max(s["power_w"] for s in active), 1),
-            "mean_active_sm_mhz": round(sum(s["sm_mhz"] for s in active) / len(active), 0),
-            "peak_sm_mhz": round(max(s["sm_mhz"] for s in active), 0),
-            "mem_mhz": round(max(s["mem_mhz"] for s in active), 0),
-            "peak_temp_c": round(max(s["temp_c"] for s in active), 1),
-            "peak_vram_mib": round(max(s["vram_mib"] for s in active), 0),
-        }
+        self.ended = time.time()
+        self.wait(lambda rows: rows and rows[-1][0] >= self.ended)
+        self.sampler.stop()
 
-# Exact HumanEval & GSM8K scoring functions from HyperQwen suites.py
+    def summary(self, begin, end):
+        rows = [s for t, s in self.rows() if begin <= t <= end]
+        out = {"seconds": round(end - begin, 1), "samples": len(rows)}
+        if not rows:
+            return out
+
+        def stat(key, name, *fns):
+            vals = [s[key] for s in rows if s[key] is not None]
+            for fn in fns if vals else ():
+                out[f"{fn.__name__.replace('fmean', 'mean')}_{name}"] = round(fn(vals), 1)
+
+        stat("power_instant_w", "power_instant_w", statistics.fmean, max)
+        stat("power_w", "power_averaged_w", statistics.fmean, max)
+        stat("enforced_power_limit_w", "enforced_limit_w", min, max)
+        stat("clock_mhz", "sm_mhz", statistics.fmean, min, max)
+        stat("mem_clock_mhz", "mem_mhz", min, max)
+        stat("temp_c", "temp_c", max)
+        stat("util_pct", "util_pct", statistics.fmean)
+        events = [s["event_reasons"] for s in rows if s["event_reasons"] is not None]
+        for name, bit in self.physics.EVENT_BITS.items() if events else ():
+            out[f"pct_{name}"] = round(100 * sum(bool(e & bit) for e in events) / len(events), 1)
+        return out
+
+    def report(self):
+        return {name: self.summary(*w) for name, w in self.windows.items()}
+
+    def write_csv(self, path):
+        rows = self.rows()
+        with open(path, "w", newline="") as f:
+            w = csv.writer(f)
+            keys = list(self.physics.TELEMETRY_FIELDS)
+            w.writerow(["unix_time", *keys])
+            w.writerows([f"{t:.3f}", *(s[k] for k in keys)] for t, s in rows)
+
+
+# ---------------------------------------------------------------- HyperQwen's scoring, unchanged
+
 def he_program(prompt_code, completion_text, test_code, entry_point):
     text = completion_text
     if "</think>" in text:
@@ -94,6 +248,7 @@ def he_program(prompt_code, completion_text, test_code, entry_point):
     if lines and not lines[0].startswith((" ", "\t")):
         lines = ["    " + ln if ln.strip() else ln for ln in lines]
     return prompt_code + "\n".join(lines) + "\n\n" + test_code + f"\n\ncheck({entry_point})\n"
+
 
 HE_RUNNER = """
 import sys
@@ -110,16 +265,16 @@ exec(compile(open(sys.argv[1]).read(), "answer", "exec"), {})
 open(sys.argv[2], "w").write("passed")
 """
 
-def he_run(prog, timeout=5.0):
+
+def he_run(prog, timeout=HE_TIMEOUT):
+    """(passed, the reason if not)"""
     with tempfile.TemporaryDirectory(prefix="he_") as d:
         p, out, mark = (os.path.join(d, x) for x in ("prog.py", "output.txt", "passed"))
         with open(p, "w") as f:
             f.write(prog)
         with open(out, "wb") as o:
-            proc = subprocess.Popen(
-                [sys.executable, "-I", "-c", HE_RUNNER, p, mark],
-                cwd=d, stdin=subprocess.DEVNULL, stdout=o, stderr=subprocess.STDOUT, start_new_session=True
-            )
+            proc = subprocess.Popen([sys.executable, "-I", "-c", HE_RUNNER, p, mark], cwd=d, stdin=subprocess.DEVNULL,
+                                    stdout=o, stderr=subprocess.STDOUT, start_new_session=True)
             try:
                 proc.wait(timeout=timeout)
                 timed_out = False
@@ -139,6 +294,7 @@ def he_run(prog, timeout=5.0):
             tail = f.read().decode("utf-8", "replace").strip().splitlines()
         return False, (tail[-1] if tail else f"exit code {proc.returncode}")[:200]
 
+
 def gsm_number(text):
     if "</think>" in text:
         text = text.split("</think>", 1)[1]
@@ -153,33 +309,123 @@ def gsm_number(text):
     nums = re.findall(r"[-+]?\d[\d,]*(?:\.\d+)?", text)
     return nums[-1].replace(",", "").strip() if nums else None
 
+
 def norm_num(s):
     if s is None:
         return None
     try:
         v = float(s)
         return str(int(round(v))) if abs(v - round(v)) < 1e-6 else f"{v:.6g}"
-    except Exception:
+    except ValueError:
         return s.strip()
 
-def build_copy_prompt(task, src_path, lines_n=220):
-    exact = True
+
+def suite_rows(suite):
+    if suite == "humaneval":
+        with gzip.open(HQ_DIR / "HumanEval.jsonl.gz", "rt") as f:
+            return [json.loads(x) for x in f if x.strip()][:164]
+    import pyarrow.parquet as pq
+    t = pq.read_table(HQ_DIR / "gsm8k_test.parquet")
+    return [{"question": q, "answer": a} for q, a in zip(t.column("question").to_pylist()[:200], t.column("answer").to_pylist()[:200])]
+
+
+def suite_prompt(tok, suite, row):
+    if suite == "humaneval":   # the answer starts inside an opened code block
+        return format_prompt(tok, "Complete the following Python function. Output ONLY valid Python code "
+                                  "(either the full function or its body) inside a ```python code block, with no explanations.\n\n"
+                                  f"```python\n{row['prompt']}```") + encode_plain(tok, "```python\n")
+    return format_prompt(tok, "Solve the following grade-school math problem concisely step by step. "
+                              "End your response with the final numeric answer on the last line in the exact format: "
+                              f"#### <number>\n\nProblem: {row['question']}")
+
+
+def suite_score(suite, details, rows):
+    """Set ok and err on every saved answer. Returns how many are right."""
+    for x in details:
+        r = rows[x["i"]]
+        if suite == "humaneval":
+            x["ok"], x["err"] = he_run(he_program(r["prompt"], x["text"], r["test"], r["entry_point"]))
+        else:
+            got, gold = norm_num(gsm_number(x["text"])), norm_num(gsm_number(r["answer"]))
+            x["ok"], x["err"] = got is not None and got == gold, f"{got} / {gold}"
+    return sum(x["ok"] for x in details)
+
+
+def suite_summary(suite, details, right):
+    """HyperQwen's summary line, with its definitions of steps and al."""
+    n, total = len(details), lambda key: sum(x[key] for x in details)
+    tokens, steps, decode_s = total("tokens"), total("steps"), total("decode_s")
+    rates = [x["decode_tps"] for x in details if x["decode_tps"] > 0] or [0.0]
+    return {"suite": suite, "n": n, "right": right, "pct": round(100.0 * right / n, 2),
+            "mean_of_rates": round(sum(rates) / len(rates), 1), "peak_rate": round(max(rates), 1),
+            "pooled_decode_tps": round((tokens - total("first_tokens")) / max(decode_s, 1e-9), 1),
+            "pooled_whole_tps": round(tokens / max(total("whole_s"), 1e-9), 1),
+            "al": round(tokens / steps, 3), "mean_al": round(total("al") / n, 3),
+            "step_ms": round(decode_s * 1e3 / max(steps - n, 1), 2), "tokens": int(tokens),
+            "mean_tokens": round(tokens / n, 1), "wall_s": round(total("whole_s"), 1)}
+
+
+def rescore(path, suite, out):
+    saved = json.loads(Path(path).read_text())
+    details = saved["details"]
+    suite = suite or saved.get("summary", {}).get("suite")
+    if suite not in ("humaneval", "gsm8k"):
+        sys.exit(f"{path} does not say which suite it is: pass --suite humaneval or --suite gsm8k")
+    before = {x["i"]: x.get("ok") for x in details}
+    right = suite_score(suite, details, suite_rows(suite))
+    summary = {**saved.get("summary", {}), **suite_summary(suite, details, right)}
+    print(f"{suite}: {right}/{len(details)} ({summary['pct']}%)")
+    for x in details:
+        changed = before[x["i"]] is not None and before[x["i"]] != x["ok"]
+        if changed or not x["ok"]:
+            print(f"  {x['i']:3d} {'right' if x['ok'] else 'WRONG'}{' (changed)' if changed else ''}: {x['err']}")
+    if out:
+        write_json(out, {"summary": summary, "details": details}, indent=None)
+
+
+# ---------------------------------------------------------------- prompts and data
+
+def load_var(name, var):
+    """A literal from one of HyperQwen's scripts, without running the script."""
+    for node in ast.parse((HQ_DIR / name).read_text(encoding="utf-8")).body:
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == var for t in node.targets):
+            return ast.literal_eval(node.value)
+    raise KeyError(f"{var} not found in {HQ_DIR / name}")
+
+
+def qa_cases():
+    """The 65 questions of HyperQwen's qa_eval.py."""
+    rnd, q = random.Random(7), []
+    for _ in range(25):
+        h1, m1 = rnd.randint(6, 15), rnd.choice([5, 10, 20, 35, 40, 55])
+        dh, dm = rnd.randint(1, 5), rnd.choice([15, 25, 45, 50])
+        t2 = h1 * 60 + m1 + dh * 60 + dm
+        q.append((f"A train leaves at {h1:02d}:{m1:02d} and arrives at {t2//60:02d}:{t2%60:02d}. How many minutes is the trip? Answer with just the number.", str(dh * 60 + dm)))
+    for _ in range(25):
+        a, b = rnd.randint(12, 99), rnd.randint(12, 99)
+        q.append((f"What is {a}*{b}? Answer with just the number.", str(a * b)))
+    for _ in range(15):
+        n = rnd.randint(3, 9); w = rnd.choice(["apples", "books", "coins"]); g = rnd.randint(2, 6)
+        q.append((f"Anna has {n*g} {w} and shares them equally among {g} friends. How many does each friend get? Answer with just the number.", str(n)))
+    return q
+
+
+def copy_task(task, lines_n=220):
+    """(prompt, the file the model should send back, its language), as in HyperQwen's copy_bench.py."""
     if task.startswith("json:"):
-        rnd = random.Random(1)
+        rnd, lang = random.Random(1), "json"
         first = "Anna Bo Carl Dina Emil Freja Gorm Hanne Ivan Jette Karl Lone Mads Nina Otto Pia".split()
         city = "Aarhus Odense Aalborg Esbjerg Randers Kolding Horsens Vejle Roskilde Herning".split()
         tag = "admin editor viewer billing support beta".split()
         rec = [{"id": 1000 + i, "name": rnd.choice(first), "age": rnd.randint(19, 67), "city": rnd.choice(city),
                 "active": rnd.random() < 0.8, "tags": rnd.sample(tag, rnd.randint(1, 3))} for i in range(int(task[5:]))]
         src = json.dumps(rec, indent=2) + "\n"
-        lang = "json"
         for r in rec:
             r["active"] = r["active"] and r["age"] <= 40
         want = json.dumps(rec, indent=2) + "\n"
         ask = 'Set "active" to false in every record whose "age" is over 40, and change nothing else.'
     else:
-        lines = open(src_path, encoding="utf-8").read().split("\n")[:lines_n]
-        src = "\n".join(lines).rstrip() + "\n"
+        src = "\n".join((HQ_DIR / "suites.py").read_text(encoding="utf-8").split("\n")[:lines_n]).rstrip() + "\n"
         lang = "python"
         if task.startswith("rename:"):
             _, old, new = task.split(":")
@@ -187,8 +433,7 @@ def build_copy_prompt(task, src_path, lines_n=220):
             ask = f"Rename the identifier `{old}` to `{new}` everywhere it is used, and change nothing else."
         elif task == "insert":
             body = src.rstrip().split("\n")
-            defs = [i for i, line in enumerate(body)
-                    if line.lstrip().startswith(("def ", "class ")) and body.count(line) == 1]
+            defs = [i for i, line in enumerate(body) if line.lstrip().startswith(("def ", "class ")) and body.count(line) == 1]
             at = min(defs or [i for i, line in enumerate(body) if line.strip() and body.count(line) == 1],
                      key=lambda i: abs(i - len(body) // 2))
             indent = body[at][: len(body[at]) - len(body[at].lstrip())]
@@ -196,278 +441,587 @@ def build_copy_prompt(task, src_path, lines_n=220):
             ask = (f"Insert the comment line `# TODO: review` directly above the line `{body[at].strip()}`, with "
                    "that line's indentation, and change nothing else.")
         elif task == "repeat":
-            want = src
-            ask = "Repeat this file exactly as it is."
+            want, ask = src, "Repeat this file exactly as it is."
         else:
             raise ValueError(task)
     tail = f" Reply with the complete file in one ```{lang} block, no explanation."
-    prompt = f"Here is a file:\n\n```{lang}\n{src}```\n\n" + ask + tail
-    return prompt, want, lang
+    return f"Here is a file:\n\n```{lang}\n{src}```\n\n" + ask + tail, want, lang
 
-def main():
-    t_start = time.perf_counter()
-    tok = load_tokenizer()
-    eng = SpecEnginePy(max_seq=8192)
-    eng.lib.q4s_bench_verify_ms.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_int, ctypes.c_int]
-    eng.lib.q4s_bench_verify_ms.restype = ctypes.c_float
-    eng.lib.q4s_bench_dflash_ms.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
-    eng.lib.q4s_bench_dflash_ms.restype = ctypes.c_float
 
-    tel = GpuTelemetry(interval=0.5)
-    tel.start()
+def compare_copy(tok, ids, want, lang):
+    """How an answer differs from the file asked for: by tokens, and by lines with extra and missing ones counted."""
+    got_ids = [i for i in ids if i not in EOS_IDS]
+    want_ids = encode_plain(tok, f"```{lang}\n{want}```")
+    text = answer_text(tok, ids)
+    m = re.search(r"```" + lang + r"\n(.*?)```\s*$", text, re.S) or re.search(r"```\w*\n(.*?)```", text, re.S)
+    got, w = (m.group(1) if m else text).rstrip().split("\n"), want.rstrip().split("\n")
+    ops = [o for o in difflib.SequenceMatcher(None, w, got, autojunk=False).get_opcodes() if o[0] != "equal"]
+    res = {"tokens_exact": got_ids == want_ids, "first_diff_token": first_diff(want_ids, got_ids), "lines_exact": got == w,
+           "lines_differ": sum(max(o[2] - o[1], o[4] - o[3]) for o in ops), "lines_total": len(w), "lines_got": len(got),
+           "closed_block": m is not None, "only_the_block": m is not None and m.span() == (0, len(text.rstrip()))}
+    if ops:
+        _, a, _, b, _ = ops[0]
+        res["first_diff_line"] = {"line": a + 1, "got": got[b][:80] if b < len(got) else None, "want": w[a][:80] if a < len(w) else None}
+    return res
 
-    res = {
-        "hardware": {
-            "gpu": "NVIDIA GeForce RTX 3090 (SM 8.6, 82 SMs, 24 GB GDDR6X)",
-            "measured_dram_sol_gbs": 832.53,
-            "b1_weight_bytes_mb": 2342.0,
-            "b1_dram_sol_ms": round(2342.0 / 832.53, 3),
-            "b1_dram_sol_tps": round(832530.0 / 2342.0, 1),
-        }
-    }
 
-    def run_ids(pids, max_new, mode, max_k=7, lk=1, vnt=16384):
-        ids, st = eng.generate(pids, max_new=max_new, mode=mode, max_k=max_k, enable_lookup=lk, mtp_vocab_nt=vnt)
-        dec_n = max(st.total_tokens - 1, 0)
-        dec_tps = dec_n / (st.decode_ms / 1000.0) if (st.decode_ms > 0 and dec_n > 0) else 0.0
-        tot_tps = st.total_tokens / (st.decode_ms / 1000.0) if st.decode_ms > 0 else 0.0
-        al = st.total_tokens / st.verify_steps if st.verify_steps > 0 else 0.0
-        ms_st = st.decode_ms / st.verify_steps if st.verify_steps > 0 else 0.0
-        return ids, st, dec_tps, tot_tps, al, ms_st
+def repeat_prompts():
+    """The prompts of HyperQwen's repeat_check.py. "select" is past 2,048 tokens, where the sparse attention selects blocks."""
+    doc = [f"Section {i}: the {w} subsystem keeps {i * 7 % 13 + 2} queues and reports status code {i * 31 % 97}."
+           for i, w in enumerate(("ingest", "routing", "billing", "audit", "cache", "scheduler", "telemetry") * 8)]
+    ask = "\n\nUsing only the text above, how many queues does the billing subsystem keep in Section 2? Answer in one sentence."
+    return {"short": "Hi",
+            "mid": "List three facts about the river Rhine, one sentence each, and then name the country where it rises.",
+            "qa": "A train leaves at 15:05 and arrives at 20:55. How many minutes is the trip? Answer with just the number.",
+            "story": "Write a short story about a lighthouse keeper who finds a message in a bottle.",
+            "long": "\n".join(doc[:21]) + ask,
+            "two-chunk": "\n".join(doc) + ask,
+            "select": "\n".join(s.replace("Section", f"Part {k}, section") for k in range(2) for s in doc)
+                      + ask.replace("Section 2", "Part 1, section 2")}
 
-    def run_p(prompt, max_new, mode, max_k=7, lk=1, vnt=16384, think=False):
-        pids = format_prompt(tok, prompt, thinking=think)
-        return run_ids(pids, max_new, mode, max_k=max_k, lk=lk, vnt=vnt)
 
-    # Warm CUDA graph buckets
-    for m, mk in [(0, 1), (1, 8), (3, 7)]:
-        run_p("Hello, count to five.", 32, mode=m, max_k=mk, lk=1)
+def b1_weight_bytes(manifest):
+    """Bytes of weights that decoding one token reads: every layer and the LM-head screen, with 8 of the 256 experts."""
+    total = 0.0
+    for name, e in manifest["entries"].items():
+        if name.startswith(("embed.", "mtp.", "df.")) or name == "lm_head.lo4":   # single rows, or drafters
+            continue
+        total += e["nbytes"] * (8 / 256 if re.search(r"\.moe\.w(13|2)_", name) else 1)
+    return total
 
-    # 1. Kernel Microbenchmarks (Verify M=1..128 + DFlash2 draft latency)
-    print("\n=== [1] CUDA-Event Kernel Microbenchmarks ===", flush=True)
-    verify_ms = {}
-    for M in [1, 2, 4, 6, 8, 16, 32, 64, 128]:
-        t_arr = (ctypes.c_int32 * M)(*[100 + i * 7 for i in range(M)])
-        ms = float(eng.lib.q4s_bench_verify_ms(eng.ptr, t_arr, M, 15))
-        verify_ms[str(M)] = round(ms, 3)
-        print(f"  Verify M={M:3d}: {ms:.3f} ms", flush=True)
-    df_ms = {}
-    for cl in [64, 256, 512, 1024, 2040]:
-        ms = float(eng.lib.q4s_bench_dflash_ms(eng.ptr, cl, 30))
-        df_ms[str(cl)] = round(ms, 3)
-        print(f"  DFlash2 draft ctx_len={cl:4d}: {ms:.3f} ms", flush=True)
-    res["microbench"] = {"verify_ms": verify_ms, "dflash_draft_ms": df_ms}
 
-    # 2. Base No-Drafter B=1 (mode=0) + 2048-tok Prefill
-    print("\n=== [2] Base No-Drafter B=1 (mode=0) & Prefill ===", flush=True)
-    board_prompts = load_var(f"{HQ_DIR}/board.py", "BOARD")
-    b1_runs = []
-    for name, prompt in board_prompts[:3]:
-        ids, st, dec_tps, tot_tps, al, ms_st = run_p(prompt, 256, mode=0, max_k=1, lk=0)
-        b1_runs.append({"prompt": name, "tokens": st.total_tokens, "decode_ms": round(st.decode_ms, 2),
-                        "decode_tps": round(dec_tps, 1), "ms_per_tok": round(st.decode_ms / max(st.total_tokens - 1, 1), 3)})
-        print(f"  Base B=1 {name:8s}: {dec_tps:.1f} tok/s ({st.decode_ms / max(st.total_tokens - 1, 1):.3f} ms/tok)", flush=True)
-    b1_mean_tps = sum(x["decode_tps"] for x in b1_runs) / len(b1_runs)
-    b1_mean_ms = 1000.0 / b1_mean_tps
-    b1_sol_pct = 100.0 * (res["hardware"]["b1_dram_sol_ms"] / b1_mean_ms)
-    # 2048-tok prefill
-    pf_ids = [100 + (i % 5000) for i in range(2048)]
-    _, st_pf, *_ = run_ids(pf_ids, 2, mode=0, max_k=1, lk=0)
-    pf_tps = 2048.0 / (st_pf.prefill_ms / 1000.0)
-    print(f"  Base B=1 mean: {b1_mean_tps:.1f} tok/s ({b1_mean_ms:.3f} ms/tok, {b1_sol_pct:.1f}% DRAM SOL) | Prefill-2048: {pf_tps:.0f} tok/s ({st_pf.prefill_ms:.1f} ms)", flush=True)
-    res["base_b1"] = {
-        "mean_decode_tps": round(b1_mean_tps, 1),
-        "mean_ms_per_tok": round(b1_mean_ms, 3),
-        "dram_sol_pct": round(b1_sol_pct, 1),
-        "prefill_2048_tps": round(pf_tps, 0),
-        "prefill_2048_ms": round(st_pf.prefill_ms, 1),
-        "runs": b1_runs,
-    }
+def write_json(path, obj, indent=2):
+    """Replace the file in one step, so that an interrupted run leaves the last complete one."""
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, indent=indent)
+        f.write("\n")
+    os.replace(tmp, path)
 
-    # 3. qa_eval (all 65 questions, exact random.seed(7) generator from HyperQwen qa_eval.py)
-    print("\n=== [3] qa_eval (65 Arithmetic Questions) ===", flush=True)
-    rng_qa = random.Random(7)
-    qa_cases = []
-    for _ in range(25):
-        h1, m1 = rng_qa.randint(6, 15), rng_qa.choice([5, 10, 20, 35, 40, 55])
-        dh, dm = rng_qa.randint(1, 5), rng_qa.choice([15, 25, 45, 50])
-        t2 = h1 * 60 + m1 + dh * 60 + dm
-        qa_cases.append((f"A train leaves at {h1:02d}:{m1:02d} and arrives at {t2//60:02d}:{t2%60:02d}. How many minutes is the trip? Answer with just the number.", str(dh * 60 + dm)))
-    for _ in range(25):
-        a, b = rng_qa.randint(12, 99), rng_qa.randint(12, 99)
-        qa_cases.append((f"What is {a}*{b}? Answer with just the number.", str(a * b)))
-    for _ in range(15):
-        n = rng_qa.randint(3, 9); w = rng_qa.choice(["apples", "books", "coins"]); g = rng_qa.randint(2, 6)
-        qa_cases.append((f"Anna has {n*g} {w} and shares them equally among {g} friends. How many does each friend get? Answer with just the number.", str(n)))
-    res["qa_eval"] = {}
-    for label, m, mk, lk in [("base", 0, 1, 0), ("mtp", 1, 8, 1), ("dflash", 3, 7, 1)]:
-        ok = 0; tot_tok = 0; tot_ms = 0.0; tot_st = 0
-        for prompt, expected in qa_cases:
-            ids, st, *_ = run_p(prompt, 40, mode=m, max_k=mk, lk=lk)
-            txt = tok.decode(ids, skip_special_tokens=True).replace(",", "").strip()
-            nums = re.findall(r"-?\d+", txt)
-            if bool(nums) and nums[-1] == expected:
-                ok += 1
-            tot_tok += st.total_tokens; tot_ms += st.decode_ms; tot_st += max(st.verify_steps, 1)
-        tps = tot_tok / (tot_ms / 1000.0) if tot_ms > 0 else 0
-        print(f"  qa_eval [{label:6s}]: {ok}/{len(qa_cases)} | {tps:.1f} tok/s | AL={tot_tok/tot_st:.2f}", flush=True)
-        res["qa_eval"][label] = {"passed": ok, "total": len(qa_cases), "tps": round(tps, 1), "al": round(tot_tok / tot_st, 2)}
 
-    # 4. al_eval (exact HyperQwen prose, math, code, 400 max_tokens, non-thinking)
-    print("\n=== [4] al_eval.py (400 max_tokens, non-thinking) ===", flush=True)
-    al_cats = load_var(f"{HQ_DIR}/al_eval.py", "CATS")
-    res["al_eval"] = {}
-    for label, m, mk in [("mtp", 1, 8), ("dflash", 3, 7)]:
-        res["al_eval"][label] = {}
-        for cat, ps in al_cats.items():
-            tot_tok = 0; tot_ms = 0.0; tot_st = 0; tot_lk = 0
-            for p in ps:
-                _, st, *_ = run_p(p, 400, mode=m, max_k=mk, lk=1)
-                tot_tok += st.total_tokens; tot_ms += st.decode_ms; tot_st += st.verify_steps; tot_lk += st.lookup_steps
-            tps = tot_tok / (tot_ms / 1000.0)
-            al = tot_tok / tot_st
-            ms_st = tot_ms / tot_st
-            print(f"  al_eval [{label:6s}] {cat:6s}: {tps:6.1f} tok/s | AL={al:5.2f} ms/st={ms_st:5.2f} n={tot_tok} lk={tot_lk}", flush=True)
-            res["al_eval"][label][cat] = {"tps": round(tps, 1), "al": round(al, 2), "ms_st": round(ms_st, 2), "tokens": tot_tok, "lookup_steps": tot_lk}
+# ---------------------------------------------------------------- the phases
 
-    # 5. board.py (non-thinking AND thinking, 256 new tokens, best of 2 + mean)
-    print("\n=== [5] board.py (256 new tokens, non-thinking & thinking) ===", flush=True)
-    res["board"] = {}
-    for think_lbl, think_flag in [("non_thinking", False), ("thinking", True)]:
-        res["board"][think_lbl] = {}
-        for label, m, mk in [("mtp", 1, 8), ("dflash", 3, 7)]:
-            res["board"][think_lbl][label] = {}
-            for name, prompt in board_prompts:
-                runs = []
-                sample_txt = ""
-                for r_i in range(2):
-                    ids, st, dec_tps, tot_tps, al, ms_st = run_p(prompt, 256, mode=m, max_k=mk, lk=1, think=think_flag)
-                    runs.append((tot_tps, al, ms_st, st.total_tokens, st.verify_steps, st.lookup_steps, st.lookup_accepted))
-                    if r_i == 1:
-                        sample_txt = tok.decode(ids[:48], skip_special_tokens=True)
-                best = max(runs, key=lambda x: x[0])
-                mean_tps = sum(x[0] for x in runs) / len(runs)
-                print(f"  board [{think_lbl:12s}][{label:6s}] {name:6s}: best={best[0]:6.1f} mean={mean_tps:6.1f} tok/s | AL={best[1]:5.2f} ms/st={best[2]:5.2f} lk={best[5]}({best[6]})", flush=True)
-                res["board"][think_lbl][label][name] = {
-                    "best_tps": round(best[0], 1), "mean_tps": round(mean_tps, 1),
-                    "al": round(best[1], 2), "ms_st": round(best[2], 2),
-                    "tokens": best[3], "steps": best[4], "lookup_steps": best[5],
-                    "sample_prefix": sample_txt[:140]
-                }
+class Bench:
+    def __init__(self, args, physics):
+        self.args, self.physics, self.quick = args, physics, args.quick
+        self.out, self.stem = Path(args.out), str(Path(args.out).with_suffix(""))
+        self.tok = self.eng = None
+        self.loaded = False
+        self.details = {}
+        self.began = time.time()
+        self.tel = Telemetry(physics, args.device, args.require_power_limit)
+        self.res = {"complete": False, "valid": None, "void_reasons": [], "failures": [], "warnings": [],
+                    "config": {"quick": self.quick, "max_seq": args.max_seq, "phases": args.phases, "modes": MODES,
+                               "suite_modes": args.suite_modes, "required_power_limit_w": args.require_power_limit}}
+        self.probe_void = []
 
-    # 6. copy_bench.py (220-line suites.py: rename:text:output_text, insert, repeat, json:40)
-    print("\n=== [6] copy_bench.py (220-line file edits, DFlash2 + Lookup) ===", flush=True)
-    res["copy_bench"] = {}
-    for task in ["rename:text:output_text", "insert", "repeat", "json:40"]:
-        prompt, want, lang = build_copy_prompt(task, f"{HQ_DIR}/suites.py", 220)
-        pids = format_prompt(tok, prompt, thinking=False)
-        # 2 runs (warm bucket graphs, exact HyperQwen RUNS=2 protocol)
-        runs = []
-        last_txt = ""
-        for _ in range(2):
-            ids, st, dec_tps, tot_tps, al, ms_st = run_ids(pids, 4096, mode=3, max_k=7, lk=1)
-            runs.append((tot_tps, al, ms_st, st.total_tokens, st.verify_steps, st.lookup_steps, st.lookup_accepted, st.prefill_ms))
-            last_txt = tok.decode(ids, skip_special_tokens=True)
-        best = max(runs, key=lambda x: x[0])
-        # Extract code block (greedy match up to last ```)
-        m_blk = re.search(rf"```{lang}\n(.*)\n```", last_txt, re.S)
-        got = (m_blk.group(1).rstrip() + "\n") if m_blk else last_txt
-        got_lines = got.splitlines(); want_lines = want.splitlines()
-        line_match = sum(a == b for a, b in zip(got_lines, want_lines))
-        print(f"  copy_bench {task:24s}: best={best[0]:7.1f} tok/s (r1={runs[0][0]:6.1f}) | n={best[3]:4d} st={best[4]:3d} AL={best[1]:6.2f} ms/st={best[2]:5.2f} lk={best[5]}({best[6]}) | lines={line_match}/{len(want_lines)}", flush=True)
-        res["copy_bench"][task] = {
-            "best_tps": round(best[0], 1), "mean_tps": round((runs[0][0] + runs[1][0]) / 2, 1),
-            "al": round(best[1], 2), "ms_st": round(best[2], 2),
-            "tokens": best[3], "steps": best[4], "lookup_steps": best[5],
-            "lines_matched": line_match, "lines_total": len(want_lines),
-            "prefill_ms": round(best[7], 1),
-        }
+    # -- bookkeeping
 
-    # 7. HumanEval-164 (all 164 problems, 512 max_tokens, exact HyperQwen prompts & he_run!)
-    print("\n=== [7] suites.py HumanEval-164 (DFlash2 + Lookup, 512 max_tokens) ===", flush=True)
-    he_rows = [json.loads(x) for x in gzip.open(f"{HQ_DIR}/HumanEval.jsonl.gz", "rt") if x.strip()]
-    fence_ids = tok.encode("```python\n", add_special_tokens=False)
-    he_ok = 0; he_rates = []; he_tot_tok = 0; he_tot_ms = 0.0; he_tot_st = 0; he_tot_pf = 0.0
-    for idx, r in enumerate(he_rows):
-        u_msg = ("Complete the following Python function. Output ONLY valid Python code "
-                 "(either the full function or its body) inside a ```python code block, with no explanations.\n\n"
-                 f"```python\n{r['prompt']}```")
-        pids = format_prompt(tok, u_msg, thinking=False) + fence_ids
-        ids, st, dec_tps, tot_tps, al, ms_st = run_ids(pids, 512, mode=3, max_k=7, lk=1)
-        out_txt = tok.decode(ids, skip_special_tokens=True)
-        good, _ = he_run(he_program(r["prompt"], out_txt, r["test"], r["entry_point"]))
-        he_ok += int(good)
-        if tot_tps > 0:
-            he_rates.append(tot_tps)
-        he_tot_tok += st.total_tokens; he_tot_ms += st.decode_ms; he_tot_st += st.verify_steps; he_tot_pf += st.prefill_ms
-        if (idx + 1) % 40 == 0 or (idx + 1) == len(he_rows):
-            print(f"  HumanEval {idx+1:3d}/164: pass={he_ok}/{idx+1} mean_rate={sum(he_rates)/len(he_rates):.1f} pooled={he_tot_tok/(he_tot_ms/1000.0):.1f} AL={he_tot_tok/he_tot_st:.2f} ms/st={he_tot_ms/he_tot_st:.2f}", flush=True)
-    res["humaneval_164"] = {
-        "passed": he_ok, "total": len(he_rows), "pct": round(100.0 * he_ok / len(he_rows), 2),
-        "mean_of_rates_tps": round(sum(he_rates) / len(he_rates), 1),
-        "peak_rate_tps": round(max(he_rates), 1),
-        "pooled_decode_tps": round(he_tot_tok / (he_tot_ms / 1000.0), 1),
-        "al": round(he_tot_tok / he_tot_st, 2),
-        "ms_per_step": round(he_tot_ms / he_tot_st, 2),
-        "total_tokens": he_tot_tok,
-    }
+    def warn(self, text):
+        self.res["warnings"].append(text)
+        print(f"WARNING: {text}", file=sys.stderr, flush=True)
 
-    # 8. GSM8K-200 (first 200 problems, 512 max_tokens, exact HyperQwen prompts & scoring!)
-    print("\n=== [8] suites.py GSM8K-200 (DFlash2 + Lookup, 512 max_tokens) ===", flush=True)
-    tbl = pq.read_table(f"{HQ_DIR}/gsm8k_test.parquet")
-    gsm_rows = [{"question": q, "answer": a} for q, a in zip(tbl.column("question").to_pylist()[:200], tbl.column("answer").to_pylist()[:200])]
-    gsm_ok = 0; gsm_rates = []; gsm_tot_tok = 0; gsm_tot_ms = 0.0; gsm_tot_st = 0
-    for idx, r in enumerate(gsm_rows):
-        u_msg = ("Solve the following grade-school math problem concisely step by step. "
-                 "End your response with the final numeric answer on the last line in the exact format: "
-                 f"#### <number>\n\nProblem: {r['question']}")
-        pids = format_prompt(tok, u_msg, thinking=False)
-        ids, st, dec_tps, tot_tps, al, ms_st = run_ids(pids, 512, mode=3, max_k=7, lk=1)
-        out_txt = tok.decode(ids, skip_special_tokens=True)
-        got_n, gold = norm_num(gsm_number(out_txt)), norm_num(gsm_number(r["answer"]))
-        if got_n is not None and got_n == gold:
-            gsm_ok += 1
-        if tot_tps > 0:
-            gsm_rates.append(tot_tps)
-        gsm_tot_tok += st.total_tokens; gsm_tot_ms += st.decode_ms; gsm_tot_st += st.verify_steps
-        if (idx + 1) % 50 == 0 or (idx + 1) == len(gsm_rows):
-            print(f"  GSM8K {idx+1:3d}/200: right={gsm_ok}/{idx+1} mean_rate={sum(gsm_rates)/len(gsm_rates):.1f} pooled={gsm_tot_tok/(gsm_tot_ms/1000.0):.1f} AL={gsm_tot_tok/gsm_tot_st:.2f} ms/st={gsm_tot_ms/gsm_tot_st:.2f}", flush=True)
-    res["gsm8k_200"] = {
-        "right": gsm_ok, "total": len(gsm_rows), "pct": round(100.0 * gsm_ok / len(gsm_rows), 2),
-        "mean_of_rates_tps": round(sum(gsm_rates) / len(gsm_rates), 1),
-        "peak_rate_tps": round(max(gsm_rates), 1),
-        "pooled_decode_tps": round(gsm_tot_tok / (gsm_tot_ms / 1000.0), 1),
-        "al": round(gsm_tot_tok / gsm_tot_st, 2),
-        "ms_per_step": round(gsm_tot_ms / gsm_tot_st, 2),
-        "total_tokens": gsm_tot_tok,
-    }
+    def fail(self, text):
+        self.res["failures"].append(text)
+        print(f"FAILED: {text}", file=sys.stderr, flush=True)
 
-    # 9. Exact Greedy Parity Check (mode=0 vs mode=1 vs mode=3 on deterministic prompts)
-    print("\n=== [9] Greedy Parity Verification (Base vs MTP vs DFlash2) ===", flush=True)
-    parity = []
-    for pname, prm, mn in [
-        ("arith_12x13", "What is 12 * 13? Answer with just the number.", 16),
-        ("board_edit", board_prompts[3][1], 256),
-        ("board_json", board_prompts[2][1], 256),
-    ]:
-        ids0, *_ = run_p(prm, mn, mode=0, max_k=1, lk=0)
-        ids1, *_ = run_p(prm, mn, mode=1, max_k=8, lk=1)
-        ids3, *_ = run_p(prm, mn, mode=3, max_k=7, lk=1)
-        eq1 = sum(a == b for a, b in zip(ids0, ids1))
-        eq3 = sum(a == b for a, b in zip(ids0, ids3))
-        m_len = min(len(ids0), len(ids1), len(ids3))
-        print(f"  parity {pname:12s}: MTP={eq1}/{m_len}, DFlash2={eq3}/{m_len}", flush=True)
-        parity.append({"prompt": pname, "len": m_len, "mtp_match": eq1, "dflash_match": eq3})
-    res["greedy_parity"] = parity
+    def section(self, *keys):
+        d = self.res
+        for k in keys:
+            d = d.setdefault(k, {})
+        return d
 
-    res["telemetry"] = tel.stop()
-    res["total_wall_s"] = round(time.perf_counter() - t_start, 1)
-    eng.close()
+    def keep(self, phase, measured, **tags):
+        """Move a run's answer to the details file."""
+        ids = measured.pop("ids")
+        self.details.setdefault(phase, []).append({**tags, **measured, "ids": ids, "text": answer_text(self.tok, ids)})
 
-    with open(OUT_JSON, "w") as f:
-        json.dump(res, f, indent=2)
-    print(f"\nDONE in {res['total_wall_s']}s! Telemetry: {res['telemetry']}", flush=True)
-    print(f"Saved full results -> {OUT_JSON}", flush=True)
+    def void_reasons(self):
+        return self.probe_void + self.tel.void_reasons()
+
+    def save(self):
+        self.res["void_reasons"] = self.void_reasons()
+        # None: nobody asked for a power limit, so nothing was checked
+        self.res["valid"] = None if self.args.require_power_limit is None else not self.res["void_reasons"]
+        self.res["telemetry"] = self.tel.report()
+        self.res["total_wall_s"] = round(time.time() - self.began, 1)
+        write_json(self.out, self.res)
+        self.tel.write_csv(self.stem + "_telemetry.csv")
+        if self.details:
+            write_json(self.stem + "_details.json", self.details, indent=None)
+
+    def phase(self, name, fn, *a):
+        """Run one phase. False when the run became void."""
+        print(f"\n=== {name} ===", flush=True)
+        begin = time.time()
+        try:
+            fn(*a)
+        except Exception as e:
+            traceback.print_exc()
+            self.fail(f"{name}: {type(e).__name__}: {e}")
+        finally:
+            self.tel.windows[name] = (begin, time.time())
+            self.tel.check_now(f"after {name}")
+            self.save()
+        return not self.void_reasons()
+
+    def chat(self, text, think=False):
+        return format_prompt(self.tok, text, thinking=think)
+
+    def best_of(self, phase, ids, max_new, mode, runs, **tags):
+        """One warm-up, then timed runs. Every timing stays with its own answer."""
+        measure(self.eng, ids, max_new, mode)
+        got = [measure(self.eng, ids, max_new, mode) for _ in range(runs)]
+        answers = [r["ids"] for r in got]
+        rates = [r["decode_tps"] for r in got]
+        best = rates.index(max(rates))
+        for i, r in enumerate(got):
+            self.keep(phase, r, run=i, **tags)
+        row = {"best_tps": round(rates[best], 1), "median_tps": round(statistics.median(rates), 1), "best_run": best,
+               "best": pooled([got[best]]), "all_runs": pooled(got), "run_tps": [round(x, 1) for x in rates],
+               "prefill_ms": round(statistics.median(r["prefill_ms"] for r in got), 2), "finish": got[best]["finish"],
+               "distinct_answers": len({tuple(a) for a in answers}), "sample": answer_text(self.tok, answers[best][:48])}
+        if row["distinct_answers"] > 1:
+            self.fail(f"{phase} {tags} {mode}: {row['distinct_answers']} different answers in {runs} identical greedy runs")
+        return row, answers
+
+    # -- hardware
+
+    def probe(self):
+        hw = self.section("hardware")
+        ident = self.physics.gpu_identity(self.args.device)
+        hw.update({k: ident[k] for k in ("name", "driver", "compute_cap")})
+        try:
+            from anything_assembly import bare_metal
+            built = bare_metal.ensure_runner()
+            if not built["ok"]:
+                raise RuntimeError(f"no aasm_run: {built['reason']}")
+            rep = self.physics.probe_gpu(self.args.device, soak_ms=SOAK_MS)
+            # The probe reports the UUID behind this CUDA number. nvidia-smi may have meant another card by it.
+            if self.physics.gpu_identity(self.args.device)["uuid"] != ident["uuid"]:
+                self.warn("CUDA and nvidia-smi number the GPUs differently: the power samples start again, on the right card")
+                self.tel.stop()
+                self.tel.start()
+                self.tel.check_now("restart")
+                hw.update({k: v for k, v in self.physics.gpu_identity(self.args.device).items() if k in ("name", "driver", "compute_cap")})
+            if rep.get("ok") is False or not isinstance(rep.get("measured"), dict):
+                raise RuntimeError(rep.get("error") or rep.get("stderr") or "the probe measured nothing")
+        except Exception as e:
+            if self.args.require_power_limit is not None:
+                self.probe_void.append(f"hardware probe failed, so the card is not known to be stock: {e}")
+            raise
+        m = rep["measured"]
+        keys = ("dram_bw_gb_s", "tensor_f16_f32_tflops", "tensor_f16_f16_tflops", "tensor_i8_i32_tops", "fp32_to_fp16_ratio")
+        hw["measured"] = {k: m.get(k) for k in keys}
+        hw["probe"] = {"soak_ms": rep.get("soak_ms"), "power": rep.get("power")}
+        print("  " + "  ".join(f"{k}={v:.4g}" if isinstance(v, (int, float)) else f"{k}=?" for k, v in hw["measured"].items()))
+        ratio = m.get("fp32_to_fp16_ratio")
+        if ratio is None:
+            why = "the FP32/FP16 tensor rate ratio could not be measured, so the card is not known to be stock"
+        elif ratio > MAX_UNLOCK_RATIO:
+            why = (f"FP32 accumulation runs at {ratio:.2f} of the FP16 rate. A stock GeForce card is near 0.5, so this one looks "
+                   "unlocked (gpu-unlock) and its numbers do not compare with a stock card")
+        else:
+            return
+        self.warn(why)
+        if self.args.require_power_limit is not None:
+            self.probe_void.append(why)
+
+    def load(self):
+        self.tok = load_tokenizer()
+        self.eng = SpecEngine(max_seq=self.args.max_seq)
+        manifest = load_manifest()
+        cfg = self.res["config"]
+        cfg["arena_sha256"] = manifest.get("arena_sha256")
+        if self.eng.has("q4s_check_vram_free_mb"):
+            cfg["vram_free_mib_after_load"] = round(self.eng.vram_free_mb())
+        hw = self.section("hardware")
+        hw["b1_weight_mb"] = round(b1_weight_bytes(manifest) / 1e6, 1)
+        bw = (hw.get("measured") or {}).get("dram_bw_gb_s")
+        if bw:
+            hw["b1_dram_sol_ms"] = round(hw["b1_weight_mb"] / bw, 3)
+        else:
+            self.warn("no measured DRAM bandwidth (run the probe phase): no speed-of-light figures")
+        # Without its weights the engine turns mode 3 into plain lookup and says nothing
+        if self.eng.has("q4s_bench_dflash_ms") and self.eng.lib.q4s_bench_dflash_ms(self.eng.ptr, 64, 1) < 0:
+            raise RuntimeError("the engine has no DFlash2 drafter loaded: pack the arena with it")
+        for mode in MODES:   # the engine records a CUDA graph the first time it meets a batch size
+            for text in ("Hello, count to five.", "Write the numbers from 1 to 60, separated by commas. Then write the same line twice more."):
+                measure(self.eng, self.chat(text), 256, mode)
+        self.loaded = True
+
+    def microbench(self):
+        missing = [n for n in ("q4s_bench_verify_ms", "q4s_bench_dflash_ms") if not self.eng.has(n)]
+        if missing:
+            raise RuntimeError(f"the library does not export {', '.join(missing)}")
+        res, lib = self.section("microbench"), self.eng.lib
+
+        def timed(name, what, ms):
+            if ms < 0:
+                raise RuntimeError(f"{name} refused {what}")
+            self.section("microbench", name)[str(what)] = round(ms, 3)
+
+        for m in (1, 8, 128) if self.quick else (1, 2, 4, 6, 8, 16, 32, 64, 128):
+            timed("verify_ms", m, float(lib.q4s_bench_verify_ms(self.eng.ptr, int32s([100 + i * 7 for i in range(m)]), m, 15)))
+        for n in (64, 2040) if self.quick else (64, 256, 512, 1024, 2040):
+            timed("dflash_draft_ms", n, float(lib.q4s_bench_dflash_ms(self.eng.ptr, n, 30)))
+        for name, row in res.items():
+            print(f"  {name}: " + "  ".join(f"{k}:{v}" for k, v in row.items()))
+
+    # -- speed
+
+    def base_b1(self):
+        res = self.section("base_b1")
+        rows = res["prompts"] = {}
+        for name, prompt in load_var("board.py", "BOARD")[:3]:
+            rows[name], _ = self.best_of("base_b1", self.chat(prompt), 256, "base", 1 if self.quick else 3, prompt=name)
+            print(f"  {name:6s} {show(rows[name]['all_runs'])}", flush=True)
+        ms = statistics.fmean(1000 / r["median_tps"] for r in rows.values())
+        res.update(ms_per_token=round(ms, 3), decode_tps=round(1000 / ms, 1))
+        sol = self.res["hardware"].get("b1_dram_sol_ms")
+        res["dram_sol_pct"] = round(100 * sol / ms, 1) if sol else None
+        print(f"  mean   {res['decode_tps']:7.1f} tok/s  {ms:.3f} ms/token  {res['dram_sol_pct']}% of the DRAM limit")
+
+    def prefill_text(self, n):
+        if self.args.text:
+            text, name = Path(self.args.text).read_text(encoding="utf-8"), Path(self.args.text).name
+        else:
+            text, name = "\n\n".join(r["prompt"] + r["canonical_solution"] for r in suite_rows("humaneval")), "HumanEval prompts and solutions"
+        ids = encode_plain(self.tok, text)
+        if len(ids) < n:
+            raise ValueError(f"{name} has {len(ids)} tokens, the prefill test needs {n}: pass a longer file with --text")
+        return ids[:n], name
+
+    def prefill(self, n):
+        res = self.section("prefill", str(n))
+        real, res["text"] = self.prefill_text(n)
+        warm, reps = (1, 2) if self.quick else (2, 5)
+        cases = [(m, "real", real) for m in (("base",) if self.quick else MODES)]
+        cases.append(("base", "synthetic", [100 + i % 5000 for i in range(n)]))
+        for mode, kind, ids in cases:
+            wall, gpu, first = [], [], set()
+            for i in range(warm + reps):
+                r = measure(self.eng, ids, 1, mode)
+                first.add(r["ids"][0])
+                if i >= warm:
+                    wall.append(r["prefill_ms"])
+                    if self.eng.has("q4s_get_last_prefill_ms"):
+                        gpu.append(self.eng.last_prefill_gpu_ms())
+            row = res[f"{mode}_{kind}"] = {"wall_ms": spread(wall), "wall_tps": round(1000 * n / statistics.median(wall), 1)}
+            if gpu and min(gpu) > 0:
+                row.update(gpu_ms=spread(gpu), gpu_tps=round(1000 * n / statistics.median(gpu), 1))
+            else:
+                row["gpu_ms"] = None
+            if len(first) > 1:
+                self.fail(f"prefill {n} {mode} {kind}: {len(first)} different first tokens for one prompt")
+            g = row["gpu_ms"]
+            print(f"  {mode:6s} {kind:9s} {row['wall_tps']:7.0f} tok/s  engine {row['wall_ms']['median']:.2f} ms (mean {row['wall_ms']['mean']:.2f} "
+                  f"± {row['wall_ms']['std']:.2f}, {row['wall_ms']['min']:.2f}-{row['wall_ms']['max']:.2f})  "
+                  + (f"GPU {g['median']:.2f} ms ({g['min']:.2f}-{g['max']:.2f})" if g else "GPU time not reported by this library"), flush=True)
+
+    def al_eval(self):
+        for mode in ("mtp", "dflash"):
+            for cat, prompts in load_var("al_eval.py", "CATS").items():
+                measure(self.eng, self.chat(prompts[0]), 400, mode)   # warm-up
+                runs = [measure(self.eng, self.chat(p), 400, mode) for p in (prompts[:1] if self.quick else prompts)]
+                for i, r in enumerate(runs):
+                    self.keep("al_eval", r, category=cat, prompt=i)
+                row = self.section("al_eval", mode)[cat] = pooled(runs)
+                print(f"  {mode:6s} {cat:6s} {show(row)}  whole calls {row['whole_tps']} tok/s", flush=True)
+
+    def board(self):
+        for think in (False, True):
+            label = "thinking" if think else "non_thinking"
+            for name, prompt in load_var("board.py", "BOARD"):
+                ids, answers = self.chat(prompt, think), {}
+                for mode in MODES:
+                    row, got = self.best_of("board", ids, 256, mode, 1 if self.quick else 3, prompt=name, think=think)
+                    self.section("board", label, mode)[name] = row
+                    answers[mode] = got[0]
+                    print(f"  {label:12s} {name:5s} {mode:6s} best {show(row['best'])}  median {row['median_tps']:7.1f} tok/s", flush=True)
+                self.note_parity(f"board/{label}/{name}", answers)
+
+    def note_parity(self, name, answers):
+        row = self.section("greedy_parity")[name] = parity(answers)
+        print("  " + name + ": " + ", ".join(f"{k} {'same' if v['same'] else 'part at token ' + str(v['first_diff'])}" for k, v in row.items()), flush=True)
+
+    def copy(self):
+        for task in ("rename:text:output_text", "json:40") if self.quick else COPY_TASKS:
+            prompt, want, lang = copy_task(task)
+            ids, answers = self.chat(prompt), {}
+            for mode in ("mtp", "dflash"):
+                row, got = self.best_of("copy", ids, 4096, mode, 1 if self.quick else 2, task=task)
+                row["match"] = [compare_copy(self.tok, a, want, lang) for a in got]
+                self.section("copy_bench", task)[mode] = row
+                answers[mode] = got[0]
+                m = row["match"][row["best_run"]]
+                verdict = "exact" if m["lines_exact"] else f"{m['lines_differ']} of {m['lines_total']} lines differ, first {m['first_diff_line']}"
+                print(f"  {task:24s} {mode:6s} best {show(row['best'])}  {row['best']['tokens']} tokens  {verdict}", flush=True)
+            self.note_parity(f"copy/{task}", answers)
+
+    # -- accuracy
+
+    def qa_eval(self):
+        cases = qa_cases()[::5] if self.quick else qa_cases()
+        answers = {}
+        for mode in MODES:
+            runs = [measure(self.eng, self.chat(q), 40, mode) for q, _ in cases]
+            answers[mode] = [r["ids"] for r in runs]
+            wrong = []
+            for (q, want), r in zip(cases, runs):
+                nums = re.findall(r"-?\d+", answer_text(self.tok, r["ids"]).replace(",", ""))
+                if not nums or nums[-1] != want:
+                    wrong.append({"question": q, "want": want, "got": answer_text(self.tok, r["ids"])})
+                self.keep("qa_eval", r, question=q, want=want)
+            row = self.section("qa_eval")[mode] = {"right": len(cases) - len(wrong), "total": len(cases), "wrong": wrong, **pooled(runs)}
+            print(f"  {mode:6s} {row['right']}/{row['total']}  {show(row)}", flush=True)
+        self.section("qa_eval")["answers_that_differ"] = {
+            f"{a}_vs_{b}": sum(x != y for x, y in zip(answers[a], answers[b])) for a, b in (("base", "mtp"), ("base", "dflash"), ("mtp", "dflash"))}
+        print(f"  answers that differ: {self.res['qa_eval']['answers_that_differ']}")
+
+    def suite(self, suite):
+        rows = suite_rows(suite)
+        todo = rows[: self.args.limit or (20 if self.quick else len(rows))]
+        for mode in self.args.suite_modes:
+            path, runs, details = f"{self.stem}_{suite}_{mode}.json", [], []
+            measure(self.eng, suite_prompt(self.tok, suite, rows[0]), 64, mode)
+            for i, r in enumerate(todo):
+                run = measure(self.eng, suite_prompt(self.tok, suite, r), 512, mode)
+                runs.append(run)
+                steps = run["verify_steps"] + 1   # HyperQwen counts the prefill as a step
+                details.append({"i": i, **{k: run[k] for k in ("prompt_tokens", "tokens", "first_tokens", "accepted", "verify_steps", "decode_s",
+                                                               "after_first_s", "whole_s", "decode_tps", "wall_decode_tps", "finish", "ids")},
+                                "steps": steps, "first_ms": run["prefill_ms"], "al": run["tokens"] / steps, "text": answer_text(self.tok, run["ids"])})
+                if (i + 1) % 40 == 0:
+                    print(f"  {mode} {i + 1}/{len(todo)}: {show(pooled(runs))}", flush=True)
+            write_json(path, {"details": details}, indent=None)   # the answers are safe before anything is scored
+            summary = suite_summary(suite, details, suite_score(suite, details, rows))
+            write_json(path, {"summary": summary, "details": details}, indent=None)
+            self.section(f"{suite}_{len(rows)}")[mode] = {
+                **summary, "answers": Path(path).name, "cut_at_512_tokens": sum(x["finish"] == "length" for x in details),
+                "pooled": pooled(runs), "wrong": [{"i": x["i"], "err": x["err"]} for x in details if not x["ok"]]}
+            print(f"  {mode}: {summary['right']}/{summary['n']} ({summary['pct']}%)  mean of rates {summary['mean_of_rates']} tok/s  {show(pooled(runs))}", flush=True)
+
+    def nll(self):
+        res = self.section("nll")
+        as_configured = int(os.environ.get("AASM_PREFILL_FP32") or 0)
+        variants = {"fp32": 1, "fp16": 0} if self.args.ab_fp32 else {"default": None}
+        if self.args.ab_fp32 and not self.eng.has("q4s_set_options"):
+            raise RuntimeError("--ab-fp32 needs a library with q4s_set_options")
+        texts = [(Path(p).name, encode_plain(self.tok, Path(p).read_text(encoding="utf-8"))) for p in self.args.nll_files]
+        try:
+            for win in self.args.win:
+                windows = [(name, at, ids[at:at + win]) for name, ids in texts for at in range(0, len(ids), win)]
+                windows = [w for w in windows if len(w[2]) >= 2]   # the first token of a window has no prediction
+                count = sum(len(w[2]) - 1 for w in windows)
+                if not count:
+                    raise ValueError("the --nll-files hold fewer than 2 tokens")
+                row = res[f"win_{win}"] = {"tokens": count, "windows": len(windows), "files": len(texts)}
+                sums = {}
+                for label, fp32 in variants.items():
+                    if fp32 is not None:
+                        self.eng.set_options(prefill_fp32=fp32, use_fp32_gdn_state=-1, use_sparse_qsa=-1, profile_phases=-1)
+                    sums[label] = [self.eng.eval_nll(w[2])[0] for w in windows]
+                    row[f"nll_{label}"] = round(math.fsum(sums[label]) / count, 6)
+                    print(f"  window {win}: {row[f'nll_{label}']:.6f} nats/token ({label}) over {count} tokens", flush=True)
+                row["per_window"] = [{"file": name, "at": at, "tokens": len(ids) - 1, **{k: round(v[i] / (len(ids) - 1), 6) for k, v in sums.items()}}
+                                     for i, (name, at, ids) in enumerate(windows)]
+                if self.args.ab_fp32:
+                    delta = (math.fsum(sums["fp16"]) - math.fsum(sums["fp32"])) / count
+                    row.update(delta_fp16_minus_fp32=round(delta, 7), within_target=delta <= NLL_TARGET)
+                    print(f"  window {win}: FP16 accumulation costs {delta:+.6f} nats/token (target at most {NLL_TARGET})")
+                    if sums["fp16"] == sums["fp32"]:
+                        self.fail(f"nll window {win}: FP32 and FP16 sums are bit-identical, so the switch had no effect and this is no comparison")
+                    elif delta > NLL_TARGET:
+                        self.fail(f"nll window {win}: FP16 accumulation costs {delta:+.6f} nats/token, above {NLL_TARGET}")
+        finally:
+            if self.args.ab_fp32:
+                self.eng.set_options(prefill_fp32=as_configured, use_fp32_gdn_state=-1, use_sparse_qsa=-1, profile_phases=-1)
+
+    def repeat_check(self):
+        """The same greedy request again and again has to give the same tokens and, bit for bit, the same logprobs."""
+        n, max_new = 3 if self.quick else 12, 48
+        res = self.section("repeat_check")
+        res.update(runs=n, max_new=max_new, passed=False, prompts={})
+        logprobs = self.eng.has("q4s_prefill_eval_nll")
+        if not logprobs:
+            self.fail("repeat_check: the library has no q4s_prefill_eval_nll, so only token ids were compared")
+        bad = 0
+        for name, text in repeat_prompts().items():
+            if self.quick and name not in ("mid", "long", "select"):
+                continue
+            ids = self.chat(text)
+            row = res["prompts"][name] = {"prompt_tokens": len(ids)}
+            if len(ids) + max_new >= self.args.max_seq:
+                raise ValueError(f"prompt {name} has {len(ids)} tokens: --max-seq {self.args.max_seq} is too small")
+            answers = {}
+            for mode in MODES:
+                runs = [measure(self.eng, ids, max_new, mode)["ids"] for _ in range(n)]
+                answers[mode] = runs[0]
+                other = next((r for r in runs if r != runs[0]), None)
+                row[mode] = {"distinct": len({tuple(r) for r in runs}), "first_diff": first_diff(runs[0], other) if other else None}
+                bad += row[mode]["distinct"] > 1
+            row["parity"] = parity(answers)
+            if logprobs:
+                # after the prompt: the top 5. With the answer appended: the top 5 after it, and a sum over every position
+                for what, seq in (("after_prompt", ids), ("after_answer", ids + answers["base"])):
+                    evals = [self.eng.eval_nll(seq) for _ in range(n)]
+                    distinct = len({(total, tuple(top)) for total, top in evals})
+                    row[what] = {"distinct": distinct, "nll_sum": evals[0][0], "top5": evals[0][1]}
+                    bad += distinct > 1
+                # The full LM head and the greedy screen are different kernels: they may part at a tie only
+                top = dict(row["after_prompt"]["top5"])
+                gap = max(top.values()) - top[answers["base"][0]] if answers["base"][0] in top else None
+                row["first_token_gap"] = gap
+                bad += gap is None or gap > TIE
+            print(f"  {name:9s} {len(ids):4d} tokens  distinct answers " + " ".join(f"{m}={row[m]['distinct']}" for m in MODES)
+                  + (f"  distinct logprobs {row['after_prompt']['distinct']}/{row['after_answer']['distinct']}  first-token gap {row['first_token_gap']}" if logprobs else ""), flush=True)
+        res["passed"] = bad == 0 and logprobs
+        if bad:
+            self.fail(f"repeat_check: {bad} difference(s) between identical requests")
+
+    def run(self):
+        todo = list(self.args.phases)
+        begin = time.time()
+        steps = {"microbench": self.microbench, "base_b1": self.base_b1, "al_eval": self.al_eval, "board": self.board, "copy": self.copy,
+                 "qa_eval": self.qa_eval, "nll": self.nll, "repeat_check": self.repeat_check}
+        try:
+            self.tel.check_now("start")
+            good = not self.void_reasons()
+            if good and "probe" in todo:
+                good = self.phase("probe", self.probe)
+            if good and todo != ["probe"]:
+                good = self.phase("load", self.load) and self.loaded
+            for name in todo if good else ():
+                if name == "probe":
+                    continue
+                if name.startswith("prefill_"):
+                    good = self.phase(name, self.prefill, int(name[8:]))
+                elif name in ("humaneval", "gsm8k"):
+                    good = self.phase(name, self.suite, name)
+                else:
+                    good = self.phase(name, steps[name])
+                if not good:
+                    break
+            self.res["complete"] = good
+        finally:
+            self.tel.windows["full_suite"] = (begin, time.time())
+            self.tel.stop()
+            if self.eng is not None:
+                self.eng.close()
+            for name, t in self.tel.report().items():
+                hot = [f"{k[4:]} {t[k]}%" for k in ("pct_sw_thermal", "pct_hw_thermal", "pct_hw_slowdown") if t.get(k)]
+                if hot and name != "full_suite":
+                    self.warn(f"{name}: clocks were cut by {', '.join(hot)} of the samples")
+            self.save()
+
+
+# ---------------------------------------------------------------- command line
+
+def parse_args(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--phases", default="all", metavar="A,B",
+                    help="probe, microbench, base_b1, prefill (or prefill_2048, ...), al_eval, board, copy, qa_eval, humaneval, gsm8k, nll, repeat_check; default: all")
+    ap.add_argument("--quick", action="store_true", help="fewer prompts and repeats; writes bench_results_quick.json")
+    ap.add_argument("--max-seq", type=int, default=DEFAULT_MAX_SEQ, help="context of the engine (default %(default)s; 16904 adds prefill_16384)")
+    ap.add_argument("--device", type=int, default=int(os.environ.get("AASM_CUDA_DEVICE") or os.environ.get("CUDA_DEVICE") or 0))
+    ap.add_argument("--require-power-limit", type=float, metavar="W",
+                    help="void the run if the enforced power limit is ever above W or cannot be read, or if the card looks unlocked")
+    ap.add_argument("--suite-modes", default="dflash", metavar="A,B", help="modes for humaneval and gsm8k: base, mtp, dflash (default %(default)s)")
+    ap.add_argument("--limit", type=int, metavar="N", help="only the first N problems of humaneval and gsm8k")
+    ap.add_argument("--text", metavar="FILE", help="real text for the prefill tests (default: HumanEval's prompts and solutions)")
+    ap.add_argument("--nll-files", nargs="+", default=[], metavar="FILE", help="texts for the nll phase")
+    ap.add_argument("--win", type=int, nargs="+", default=[2048], metavar="N", help="window sizes of the nll phase in tokens (default 2048)")
+    ap.add_argument("--ab-fp32", action="store_true", help="nll: compare FP16 with FP32 accumulation in the prefill")
+    ap.add_argument("--rescore", metavar="FILE", help="score a saved *_humaneval_*.json or *_gsm8k_*.json again; writes only with --out")
+    ap.add_argument("--suite", choices=("humaneval", "gsm8k"), help="with --rescore: the suite, if the file does not say")
+    ap.add_argument("--out", help="results file (default: bench_results.json here)")
+    args = ap.parse_args(argv)
+    if args.rescore:
+        return args
+
+    sizes = [f"prefill_{n}" for n in PREFILL_SIZES]
+    fitting = [f"prefill_{n}" for n in PREFILL_SIZES if n + 1 < args.max_seq]
+    everything = ["probe", "microbench", "base_b1", *fitting, "al_eval", "board", "copy", "qa_eval", "humaneval", "gsm8k", "nll", "repeat_check"]
+    asked = [p for p in args.phases.split(",") if p]
+    picked = set()
+    for p in asked:
+        if p == "all":
+            picked |= {x for x in everything if x != "nll" or args.nll_files}
+        elif p == "prefill":
+            picked |= {f for f in fitting if not args.quick or f in ("prefill_2048", "prefill_8192")}
+        elif p in everything:
+            picked.add(p)
+        elif p in sizes:
+            ap.error(f"{p} does not fit --max-seq {args.max_seq}")
+        else:
+            ap.error(f"unknown phase {p!r}")
+    if not picked:
+        ap.error("no phase selected")
+    args.nll_skipped = "all" in asked and not args.nll_files
+    if args.quick and "all" in asked:
+        picked -= {f for f in fitting if f not in asked and f not in ("prefill_2048", "prefill_8192")}
+    args.phases = [p for p in everything if p in picked]
+    args.suite_modes = [m for m in args.suite_modes.split(",") if m]
+    if not args.suite_modes or set(args.suite_modes) - set(MODES):
+        ap.error(f"--suite-modes takes {', '.join(MODES)}")
+    if "nll" in picked and not args.nll_files:
+        ap.error("the nll phase needs --nll-files")
+    if min(args.win) < 2 or max(args.win) >= args.max_seq:
+        ap.error(f"--win has to be between 2 and {args.max_seq - 1}")
+    if args.limit is not None and args.limit < 1:
+        ap.error("--limit must be at least 1")
+    if "copy" in picked and args.max_seq < DEFAULT_MAX_SEQ:
+        ap.error(f"copy needs --max-seq {DEFAULT_MAX_SEQ} or more")
+    args.out = args.out or str(HERE / ("bench_results_quick.json" if args.quick else "bench_results.json"))
+
+    # Find missing files now, not after an hour
+    need = {"base_b1": ["board.py"], "board": ["board.py"], "al_eval": ["al_eval.py"], "copy": ["suites.py"],
+            "humaneval": ["HumanEval.jsonl.gz"], "gsm8k": ["gsm8k_test.parquet"]}
+    files = {HQ_DIR / f for p in picked for f in need.get(p, [])} | {Path(f) for f in args.nll_files}
+    if any(p.startswith("prefill_") for p in picked):
+        files.add(Path(args.text) if args.text else HQ_DIR / "HumanEval.jsonl.gz")
+    missing = sorted(str(f) for f in files if not f.is_file())
+    if missing:
+        ap.error("missing files (HYPERQWEN_BENCH_DIR sets the folder): " + ", ".join(missing))
+    if "gsm8k" in picked:
+        try:
+            import pyarrow.parquet  # noqa: F401
+        except ImportError:
+            ap.error("gsm8k needs pyarrow")
+    return args
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    if args.rescore:
+        rescore(args.rescore, args.suite, args.out)
+        return 0
+    # Number GPUs the way nvidia-smi does, and give the engine the card that is being watched
+    os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+    os.environ["AASM_CUDA_DEVICE"] = str(args.device)
+    try:
+        from anything_assembly.worker import physics
+    except ImportError:
+        sys.exit("anything_assembly is not importable: run this from the repo, or pip install the package")
+    bench = Bench(args, physics)
+    if args.nll_skipped:
+        bench.warn("nll skipped: pass --nll-files to run it")
+    if args.require_power_limit is None:
+        bench.warn("no --require-power-limit: the power limit is recorded, not checked")
+    if "probe" not in args.phases:
+        bench.warn("no probe phase: nothing shows that the card is stock, or that nvidia-smi and CUDA number the GPUs alike")
+    bench.run()
+    res = bench.res
+    print(f"\n{'complete' if res['complete'] else 'INCOMPLETE'} after {res['total_wall_s']} s -> {args.out}")
+    for kind in ("warnings", "failures", "void_reasons"):
+        for text in res[kind]:
+            print(f"  {kind[:-1].replace('_', ' ')}: {text}")
+    if res["void_reasons"]:
+        print("VOID: do not publish these numbers")
+        return 3
+    return 1 if res["failures"] or not res["complete"] else 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

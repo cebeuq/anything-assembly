@@ -157,13 +157,17 @@ def pubkey() -> dict[str, Any]:
 
 
 def hw_probe(body: dict[str, Any]) -> dict[str, Any]:
+    try:
+        soak_ms = physics.check_soak_ms(body.get("soak_ms") or 0)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc), "devices": []}
     devs = physics.resolve_device_list(body.get("devices"))
     if not devs:
         return {"ok": False, "error": "No NVIDIA GPUs discovered via nvidia-smi.", "devices": []}
     jobs = [(contextvars.copy_context(), d) for d in devs]  # pool threads keep the caller's host override
     with ThreadPoolExecutor(max_workers=len(devs)) as ex:
-        res = list(ex.map(lambda job: job[0].run(physics.probe_gpu, job[1]), jobs))
-    return {"ok": all(r.get("ok") for r in res), "devices": res}
+        res = list(ex.map(lambda job: job[0].run(physics.probe_gpu, job[1], soak_ms=soak_ms), jobs))
+    return {"ok": all(r.get("ok") for r in res), "soak_ms": soak_ms, "devices": res}
 
 
 def build(body: dict[str, Any]) -> dict[str, Any]:

@@ -1,10 +1,29 @@
+import argparse
+import ctypes
+import json
+import math
 import os
-import ctypes, json, time, subprocess
-from run_b1 import load_tokenizer, format_prompt, get_ple_offsets, ARENA_BIN, MANIFEST, PLE_FILE, CORE_CUBIN, OPS_CUBIN
+import struct
+import sys
+import time
+
+from run_b1 import (
+    ARENA_BIN,
+    CORE_CUBIN,
+    MANIFEST,
+    OPS_CUBIN,
+    PLE_FILE,
+    format_prompt,
+    get_ple_offsets,
+    load_tokenizer,
+)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BATCH_CUBIN = os.path.join(HERE, "kernels_batch_sm86.cubin")
 LIB_SPEC = os.path.join(HERE, "libqwen4_spec.so")
+EXPECTED_PLE_SCALE = 0.005126953125
+VOCAB_SIZE = 248320
+
 
 class SpecStats(ctypes.Structure):
     _fields_ = [
@@ -18,60 +37,346 @@ class SpecStats(ctypes.Structure):
         ("decode_ms", ctypes.c_float),
     ]
 
+
 class SpecEnginePy:
-    def __init__(self, max_seq=4096):
+    def __init__(self, max_seq=8712):
+        self.max_seq = int(max_seq)
         self.lib = ctypes.CDLL(LIB_SPEC)
         self.lib.q4s_create.argtypes = [
-            ctypes.c_char_p, ctypes.c_uint64, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
-            ctypes.c_char_p, ctypes.POINTER(ctypes.c_uint64),
-            ctypes.POINTER(ctypes.c_char_p), ctypes.POINTER(ctypes.c_uint64),
-            ctypes.c_int, ctypes.c_float, ctypes.c_int
+            ctypes.c_char_p,
+            ctypes.c_uint64,
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.POINTER(ctypes.c_char_p),
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.c_int,
+            ctypes.c_float,
+            ctypes.c_int,
         ]
         self.lib.q4s_create.restype = ctypes.c_void_p
+
+        self.lib.q4s_reset.argtypes = [ctypes.c_void_p]
+        self.lib.q4s_reset.restype = None
+
         self.lib.q4s_generate.argtypes = [
-            ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_int, ctypes.c_int,
-            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-            ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(SpecStats)
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(SpecStats),
         ]
         self.lib.q4s_generate.restype = ctypes.c_int
-        self.lib.q4s_destroy.argtypes = [ctypes.c_void_p]
 
-        m = json.load(open(MANIFEST))
+        self.lib.q4s_prefill.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        self.lib.q4s_prefill.restype = ctypes.c_int32
+
+        self.lib.q4s_set_options.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        self.lib.q4s_set_options.restype = None
+
+        self.lib.q4s_prefill_eval_nll.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_int32),
+        ]
+        self.lib.q4s_prefill_eval_nll.restype = ctypes.c_int
+
+        self.lib.q4s_get_ple_scale.argtypes = [ctypes.c_void_p]
+        self.lib.q4s_get_ple_scale.restype = ctypes.c_float
+
+        self.lib.q4s_get_last_prefill_ms.argtypes = [ctypes.c_void_p]
+        self.lib.q4s_get_last_prefill_ms.restype = ctypes.c_float
+
+        self.lib.q4s_check_vram_free_mb.argtypes = [ctypes.c_void_p]
+        self.lib.q4s_check_vram_free_mb.restype = ctypes.c_float
+
+        self.lib.q4s_destroy.argtypes = [ctypes.c_void_p]
+        self.lib.q4s_destroy.restype = None
+
+        with open(MANIFEST, "r", encoding="utf-8") as f:
+            m = json.load(f)
         entries = m["entries"]
         names_b = [k.encode() for k in entries.keys()]
         offs = [entries[k]["offset"] for k in entries.keys()]
+
         t0 = time.perf_counter()
+        # Pass 0.0 for ple_scale so q4s_create loads the exact arena ple.scale scalar silently.
         self.ptr = self.lib.q4s_create(
-            ARENA_BIN.encode(), m["total_bytes"],
-            CORE_CUBIN.encode(), OPS_CUBIN.encode(), BATCH_CUBIN.encode(),
-            PLE_FILE.encode(), (ctypes.c_uint64 * 128)(*get_ple_offsets()),
-            (ctypes.c_char_p * len(names_b))(*names_b), (ctypes.c_uint64 * len(offs))(*offs),
-            len(names_b), ctypes.c_float(0.0051), max_seq
+            ARENA_BIN.encode(),
+            m["total_bytes"],
+            CORE_CUBIN.encode(),
+            OPS_CUBIN.encode(),
+            BATCH_CUBIN.encode(),
+            PLE_FILE.encode(),
+            (ctypes.c_uint64 * 128)(*get_ple_offsets()),
+            (ctypes.c_char_p * len(names_b))(*names_b),
+            (ctypes.c_uint64 * len(offs))(*offs),
+            len(names_b),
+            ctypes.c_float(0.0),
+            self.max_seq,
         )
-        print(f"Unified Spec Engine loaded in {time.perf_counter()-t0:.2f}s", flush=True)
+        if not self.ptr:
+            raise RuntimeError("q4s_create returned NULL")
+        print(
+            f"Unified Spec Engine loaded in {time.perf_counter() - t0:.2f}s "
+            f"(max_seq={self.max_seq}, free_vram={self.check_vram_free_mb():.1f} MiB, "
+            f"ple_scale={self.get_ple_scale():.12f})",
+            flush=True,
+        )
+
+    def set_options(self, prefill_fp32=0, use_fp32_gdn_state=1, use_sparse_qsa=1, profile_phases=0):
+        self.lib.q4s_set_options(
+            self.ptr,
+            int(prefill_fp32),
+            int(use_fp32_gdn_state),
+            int(use_sparse_qsa),
+            int(profile_phases),
+        )
+
+    def get_ple_scale(self):
+        return float(self.lib.q4s_get_ple_scale(self.ptr))
+
+    def get_last_prefill_ms(self):
+        return float(self.lib.q4s_get_last_prefill_ms(self.ptr))
+
+    def check_vram_free_mb(self):
+        return float(self.lib.q4s_check_vram_free_mb(self.ptr))
+
+    def prefill(self, pids, mode=0):
+        pa = (ctypes.c_int32 * len(pids))(*pids)
+        return int(self.lib.q4s_prefill(self.ptr, pa, len(pids), int(mode)))
+
+    def prefill_eval_nll(self, pids):
+        pa = (ctypes.c_int32 * len(pids))(*pids)
+        sum_nll = ctypes.c_double(0.0)
+        top5_v = (ctypes.c_float * 5)()
+        top5_i = (ctypes.c_int32 * 5)()
+        rc = int(self.lib.q4s_prefill_eval_nll(self.ptr, pa, len(pids), ctypes.byref(sum_nll), top5_v, top5_i))
+        return rc, float(sum_nll.value), [float(top5_v[k]) for k in range(5)], [int(top5_i[k]) for k in range(5)]
 
     def generate(self, pids, max_new=256, mode=1, max_k=6, enable_lookup=1, mtp_vocab_nt=31040):
         pa = (ctypes.c_int32 * len(pids))(*pids)
-        oa = (ctypes.c_int32 * max_new)()
+        oa = (ctypes.c_int32 * max(int(max_new), 1))()
         st = SpecStats()
-        n = self.lib.q4s_generate(self.ptr, pa, len(pids), max_new, mode, max_k, enable_lookup, mtp_vocab_nt, oa, ctypes.byref(st))
-        return [oa[i] for i in range(n)], st
+        n = int(
+            self.lib.q4s_generate(
+                self.ptr,
+                pa,
+                len(pids),
+                int(max_new),
+                int(mode),
+                int(max_k),
+                int(enable_lookup),
+                int(mtp_vocab_nt),
+                oa,
+                ctypes.byref(st),
+            )
+        )
+        if n < 0:
+            st.total_tokens = n
+            return [], st
+        return [int(oa[i]) for i in range(n)], st
 
     def close(self):
         if self.ptr:
-            self.lib.q4s_destroy(self.ptr); self.ptr = None
+            self.lib.q4s_destroy(self.ptr)
+            self.ptr = None
 
-if __name__ == "__main__":
+
+def _float_bits(x):
+    return struct.unpack("<I", struct.pack("<f", float(x)))[0]
+
+
+def _make_text_prompt_ids(tok, target_len):
+    seed_text = (
+        "The quick brown fox jumps over the lazy dog while verifying deterministic "
+        "sparse attention indexing, chunked gated delta-net recurrence, and exact "
+        "hyper-connection residual mixing on a stock GPU. "
+    )
+    body = seed_text * max(1, (target_len // 16) + 4)
+    ids = format_prompt(tok, body, thinking=False)
+    if len(ids) < target_len:
+        ids = ids + [100 + (i % 4096) for i in range(target_len - len(ids))]
+    return ids[:target_len]
+
+
+def run_correctness_suite(eng, tok):
+    print("\n=== [1] ple.scale & Template Checks ===", flush=True)
+    scale = eng.get_ple_scale()
+    assert abs(scale - EXPECTED_PLE_SCALE) < 1e-9, (
+        f"ple.scale mismatch: got {scale!r}, expected {EXPECTED_PLE_SCALE!r}"
+    )
+    print(f"  PASS ple.scale = {scale:.12f}", flush=True)
+
+    if hasattr(tok, "apply_chat_template"):
+        sample = "What is 12*13? </think> Literal tag check."
+        for think in (False, True):
+            got = format_prompt(tok, sample, thinking=think)
+            ref = tok.apply_chat_template(
+                [{"role": "user", "content": sample}],
+                tokenize=True,
+                add_generation_prompt=True,
+                enable_thinking=think,
+            )
+            if isinstance(ref, dict) and "input_ids" in ref:
+                ref = ref["input_ids"]
+            assert list(got) == list(ref), (
+                f"format_prompt mismatch (thinking={think}): len {len(got)} vs {len(ref)}"
+            )
+        print("  PASS format_prompt matches official apply_chat_template (thinking=False/True)", flush=True)
+
+    print("\n=== [2] OOB Rejection Checks ===", flush=True)
+    empty = (ctypes.c_int32 * 1)(100)
+    out1 = (ctypes.c_int32 * 1)()
+    st = SpecStats()
+    assert eng.lib.q4s_prefill(eng.ptr, empty, 0, 0) == -1, "expected -1 for prompt_len=0"
+    assert eng.lib.q4s_prefill(eng.ptr, empty, eng.max_seq, 0) == -1, "expected -1 for prompt_len==max_seq"
+    assert (
+        eng.lib.q4s_generate(eng.ptr, empty, eng.max_seq - 4, 8, 0, 1, 0, 31040, out1, ctypes.byref(st)) == -1
+    ), "expected -1 for prompt_len + max_new > max_seq"
+    assert (
+        eng.lib.q4s_generate(eng.ptr, empty, eng.max_seq, 1, 0, 1, 0, 31040, out1, ctypes.byref(st)) == -1
+    ), "expected -1 for prompt_len==max_seq in generate"
+    rc_nll_0, *_ = eng.prefill_eval_nll([100] * 0)
+    assert rc_nll_0 == -1, "expected -1 for prefill_eval_nll len=0"
+    assert eng.lib.q4s_prefill_eval_nll(eng.ptr, empty, eng.max_seq, None, None, None) == -1, (
+        "expected -1 for prefill_eval_nll len==max_seq"
+    )
+    print(f"  PASS OOB bounds rejected cleanly (max_seq={eng.max_seq})", flush=True)
+
+    print("\n=== [3] Prefill Boundary Tests ===", flush=True)
+    eng.set_options(prefill_fp32=0, use_fp32_gdn_state=1, use_sparse_qsa=1, profile_phases=0)
+    lengths = [4, 64, 128, 2048, 2052, 8192]
+    for L in lengths:
+        if L >= eng.max_seq:
+            print(f"  SKIP L={L} (>= max_seq={eng.max_seq})", flush=True)
+            continue
+        pids = _make_text_prompt_ids(tok, L)
+        tok0 = eng.prefill(pids, mode=0)
+        ms = eng.get_last_prefill_ms()
+        assert 0 <= tok0 < VOCAB_SIZE, f"invalid token {tok0} at L={L}"
+        assert ms > 0.0 and math.isfinite(ms), f"invalid prefill_ms={ms} at L={L}"
+        tps = L / (ms / 1000.0)
+        print(f"  PASS L={L:4d}: next_tok={tok0:6d} gpu_ms={ms:7.2f} ({tps:8.0f} tok/s)", flush=True)
+
+    # Verify decode continues cleanly right after crossing sparse boundary (L=2052) and near 8192
+    for L in (2052, 8192):
+        if L + 8 >= eng.max_seq:
+            continue
+        pids = _make_text_prompt_ids(tok, L)
+        ob, _ = eng.generate(pids, max_new=8, mode=0, max_k=1, enable_lookup=0)
+        assert len(ob) >= 1 and all(0 <= t < VOCAB_SIZE for t in ob), f"base decode failed at L={L}"
+        om, _ = eng.generate(pids, max_new=8, mode=1, max_k=4, enable_lookup=0)
+        assert len(om) >= 1 and all(0 <= t < VOCAB_SIZE for t in om), f"MTP decode failed at L={L}"
+        print(f"  PASS post-prefill decode L={L}: base={ob[:4]} mtp={om[:4]}", flush=True)
+
+    print("\n=== [4] repeat_check (12x bit-identical tokens + top-5 logprobs) ===", flush=True)
+    rep_prompts = [
+        ("short", format_prompt(tok, "List the first five prime numbers.", thinking=False)),
+        ("mid256", _make_text_prompt_ids(tok, 256)),
+    ]
+    if 2060 < eng.max_seq:
+        rep_prompts.append(("sparse2060", _make_text_prompt_ids(tok, 2060)))
+
+    for label, pids in rep_prompts:
+        ref_out = None
+        ref_top5 = None
+        nll_available = True
+        for r in range(12):
+            out, _ = eng.generate(pids, max_new=16, mode=1, max_k=4, enable_lookup=1)
+            if ref_out is None:
+                ref_out = out
+            else:
+                assert out == ref_out, f"repeat_check token drift on {label} run {r}: {out} != {ref_out}"
+            if nll_available:
+                rc, _, t5v, t5i = eng.prefill_eval_nll(pids)
+                if rc != 0:
+                    nll_available = False
+                else:
+                    sig = (tuple(_float_bits(v) for v in t5v), tuple(t5i))
+                    if ref_top5 is None:
+                        ref_top5 = sig
+                    else:
+                        assert sig == ref_top5, f"repeat_check top-5 logprob drift on {label} run {r}"
+        print(
+            f"  PASS repeat_check 12x {label:10s} (n_tok={len(ref_out)}, top5_checked={nll_available})",
+            flush=True,
+        )
+
+    print("\n=== [5] HMMA.F16 vs HMMA.F32 NLL Parity Check ===", flush=True)
+    for L in (256, 2048):
+        if L >= eng.max_seq:
+            continue
+        pids = _make_text_prompt_ids(tok, L)
+        eng.set_options(prefill_fp32=1, use_fp32_gdn_state=1, use_sparse_qsa=1, profile_phases=0)
+        rc32, nll32, v32, i32 = eng.prefill_eval_nll(pids)
+        if rc32 != 0:
+            print("  SKIP NLL check (lm_head_full_logits_f32 unavailable in ops cubin)", flush=True)
+            break
+        eng.set_options(prefill_fp32=0, use_fp32_gdn_state=1, use_sparse_qsa=1, profile_phases=0)
+        rc16, nll16, v16, i16 = eng.prefill_eval_nll(pids)
+        assert rc16 == 0, "prefill_eval_nll failed in HMMA.F16 mode"
+        mean32 = nll32 / max(L - 1, 1)
+        mean16 = nll16 / max(L - 1, 1)
+        delta = mean16 - mean32
+        gate = "PASS<=0.002" if delta <= 0.002 else "WARN>0.002"
+        print(
+            f"  L={L:4d}: mean_nll_f32={mean32:.6f} mean_nll_f16={mean16:.6f} "
+            f"delta={delta:+.6f} ({gate}) top1=({i32[0]} vs {i16[0]})",
+            flush=True,
+        )
+        assert math.isfinite(delta) and abs(delta) <= 0.01, f"excessive NLL divergence delta={delta:+.6f}"
+    eng.set_options(prefill_fp32=0, use_fp32_gdn_state=1, use_sparse_qsa=1, profile_phases=0)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Qwen4-35B-A3B spec engine correctness and board suite")
+    ap.add_argument("--max-seq", type=int, default=8712)
+    ap.add_argument("--skip-checks", action="store_true")
+    ap.add_argument("--skip-board", action="store_true")
+    args = ap.parse_args()
+
     tok = load_tokenizer()
-    eng = SpecEnginePy(max_seq=4096)
+    eng = SpecEnginePy(max_seq=args.max_seq)
+    try:
+        if not args.skip_checks:
+            run_correctness_suite(eng, tok)
 
-    # Exact HyperQwen board.py prompts (non-thinking, 256 new tokens)
-    BOARD = [
-        ("prose", "Write a detailed 800-word essay explaining transformer attention."),
-        ("code", "Write a Python implementation of quicksort with comments explaining each step."),
-        ("json", 'Generate a valid JSON array of 20 realistic synthetic server telemetry records with keys: "host", '
-                 '"region", "cpu_pct", "mem_gb", "p99_ms", "status", "alerts". Output only JSON.'),
-        ("edit", """Here is a Python monitoring helper:
+        if args.skip_board:
+            return
+
+        board = [
+            ("prose", "Write a detailed 800-word essay explaining transformer attention."),
+            ("code", "Write a Python implementation of quicksort with comments explaining each step."),
+            (
+                "json",
+                'Generate a valid JSON array of 20 realistic synthetic server telemetry records with keys: "host", '
+                '"region", "cpu_pct", "mem_gb", "p99_ms", "status", "alerts". Output only JSON.',
+            ),
+            (
+                "edit",
+                """Here is a Python monitoring helper:
 
 ```python
 class MonitorSoak:
@@ -101,36 +406,54 @@ class MonitorSoak:
         }
 ```
 
-Rename the attribute `failures` to `failed_requests` everywhere it is used (including dict keys), and change nothing else. Reply with the complete updated file in one ```python block, no explanation."""),
-    ]
+Rename the attribute `failures` to `failed_requests` everywhere it is used (including dict keys), and change nothing else. Reply with the complete updated file in one ```python block, no explanation.""",
+            ),
+        ]
 
-    # Warmup
-    p0 = format_prompt(tok, "What is 12*13? Answer with just the number.")
-    o_base, st_b = eng.generate(p0, max_new=16, mode=0)
-    o_mtp, st_m = eng.generate(p0, max_new=16, mode=1, max_k=6, enable_lookup=1)
-    print(f"12*13 parity: base={tok.decode(o_base)!r} mtp={tok.decode(o_mtp)!r} match={o_base==o_mtp}", flush=True)
+        p0 = format_prompt(tok, "What is 12*13? Answer with just the number.", thinking=False)
+        o_base, _ = eng.generate(p0, max_new=16, mode=0, max_k=1, enable_lookup=0)
+        o_mtp, _ = eng.generate(p0, max_new=16, mode=1, max_k=6, enable_lookup=1)
+        print(
+            f"\n12*13 parity: base={tok.decode(o_base)!r} mtp={tok.decode(o_mtp)!r} match={o_base == o_mtp}",
+            flush=True,
+        )
 
-    # Compare BASE vs MTP+Lookup on all 4 board.py prompts!
-    print("\n=== HYPERQWEN board.py (non-thinking, 256 new tokens) ===", flush=True)
-    for name, prompt in BOARD:
-        pids = format_prompt(tok, prompt, thinking=False)
-        ob, stb = eng.generate(pids, max_new=256, mode=0)
-        om, stm = eng.generate(pids, max_new=256, mode=1, max_k=6, enable_lookup=1, mtp_vocab_nt=31040)
-        om_fast, stmf = eng.generate(pids, max_new=256, mode=1, max_k=6, enable_lookup=1, mtp_vocab_nt=8192)
-        nd_b = max(stb.total_tokens - 1, 1)
-        nd_m = max(stm.total_tokens - 1, 1)
-        nd_mf = max(stmf.total_tokens - 1, 1)
-        al_m = nd_m / max(stm.verify_steps, 1)
-        al_mf = nd_mf / max(stmf.verify_steps, 1)
-        # Check exact prefix match between base and spec!
-        match_len = 0
-        for a, b in zip(ob, om):
-            if a == b: match_len += 1
-            else: break
-        print(f"[{name:5s}] prefill={stb.prefill_ms:5.1f}ms ({len(pids)/(stb.prefill_ms/1000):.0f} tok/s) | "
-              f"BASE={nd_b/(stb.decode_ms/1000):6.1f} tok/s | "
-              f"MTP-248K={nd_m/(stm.decode_ms/1000):6.1f} tok/s (AL={al_m:.2f}, steps={stm.verify_steps}, lk={stm.lookup_steps}) | "
-              f"MTP-64K={nd_mf/(stmf.decode_ms/1000):6.1f} tok/s (AL={al_mf:.2f}) | exact_match={match_len}/{min(len(ob),len(om))}", flush=True)
-        if name == "edit":
-            print("  Edit output check:", ("failed_requests" in tok.decode(om) and "failures" not in tok.decode(om)), flush=True)
-    eng.close()
+        print("\n=== board.py (non-thinking, 256 new tokens) ===", flush=True)
+        for name, prompt in board:
+            pids = format_prompt(tok, prompt, thinking=False)
+            ob, stb = eng.generate(pids, max_new=256, mode=0, max_k=1, enable_lookup=0)
+            om, stm = eng.generate(pids, max_new=256, mode=1, max_k=6, enable_lookup=1, mtp_vocab_nt=31040)
+            od, std = eng.generate(pids, max_new=256, mode=3, max_k=7, enable_lookup=1)
+            nd_b = max(stb.total_tokens - 1, 1)
+            nd_m = max(stm.total_tokens - 1, 1)
+            nd_d = max(std.total_tokens - 1, 1)
+            al_m = nd_m / max(stm.verify_steps, 1)
+            al_d = nd_d / max(std.verify_steps, 1)
+            match_len = 0
+            for a, b in zip(ob, om):
+                if a == b:
+                    match_len += 1
+                else:
+                    break
+            pf_ms = max(stb.prefill_ms, 1e-3)
+            print(
+                f"[{name:5s}] prefill={pf_ms:5.1f}ms ({len(pids) / (pf_ms / 1000.0):.0f} tok/s) | "
+                f"BASE={nd_b / max(stb.decode_ms / 1000.0, 1e-6):6.1f} tok/s | "
+                f"MTP={nd_m / max(stm.decode_ms / 1000.0, 1e-6):6.1f} tok/s (AL={al_m:.2f}, lk={stm.lookup_steps}) | "
+                f"DF={nd_d / max(std.decode_ms / 1000.0, 1e-6):6.1f} tok/s (AL={al_d:.2f}, lk={std.lookup_steps}) | "
+                f"exact_match={match_len}/{min(len(ob), len(om))}",
+                flush=True,
+            )
+            if name == "edit":
+                dec = tok.decode(om)
+                print(
+                    "  Edit output check:",
+                    ("failed_requests" in dec and "failures" not in dec),
+                    flush=True,
+                )
+    finally:
+        eng.close()
+
+
+if __name__ == "__main__":
+    main()

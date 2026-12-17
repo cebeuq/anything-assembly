@@ -10,8 +10,9 @@ import sys
 from typing import Any
 
 from anything_assembly.client import confirm_measurement_policy, connect_worker
+from anything_assembly.contracts import BUILTIN_CONTRACTS
 from anything_assembly.evidence import list_runs, read_run, save_run
-from anything_assembly.ingest import PRESET_NAMES, analyze_model, list_gpus, list_presets
+from anything_assembly.ingest import GPU_PROFILES, PRESET_NAMES, analyze_model, list_gpus, list_presets
 
 
 SERVER_NAME = "anything-assembly-mcp"
@@ -19,6 +20,8 @@ SERVER_VERSION = "0.5.0"
 PROTOCOL_VERSION = "2024-11-05"
 GUIDANCE_DIR = Path(__file__).parent / "guidance"
 
+
+CONTRACT_NAMES = ", ".join(BUILTIN_CONTRACTS)
 
 POWER_PROPERTIES: dict[str, Any] = {
     "require_power_limit_w": {"type": "number", "description": "Refuse to measure unless the driver enforces a limit of at most this many watts."},
@@ -46,6 +49,13 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "array",
                     "items": {"type": "integer"},
                     "description": "Optional GPU indices to probe; omit or pass empty array to auto-discover all GPUs.",
+                },
+                "soak_ms": {
+                    "type": "integer",
+                    "default": 0,
+                    "minimum": 0,
+                    "maximum": 60000,
+                    "description": "Load the GPU this long before each compute probe, for sustained rates at the power limit.",
                 },
                 "save": {
                     "type": "boolean",
@@ -78,7 +88,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "contract": {
                     "type": "string",
-                    "description": "Built-in contract (vec_add_f32, fused_silu_mul_f32, fused_rmsnorm_res_f32) or custom label when contract_code is supplied.",
+                    "description": f"Built-in contract ({CONTRACT_NAMES}) or custom label when contract_code is supplied.",
                 },
                 "contract_code": {
                     "type": "string",
@@ -90,7 +100,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "entry": {"type": "string", "description": "Kernel entry symbol name in PTX."},
                 "ptx": {"type": "string", "description": "PTX assembly source code."},
-                "arch": {"type": "string", "default": "sm_86"},
+                "arch": {"type": "string", "default": "auto"},
                 "device": {"type": "integer", "default": 0, "description": "GPU index (default 0)."},
                 "bench_n": {"type": "integer", "default": 4194304},
                 "block": {"type": "array", "items": {"type": "integer"}, "default": [256, 1, 1]},
@@ -114,7 +124,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "required": ["contract", "candidates"],
             "properties": {
-                "contract": {"type": "string"},
+                "contract": {"type": "string", "description": f"Built-in contract ({CONTRACT_NAMES}) or custom label when contract_code is supplied."},
                 "contract_code": {"type": "string", "description": "Optional custom Python reference oracle."},
                 "contract_spec": {"type": "object"},
                 "bench_n": {"type": "integer", "default": 8388608},
@@ -150,7 +160,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "contract": {
                     "type": "string",
-                    "description": "Built-in contract (vec_add_f32, fused_silu_mul_f32, fused_rmsnorm_res_f32) or custom label.",
+                    "description": f"Built-in contract ({CONTRACT_NAMES}) or custom label.",
                 },
                 "contract_code": {"type": "string", "description": "Optional Python custom contract oracle."},
                 "contract_spec": {"type": "object"},
@@ -204,12 +214,12 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "aasm_primitives_verify",
-        "description": "Run local zero-dependency mathematical & codegen verification of built-in PTX/SASS primitives (12-bit lossless BF16 theorem, 0x6400 Q8 unpack, Ampere 23-bit control word roundtrip, ViT MMA PTX codegen).",
+        "description": "Run local zero-dependency mathematical & codegen verification of built-in PTX/SASS primitives (12-bit lossless BF16 theorem, 0x6400 Q8 unpack, Ampere 23-bit control word roundtrip, ViT MMA PTX codegen, Ada/Hopper/Blackwell kernels, prefill kernels).",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "aasm_ingest_model",
-        "description": "Zero-dependency neural network roofline & assembly planner. Accepts built-in presets (qwen3.5-0.8b, dinov2-vit-b14, llama-3-8b, qwen3-1.7b, ergo-1.1t), a local HuggingFace config.json path, or a custom JSON spec.",
+        "description": f"Zero-dependency neural network roofline & assembly planner. Accepts built-in presets ({', '.join(PRESET_NAMES)}), a local HuggingFace config.json path, or a custom JSON spec.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -220,7 +230,7 @@ TOOLS: list[dict[str, Any]] = [
                 "gpu": {
                     "type": "string",
                     "default": "rtx3060",
-                    "description": "Target GPU profile (rtx3060, rtx3090, rtx4090, a100-80g, cmp170hx, h100).",
+                    "description": f"Target GPU profile ({', '.join(GPU_PROFILES)}).",
                 },
                 "batch_size": {"type": "integer", "default": 1},
                 "seq_len": {"type": "integer", "description": "Context length; the prompt length in prefill mode."},
@@ -340,45 +350,9 @@ def _handle_guidance(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _handle_primitives_verify() -> dict[str, Any]:
-    from anything_assembly.primitives import (
-        decode_ampere_ctrl,
-        encode_ampere_ctrl,
-        verify_0x6400_q8_unpack,
-        verify_12bit_bf16_theorem_stdlib,
-        verify_arch_kernels,
-    )
-    from anything_assembly.primitives.vit_mma import generate_dinov2_ptx
+    from anything_assembly.primitives import verify_all_primitives
 
-    bf16_ok = verify_12bit_bf16_theorem_stdlib()
-    q8_ok = verify_0x6400_q8_unpack()
-    hi = encode_ampere_ctrl(0, stall=4, yld=1, reuse=0x2)
-    ctrl = decode_ampere_ctrl(hi)
-    ctrl_ok = ctrl["stall"] == 4 and ctrl["yield"] == 1 and ctrl["reuse"] == 2
-    vit_ptx = generate_dinov2_ptx()
-    vit_ok = "aasm_vit_flash_attn_f16" in vit_ptx and "mma.sync.aligned.m16n8k16" in vit_ptx
-    arch_checks = verify_arch_kernels()
-    all_ok = bool(bf16_ok and q8_ok and ctrl_ok and vit_ok and arch_checks["ok"])
-
-    return {
-        "ok": all_ok,
-        "primitives": [
-            "anything_assembly.primitives.ptx_mma",
-            "anything_assembly.primitives.lossless_bf16",
-            "anything_assembly.primitives.vit_mma",
-            "anything_assembly.primitives.arch_kernels",
-            "anything_assembly.primitives.sass_hmma",
-        ],
-        "verified": {
-            "lossless_12bit_bf16_bit_exact": bf16_ok,
-            "bf16_states_proven": 2 * 15 * 128,
-            "q8_0x6400_exact": q8_ok,
-            "q8_states_proven": 256,
-            "ampere_ctrl_roundtrip": ctrl_ok,
-            "vit_mma_ptx_valid": vit_ok,
-            "vit_mma_ptx_lines": len(vit_ptx.splitlines()),
-            "multi_arch_kernels": arch_checks,
-        },
-    }
+    return verify_all_primitives()
 
 
 def _handle_ingest_model(args: dict[str, Any]) -> dict[str, Any]:
@@ -575,6 +549,9 @@ def handle_call(name: str, args: dict[str, Any] | None = None) -> dict[str, Any]
             payload: dict[str, Any] = {}
             if params.get("devices"):
                 payload["devices"] = params["devices"]
+            if params.get("soak_ms"):
+                payload["soak_ms"] = params["soak_ms"]
+                client.timeout = 600.0  # several probes soak, one after another, on every GPU
             res = client.post("/hw/probe", payload)
             if should_save:
                 _try_save_evidence("hw_probe", res, root=root)

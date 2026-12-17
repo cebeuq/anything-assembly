@@ -5,17 +5,21 @@ Remaining SM86 bare-metal PTX kernels for 100% end-to-end Qwen4-35B-A3B B=1 deco
   - gdn_ab_conv_silu_l2_m1 + gdn_delta_recur_f32_m1 + gdn_delta_recur_bf16_m1 + gdn_gated_norm_m1
   - qsa_norm_rope_kv_m1 + qsa_flash_decode_m1
   - router_gemv_bf16_m1 + router_softmax_topk8_m1
-  - lm_head_prep_m1 + lm_head_rescore_scan82_m1 + lm_head_rescore_finish_m1
+  - lm_head_prep_m1 + lm_head_rescore_tau_m1 + lm_head_rescore_scan82_m1 + lm_head_rescore_exact_m1
+  - lm_head_full_logits_f32 (every logit of 1..32 rows, for NLL and top-5 logprobs)
   - Low-SMEM persistent W4/W8 GEMVs (4KB/8KB SMEM for 100% 6-CTA/SM occupancy!)
 """
 import math
-import subprocess
+import os
 import sys
 
-from gen_ptx_sm86 import PtxGen
+from gen_ptx_sm86 import PtxGen, write_and_assemble
 
 
 class OpsPtxGen(PtxGen):
+    LM_VOCAB = 248320     # rows of the LM head
+    LM_SURV_CAP = 4096    # survivor ids lm_head_rescore_scan82_m1 can store
+
     # =========================================================================
     # Low-SMEM W4 GPTQ g=32 & W8 g=128 GEMVs (exact SMEM sizing for max occupancy!)
     # =========================================================================
@@ -1494,7 +1498,8 @@ class OpsPtxGen(PtxGen):
         # Computing prob = exp(v - m) directly is IDENTICAL after top-8 renorm!!
         self.emit("    sub.f32 %f_e, %f_v, %f_m; mul.f32 %f_e, %f_e, 0f3FB8AA3B; ex2.approx.ftz.f32 %f_p, %f_e;")
 
-        # 8 rounds of parallel argmax over 256 threads!
+        # 8 rounds of parallel argmax over 256 threads: highest score, then lowest expert id
+        # (the same rule as router_topk8_batch, so base and verify pick the same experts on a tie).
         self.emit("    mov.f32 %f_cur, %f_p;")
         self.emit("    mov.f32 %f_tsum, 0f00000000;")
         self.emit("    bar.sync 0;")
@@ -1503,7 +1508,7 @@ class OpsPtxGen(PtxGen):
             for off in (16, 8, 4, 2, 1):
                 self.emit(f"    shfl.sync.bfly.b32 %f_sh, %f_bv, {off}, 31, 0xffffffff;")
                 self.emit(f"    shfl.sync.bfly.b32 %r_sh, %r_bi, {off}, 31, 0xffffffff;")
-                self.emit("    setp.gt.f32 %p_gt, %f_sh, %f_bv;")
+                self.emit_better("%p_gt", "%f_sh", "%r_sh", "%f_bv", "%r_bi")
                 self.emit("    selp.f32 %f_bv, %f_sh, %f_bv, %p_gt;")
                 self.emit("    selp.u32 %r_bi, %r_sh, %r_bi, %p_gt;")
             l_wk = self.lbl(f"tk{k}")
@@ -1517,7 +1522,7 @@ class OpsPtxGen(PtxGen):
             self.emit("    mov.u64 %rd_sm, smem; ld.shared.f32 %f_bv, [%rd_sm]; ld.shared.u32 %r_bi, [%rd_sm+32];")
             for w in range(1, 8):
                 self.emit(f"    ld.shared.f32 %f_t, [%rd_sm+{w*4}]; ld.shared.u32 %r_t, [%rd_sm+{32+w*4}];")
-                self.emit("    setp.gt.f32 %p_gt, %f_t, %f_bv;")
+                self.emit_better("%p_gt", "%f_t", "%r_t", "%f_bv", "%r_bi")
                 self.emit("    selp.f32 %f_bv, %f_t, %f_bv, %p_gt;")
                 self.emit("    selp.u32 %r_bi, %r_t, %r_bi, %p_gt;")
             # Mask out winning thread
@@ -1626,6 +1631,8 @@ class OpsPtxGen(PtxGen):
     #     Wait: EVEN BETTER — fuse 12a + 12b by having CTA 0 compute tau in 1 us? No, 3 tiny kernels = 2 us + 3 us + 3 us = 8 us total!
     # =========================================================================
     def _emit_score_one_row_helper(self, row_reg, out_f32_reg):
+        """Exact logit of one row. int8 x FP16 fits in 19 bits, so each FP32 product is exact and only the
+        sums round. lm_head_full_logits_f32 adds in the same order: keep the two in step (same bits)."""
         self.emit(f"    shr.u32 %r_snt, {row_reg}, 3;")
         self.emit(f"    and.b32 %r_sgid, {row_reg}, 7;")
         self.emit("    and.b32 %r_st4, %r_lane, 3;")
@@ -1665,10 +1672,11 @@ class OpsPtxGen(PtxGen):
                         self.emit(f"    shr.u32 %r_ul, %r_l{g}, {sh}; lop3.b32 %r_bl, %r_ul, %r_maskf, %r_c6400, 0xEA;")
                     self.emit("    sub.f16x2 %r_bh, %r_bh, %r_c6400; sub.f16x2 %r_bl, %r_bl, %r_c6400;")
                     self.emit("    fma.rn.f16x2 %r_bq, %r_bh, %r_c16, %r_bl; sub.f16x2 %r_bq, %r_bq, %r_c128;")
-                    self.emit(f"    mul.f16x2 %r_dp, %r_bq, {xr};")
-                    self.emit("    mov.b32 {%h_lo, %h_hi}, %r_dp;")
+                    self.emit("    mov.b32 {%h_lo, %h_hi}, %r_bq;")
+                    self.emit(f"    mov.b32 {{%h_xl, %h_xh}}, {xr};")
                     self.emit("    cvt.f32.f16 %f_lo, %h_lo; cvt.f32.f16 %f_hi, %h_hi;")
-                    self.emit("    add.f32 %f_gs, %f_gs, %f_lo; add.f32 %f_gs, %f_gs, %f_hi;")
+                    self.emit("    cvt.f32.f16 %f_xl, %h_xl; cvt.f32.f16 %f_xh, %h_xh;")
+                    self.emit("    fma.rn.f32 %f_gs, %f_lo, %f_xl, %f_gs; fma.rn.f32 %f_gs, %f_hi, %f_xh, %f_gs;")
             self.emit(f"    fma.rn.f32 {out_f32_reg}, %f_gs, %f_sc, {out_f32_reg};")
         for off in (16, 8, 4, 2, 1):
             self.emit(f"    shfl.sync.bfly.b32 %f_sh, {out_f32_reg}, {off}, 31, 0xffffffff;")
@@ -1707,7 +1715,7 @@ class OpsPtxGen(PtxGen):
             "    .param .u64 p_HNorm,",
             "    .param .u64 p_TauOut,",
             "    .param .u64 p_SurvIds,",  # [4096] u32
-            "    .param .u64 p_SurvCnt,",  # [1] u32
+            "    .param .u64 p_SurvCnt,",  # [1] u32: all survivors, also those past the 4096 stored ids
             "    .param .u32 p_N",
             ") {",
         ])
@@ -1733,7 +1741,7 @@ class OpsPtxGen(PtxGen):
         l_ns = self.lbl("ns")
         self.emit(f"    @!%p_ge bra {l_ns};")
         self.emit("    atom.global.add.u32 %r_pos, [%rd_SC], 1;")
-        self.emit("    setp.lt.u32 %p_ok, %r_pos, 4096;")
+        self.emit(f"    setp.lt.u32 %p_ok, %r_pos, {self.LM_SURV_CAP};")
         self.emit(f"    @!%p_ok bra {l_ns};")
         self.emit("    mul.wide.u32 %rd_po, %r_pos, 4; add.u64 %rd_sp, %rd_SI, %rd_po;")
         self.emit("    st.global.u32 [%rd_sp], %r_i;")
@@ -1744,7 +1752,9 @@ class OpsPtxGen(PtxGen):
         self.emit("    ret;")
         self.end_kernel()
 
-        # 12c: Score ~15 survivors exactly (1 CTA x 256 threads, ~3 us!)
+        # 12c: Score ~15 survivors exactly (1 CTA x 256 threads, ~3 us!). SurvCnt is the uncapped total of
+        #      12b, which stores only the first 4096 ids: past that, every row is scored, so no candidate is
+        #      dropped (rare and slow: one CTA then reads the whole head). Exact ties: the lowest token id.
         self.begin_kernel([
             ".visible .entry lm_head_rescore_exact_m1(",
             "    .param .u64 p_Hi4,",
@@ -1763,7 +1773,8 @@ class OpsPtxGen(PtxGen):
         self.emit("    mov.u32 %r_tid, %tid.x; shr.u32 %r_wid, %r_tid, 5; and.b32 %r_lane, %r_tid, 31;")
         self.emit("    mov.b32 %r_c6400, 0x64006400; mov.b32 %r_c16, 0x4C004C00; mov.b32 %r_c128, 0x58005800; mov.b32 %r_maskf, 0x000F000F;")
         self.emit("    ld.global.f32 %f_bestval, [%rd_TO]; ld.global.u32 %r_bestid, [%rd_TO+4];")
-        self.emit("    ld.global.u32 %r_scnt, [%rd_SC]; min.u32 %r_scnt, %r_scnt, 4096;")
+        self.emit(f"    ld.global.u32 %r_scnt, [%rd_SC]; setp.gt.u32 %p_ovf, %r_scnt, {self.LM_SURV_CAP};")
+        self.emit(f"    selp.u32 %r_scnt, {self.LM_VOCAB}, %r_scnt, %p_ovf;")
         self.emit("    mov.u32 %r_si, %r_wid;")
         l_lp = self.lbl("lp")
         l_dn = self.lbl("dn")
@@ -1771,9 +1782,10 @@ class OpsPtxGen(PtxGen):
         self.emit("    setp.ge.u32 %p_d, %r_si, %r_scnt;")
         self.emit(f"    @%p_d bra {l_dn};")
         self.emit("    mul.wide.u32 %rd_so, %r_si, 4; add.u64 %rd_sp, %rd_SI, %rd_so;")
-        self.emit("    ld.global.u32 %r_crow, [%rd_sp];")
+        self.emit("    mov.u32 %r_crow, %r_si;")
+        self.emit("    @!%p_ovf ld.global.u32 %r_crow, [%rd_sp];")
         self._emit_score_one_row_helper("%r_crow", "%f_cval")
-        self.emit("    setp.gt.f32 %p_gt, %f_cval, %f_bestval;")
+        self.emit_better("%p_gt", "%f_cval", "%r_crow", "%f_bestval", "%r_bestid")
         self.emit("    selp.f32 %f_bestval, %f_cval, %f_bestval, %p_gt;")
         self.emit("    selp.u32 %r_bestid, %r_crow, %r_bestid, %p_gt;")
         self.emit("    add.u32 %r_si, %r_si, 8;")
@@ -1792,11 +1804,122 @@ class OpsPtxGen(PtxGen):
         self.emit("    mov.u64 %rd_sm, smem; ld.shared.f32 %f_bestval, [%rd_sm]; ld.shared.u32 %r_bestid, [%rd_sm+32];")
         for w in range(1, 8):
             self.emit(f"    ld.shared.f32 %f_t, [%rd_sm+{w*4}]; ld.shared.u32 %r_t, [%rd_sm+{32+w*4}];")
-            self.emit("    setp.gt.f32 %p_gt, %f_t, %f_bestval;")
+            self.emit_better("%p_gt", "%f_t", "%r_t", "%f_bestval", "%r_bestid")
             self.emit("    selp.f32 %f_bestval, %f_t, %f_bestval, %p_gt;")
             self.emit("    selp.u32 %r_bestid, %r_t, %r_bestid, %p_gt;")
         self.emit("    st.global.u32 [%rd_Out], %r_bestid;")
         self.emit(f"{l_fin}:")
+        self.emit("    ret;")
+        self.end_kernel()
+
+    # =========================================================================
+    # 12d. LM HEAD, EVERY LOGIT (teacher-forced NLL, top-5 logprobs)
+    #      Grid = (ceil(N_vocab / 128), M, 1), Block = 128 threads, M = 1..32 rows
+    # =========================================================================
+    def emit_lm_head_full_logits_f32(self, name="lm_head_full_logits_f32"):
+        """Out_f32[m, row] = sum_kt S[row, kt] * sum_k (16*hi4 + lo4 - 128)[row, k] * X_f16[m, k], K = 2048.
+
+        One CTA does 128 rows: 4 warps x 4 row tiles, lane = (row & 7) * 4 + tid4. The warps stride over the tiles by
+        the size of the launch, so any grid width and any whole number of warps per block cover every row. No atomics
+        and a fixed order of additions, the one of _emit_score_one_row_helper, so Out_f32[m, row] has the bits
+        lm_head_rescore_exact_m1 compares. The helper spreads the 8 k-tile pairs (skt, skt + 8) over lanes and adds them with butterflies 16,
+        8, 4; here one lane walks skt = 0 4 2 6 1 5 3 7 and adds the same pairs in the same tree.
+        """
+        self.begin_kernel([
+            f".visible .entry {name}(",
+            "    .param .u64 p_Hi4,",     # [N_vocab/8, 16, 32 lanes, 4] u32
+            "    .param .u64 p_Lo4,",     # [N_vocab/8, 16, 32 lanes, 4] u32
+            "    .param .u64 p_S,",       # [N_vocab/8, 16, 8] bf16
+            "    .param .u64 p_X,",       # [M, 2048] f16
+            "    .param .u64 p_Out,",     # [M, N_vocab] f32
+            "    .param .u32 p_M,",
+            "    .param .u32 p_N",
+            ") {",
+        ], smem_bytes=8192)               # X of one row as f32[2048]
+        self.emit("    ld.param.u64 %rd_Hi, [p_Hi4]; ld.param.u64 %rd_Lo, [p_Lo4]; ld.param.u64 %rd_S, [p_S];")
+        self.emit("    ld.param.u64 %rd_X, [p_X]; ld.param.u64 %rd_Out, [p_Out];")
+        self.emit("    ld.param.u32 %r_M, [p_M]; ld.param.u32 %r_N, [p_N];")
+        self.emit("    mov.u32 %r_cta, %ctaid.x; mov.u32 %r_m, %ctaid.y; mov.u32 %r_tid, %tid.x;")
+        l_ex = self.lbl("ex")
+        self.emit(f"    setp.ge.u32 %p_mx, %r_m, %r_M; @%p_mx bra {l_ex};")
+        self.emit("    shr.u32 %r_wid, %r_tid, 5; and.b32 %r_lane, %r_tid, 31;")
+        self.emit("    shr.u32 %r_gid, %r_lane, 2; and.b32 %r_t4, %r_lane, 3;")
+
+        # X[m] -> SMEM as FP32: 256 loads of 8 values, shared by the threads of the block
+        self.emit("    mul.wide.u32 %rd_mo, %r_m, 4096; add.u64 %rd_xp, %rd_X, %rd_mo; mov.u64 %rd_sx, smem;")
+        self.emit("    mov.u32 %r_nth, %ntid.x; mov.u32 %r_i, %r_tid;")
+        l_xl = self.lbl("xl"); l_xd = self.lbl("xd")
+        self.emit(f"{l_xl}:")
+        self.emit(f"    setp.ge.u32 %p_xd, %r_i, 256; @%p_xd bra {l_xd};")
+        self.emit("    mul.wide.u32 %rd_to, %r_i, 16; add.u64 %rd_xq, %rd_xp, %rd_to;")
+        self.emit("    ld.global.ca.v4.u32 {%r_x0, %r_x1, %r_x2, %r_x3}, [%rd_xq];")
+        for j in range(4):
+            self.emit(f"    mov.b32 {{%h_a, %h_b}}, %r_x{j}; cvt.f32.f16 %f_x{2*j}, %h_a; cvt.f32.f16 %f_x{2*j+1}, %h_b;")
+        self.emit("    mul.wide.u32 %rd_to, %r_i, 32; add.u64 %rd_sq, %rd_sx, %rd_to;")
+        self.emit("    st.shared.v4.f32 [%rd_sq], {%f_x0, %f_x1, %f_x2, %f_x3}; st.shared.v4.f32 [%rd_sq+16], {%f_x4, %f_x5, %f_x6, %f_x7};")
+        self.emit(f"    add.u32 %r_i, %r_i, %r_nth; bra {l_xl};")
+        self.emit(f"{l_xd}:")
+        self.emit("    bar.sync 0;")
+
+        self.emit("    mov.u64 %rd_sm, smem; mul.wide.u32 %rd_t4o, %r_t4, 8; add.u64 %rd_sm, %rd_sm, %rd_t4o;")
+        self.emit("    mul.wide.u32 %rd_lw, %r_lane, 16; mul.wide.u32 %rd_go, %r_gid, 2;")
+        self.emit("    setp.eq.u32 %p_t40, %r_t4, 0;")
+        # row tiles nt = warp number in the launch, + the number of warps, + ...
+        self.emit("    shr.u32 %r_nw, %r_nth, 5; mad.lo.u32 %r_nt, %r_cta, %r_nw, %r_wid;")
+        self.emit("    mov.u32 %r_nts, %nctaid.x; mul.lo.u32 %r_nts, %r_nts, %r_nw;")
+        l_row = self.lbl("row")
+        self.emit(f"{l_row}:")
+        self.emit("    shl.b32 %r_row, %r_nt, 3;")
+        self.emit(f"    setp.ge.u32 %p_rx, %r_row, %r_N; @%p_rx bra {l_ex};")
+        self.emit("    mul.wide.u32 %rd_no, %r_nt, 8192; add.u64 %rd_no, %rd_no, %rd_lw;")
+        self.emit("    add.u64 %rd_hn, %rd_Hi, %rd_no; add.u64 %rd_ln, %rd_Lo, %rd_no;")
+        self.emit("    mul.wide.u32 %rd_so, %r_nt, 256; add.u64 %rd_sn, %rd_S, %rd_so; add.u64 %rd_sn, %rd_sn, %rd_go;")
+        self.emit("    mov.f32 %f_s0, 0f00000000; mov.f32 %f_s1, 0f00000000; mov.f32 %f_s2, 0f00000000;")
+        self.emit("    mov.u32 %r_n, 0;")
+        l_kl = self.lbl("kl")
+        self.emit(f"{l_kl}:")
+        self.emit("    brev.b32 %r_skt, %r_n; shr.u32 %r_skt, %r_skt, 29;")
+        self.emit("    mul.wide.u32 %rd_ko, %r_skt, 512;")
+        self.emit("    add.u64 %rd_hp, %rd_hn, %rd_ko; add.u64 %rd_lp, %rd_ln, %rd_ko; add.u64 %rd_xs, %rd_sm, %rd_ko;")
+        self.emit("    mul.wide.u32 %rd_kso, %r_skt, 16; add.u64 %rd_sp, %rd_sn, %rd_kso;")
+        for step in (0, 8):
+            k = "a" if step == 0 else "b"
+            self.emit(f"    ld.global.v4.u32 {{%r_{k}h0, %r_{k}h1, %r_{k}h2, %r_{k}h3}}, [%rd_hp+{step*512}];")
+            self.emit(f"    ld.global.v4.u32 {{%r_{k}l0, %r_{k}l1, %r_{k}l2, %r_{k}l3}}, [%rd_lp+{step*512}];")
+            self.emit(f"    ld.global.u16 %r_{k}s, [%rd_sp+{step*16}];")
+        self.emit("    mov.f32 %f_v, 0f00000000;")
+        for step in (0, 8):
+            k = "a" if step == 0 else "b"
+            self.emit(f"    shl.b32 %r_{k}s, %r_{k}s, 16; mov.b32 %f_sc, %r_{k}s;")
+            self.emit("    mov.f32 %f_gs, 0f00000000;")
+            for g in range(4):
+                # u8 = hi4 << 4 | lo4: %r_e holds nibbles 0 and 2 of both halves, %r_o nibbles 1 and 3
+                self.emit(f"    shl.b32 %r_t, %r_{k}h{g}, 4; lop3.b32 %r_e, %r_t, %r_{k}l{g}, 0x0F0F0F0F, 0xD8;")
+                self.emit(f"    shr.u32 %r_t, %r_{k}l{g}, 4; lop3.b32 %r_o, %r_{k}h{g}, %r_t, 0x0F0F0F0F, 0xD8;")
+                for q in range(4):
+                    src = "%r_o" if q & 1 else "%r_e"
+                    b = q >> 1                    # byte b is the low half's element, byte b + 2 the high half's
+                    self.emit(f"    ld.shared.v2.f32 {{%f_xl, %f_xh}}, [%rd_xs+{step*512 + g*128 + q*32}];")
+                    for byte, x in ((b, "%f_xl"), (b + 2, "%f_xh")):
+                        # float(0x4B000000 | u8) = 2^23 + u8, so subtracting 2^23 + 128 leaves u8 - 128 exactly
+                        self.emit(f"    prmt.b32 %r_t, {src}, 0x4B000000, 0x{0x7440 | byte:04X}; mov.b32 %f_q, %r_t;")
+                        self.emit("    sub.f32 %f_q, %f_q, 0f4B000080;")
+                        self.emit(f"    fma.rn.f32 %f_gs, %f_q, {x}, %f_gs;")
+            self.emit("    fma.rn.f32 %f_v, %f_gs, %f_sc, %f_v;")
+        # Pairwise tree over n: the butterflies 16, 8 and 4 of the helper
+        for lvl, mask in ((0, 1), (1, 3), (2, 7)):
+            # complete at n & mask == mask; the left child is saved at n & mask == mask >> 1
+            self.emit(f"    and.b32 %r_t, %r_n, {mask}; setp.eq.u32 %p_full, %r_t, {mask}; setp.eq.u32 %p_left, %r_t, {mask >> 1};")
+            self.emit(f"    @%p_left mov.f32 %f_s{lvl}, %f_v;")
+            self.emit(f"    @%p_full add.f32 %f_v, %f_s{lvl}, %f_v;")
+        self.emit(f"    add.u32 %r_n, %r_n, 1; setp.lt.u32 %p_kl, %r_n, 8; @%p_kl bra {l_kl};")
+        for off in (2, 1):
+            self.emit(f"    shfl.sync.bfly.b32 %f_sh, %f_v, {off}, 31, 0xffffffff; add.f32 %f_v, %f_v, %f_sh;")
+        self.emit("    add.u32 %r_row, %r_row, %r_gid; setp.lt.u32 %p_rw, %r_row, %r_N; and.pred %p_rw, %p_rw, %p_t40;")
+        self.emit("    mad.lo.u32 %r_oi, %r_m, %r_N, %r_row; mul.wide.u32 %rd_oo, %r_oi, 4; add.u64 %rd_op, %rd_Out, %rd_oo;")
+        self.emit("    @%p_rw st.global.f32 [%rd_op], %f_v;")
+        self.emit(f"    add.u32 %r_nt, %r_nt, %r_nts; bra {l_row};")
+        self.emit(f"{l_ex}:")
         self.emit("    ret;")
         self.end_kernel()
 
@@ -1837,23 +1960,11 @@ class OpsPtxGen(PtxGen):
         self.emit_router_softmax_topk8_m1()
         self.emit_lm_head_prep_m1()
         self.emit_lm_head_rescore_fast()
+        self.emit_lm_head_full_logits_f32()
         self.emit_inc_pos()
         return "\n".join(self.lines)
 
 
 if __name__ == "__main__":
-    ptx = OpsPtxGen().build_all()
     here = os.path.dirname(os.path.abspath(__file__))
-    ptx_path = os.path.join(here, "kernels_ops_sm86.ptx")
-    cubin_path = os.path.join(here, "kernels_ops_sm86.cubin")
-    with open(ptx_path, "w") as f:
-        f.write(ptx)
-    print(f"Wrote {len(ptx.splitlines())} lines to {ptx_path}")
-    res = subprocess.run(["ptxas", "-O3", "-arch=sm_86", "-v", ptx_path, "-o", cubin_path], capture_output=True, text=True)
-    if res.returncode != 0:
-        print(res.stderr)
-        sys.exit(res.returncode)
-    for line in res.stderr.splitlines():
-        if "Compiling entry" in line or "Used " in line or "spill" in line:
-            print(line)
-    print("ptxas assembled successfully ->", cubin_path)
+    sys.exit(write_and_assemble(OpsPtxGen().build_all(), os.path.join(here, "kernels_ops_sm86.ptx")))

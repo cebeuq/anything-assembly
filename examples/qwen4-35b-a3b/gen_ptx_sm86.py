@@ -9,9 +9,32 @@ Key SM86 speed-of-light optimizations:
   - Load-balanced MoE W2 (4 warps split shared expert instead of warp 0 alone!)
   - 1-convert-per-128-cols FP16x2 accumulation in LM head screen (2x faster!)
 """
+import os
 import re
+import shutil
 import subprocess
 import sys
+
+
+def write_and_assemble(ptx, ptx_path):
+    """Write the PTX, then assemble it next to itself when ptxas is on PATH. The PTX does not need the CUDA
+    toolkit, so without ptxas this is not an error: build.py or a GPU host makes the cubin. Returns an exit code."""
+    with open(ptx_path, "w") as f:
+        f.write(ptx)
+    print(f"Wrote {len(ptx.splitlines())} lines to {ptx_path}")
+    if shutil.which("ptxas") is None:
+        print("ptxas is not on PATH: no .cubin written (run build.py on a host with the CUDA toolkit)")
+        return 0
+    cubin_path = os.path.splitext(ptx_path)[0] + ".cubin"
+    res = subprocess.run(["ptxas", "-O3", "-arch=sm_86", "-v", ptx_path, "-o", cubin_path], capture_output=True, text=True)
+    if res.returncode != 0:
+        print(res.stdout + res.stderr)
+        return res.returncode
+    for line in (res.stdout + res.stderr).splitlines():
+        if "Compiling entry" in line or "Used " in line or "spill" in line:
+            print(line)
+    print("ptxas assembled successfully ->", cubin_path)
+    return 0
 
 
 class PtxGen:
@@ -67,6 +90,11 @@ class PtxGen:
         self.emit(f"    ex2.approx.ftz.f32 {dst}, {dst};")
         self.emit(f"    add.f32 {dst}, {dst}, 0f3F800000;")
         self.emit(f"    rcp.approx.ftz.f32 {dst}, {dst};")
+
+    def emit_better(self, p_dst, f_new, r_new, f_old, r_old):
+        """p_dst = the new (score, id) beats the old one: a higher score, or the same score and a lower id."""
+        self.emit(f"    setp.gt.f32 {p_dst}, {f_new}, {f_old}; setp.eq.f32 %p_beq, {f_new}, {f_old};")
+        self.emit(f"    setp.lt.and.u32 %p_bid, {r_new}, {r_old}, %p_beq; or.pred {p_dst}, {p_dst}, %p_bid;")
 
     def emit_fast_silu(self, dst, src, tmp):
         self.emit_fast_sigmoid(tmp, src)
@@ -1761,12 +1789,15 @@ class PtxGen:
                         self.emit("    sub.f16x2 %r_bl, %r_bl, %r_c6400;")
                         self.emit("    fma.rn.f16x2 %r_bq, %r_bh, %r_c16, %r_bl;")
                         self.emit("    sub.f16x2 %r_bq, %r_bq, %r_c128;")
-                        self.emit(f"    mul.f16x2 %r_dp, %r_bq, {xr};")
-                        self.emit("    mov.b32 {%h_lo, %h_hi}, %r_dp;")
+                        # int8 x FP16 is exact in FP32
+                        self.emit("    mov.b32 {%h_lo, %h_hi}, %r_bq;")
+                        self.emit(f"    mov.b32 {{%h_xl, %h_xh}}, {xr};")
                         self.emit("    cvt.f32.f16 %f_lo, %h_lo;")
                         self.emit("    cvt.f32.f16 %f_hi, %h_hi;")
-                        self.emit("    add.f32 %f_gs, %f_gs, %f_lo;")
-                        self.emit("    add.f32 %f_gs, %f_gs, %f_hi;")
+                        self.emit("    cvt.f32.f16 %f_xl, %h_xl;")
+                        self.emit("    cvt.f32.f16 %f_xh, %h_xh;")
+                        self.emit("    fma.rn.f32 %f_gs, %f_lo, %f_xl, %f_gs;")
+                        self.emit("    fma.rn.f32 %f_gs, %f_hi, %f_xh, %f_gs;")
                 self.emit(f"    fma.rn.f32 {out_f32_reg}, %f_gs, %f_sc, {out_f32_reg};")
             for off in (16, 8, 4, 2, 1):
                 self.emit(f"    shfl.sync.bfly.b32 %f_sh, {out_f32_reg}, {off}, 31, 0xffffffff;")
@@ -1820,7 +1851,9 @@ class PtxGen:
         self.emit("    bar.sync 0;")
 
         self.emit("    ld.shared.u32 %r_scnt, [%rd_sm+16384];")
-        self.emit("    min.u32 %r_scnt, %r_scnt, 4096;")
+        # Past 4096 survivors the id list is incomplete: score every row instead of dropping candidates
+        self.emit("    setp.gt.u32 %p_ovf, %r_scnt, 4096;")
+        self.emit("    selp.u32 %r_scnt, %r_N, %r_scnt, %p_ovf;")
         self.emit("    mov.u32 %r_si, %r_wid;")
         l_sloop = self.lbl("survloop")
         l_sdone = self.lbl("survdone")
@@ -1829,9 +1862,10 @@ class PtxGen:
         self.emit(f"    @%p_si bra {l_sdone};")
         self.emit("    mul.wide.u32 %rd_so, %r_si, 4;")
         self.emit("    add.u64 %rd_sp, %rd_sm, %rd_so;")
-        self.emit("    ld.shared.u32 %r_crow, [%rd_sp];")
+        self.emit("    mov.u32 %r_crow, %r_si;")
+        self.emit("    @!%p_ovf ld.shared.u32 %r_crow, [%rd_sp];")
         emit_score_one_row("%r_crow", "%f_cval")
-        self.emit("    setp.gt.f32 %p_gt, %f_cval, %f_bestval;")
+        self.emit_better("%p_gt", "%f_cval", "%r_crow", "%f_bestval", "%r_bestid")
         self.emit("    selp.f32 %f_bestval, %f_cval, %f_bestval, %p_gt;")
         self.emit("    selp.u32 %r_bestid, %r_crow, %r_bestid, %p_gt;")
         self.emit("    add.u32 %r_si, %r_si, 8;")
@@ -1855,7 +1889,7 @@ class PtxGen:
         for w in range(1, 8):
             self.emit(f"    ld.shared.f32 %f_t, [%rd_sm+{16396+w*4}];")
             self.emit(f"    ld.shared.u32 %r_t, [%rd_sm+{16428+w*4}];")
-            self.emit("    setp.gt.f32 %p_gt, %f_t, %f_bestval;")
+            self.emit_better("%p_gt", "%f_t", "%r_t", "%f_bestval", "%r_bestid")
             self.emit("    selp.f32 %f_bestval, %f_t, %f_bestval, %p_gt;")
             self.emit("    selp.u32 %r_bestid, %r_t, %r_bestid, %p_gt;")
         self.emit("    st.global.u32 [%rd_Out], %r_bestid;")
@@ -1881,16 +1915,5 @@ class PtxGen:
 
 
 if __name__ == "__main__":
-    ptx = PtxGen().build_all()
     here = os.path.dirname(os.path.abspath(__file__))
-    ptx_path = os.path.join(here, "kernels_core_sm86.ptx")
-    cubin_path = os.path.join(here, "kernels_core_sm86.cubin")
-    with open(ptx_path, "w") as f:
-        f.write(ptx)
-    res = subprocess.run(["ptxas", "-O3", "-arch=sm_86", "-v", ptx_path, "-o", cubin_path], capture_output=True, text=True)
-    if res.returncode != 0:
-        print(res.stderr)
-        sys.exit(res.returncode)
-    for line in res.stderr.splitlines():
-        if "Compiling entry" in line or "Used " in line or "spill" in line:
-            print(line)
+    sys.exit(write_and_assemble(PtxGen().build_all(), os.path.join(here, "kernels_core_sm86.ptx")))

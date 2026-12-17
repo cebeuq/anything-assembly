@@ -12,9 +12,11 @@ vLLM CUDA Graph capture), and falls back cleanly to original PyTorch on any guar
 from __future__ import annotations
 
 import ctypes
+import fnmatch
 import hashlib
 import inspect
 import json
+import math
 import os
 import threading
 from dataclasses import dataclass, field
@@ -23,6 +25,9 @@ from typing import Any, Callable
 
 
 AASM_ABI_VERSION = 1
+
+# A binding is a small host-side argument block, so many are kept before any is destroyed.
+MAX_CACHED_BINDINGS = 1024
 
 AASM_ERROR_NAMES: dict[int, str] = {
     0: "AASM_OK",
@@ -220,9 +225,22 @@ class NativePlan:
         self.contract_buffer_names: list[str] = sorted(contract_bufs.keys())
         self.scratch_buffer_names: list[str] = sorted(scratch_bufs.keys())
         self.span_order: list[str] = self.contract_buffer_names + self.scratch_buffer_names
-        self._bindings_cache: dict[tuple[tuple[int, int], ...], "NativeBinding"] = {}
+        self._bindings_cache: dict[tuple[tuple[int, int], ...], "NativeBinding"] = {}  # least recently used first
+        self._pinned_bindings: dict[tuple[tuple[int, int], ...], "NativeBinding"] = {}
 
-    def bind(self, spans: list[tuple[int, int]]) -> "NativeBinding":
+    def bind(
+        self,
+        spans: list[tuple[int, int]],
+        *,
+        pin: bool = False,
+        synchronize: Callable[[], None] | None = None,
+    ) -> "NativeBinding":
+        """Return the binding for these buffer addresses, creating it if needed.
+
+        A binding must outlive every launch and every CUDA graph that uses it. ``pin`` keeps it until the plan
+        is closed: use it for anything captured in a graph. Other bindings are dropped once the cache is full,
+        after calling ``synchronize`` to wait for outstanding launches; without ``synchronize`` none is dropped.
+        """
         if self.closed:
             raise AasmRuntimeError("Cannot bind a destroyed NativePlan")
         if len(spans) != len(self.span_order):
@@ -230,9 +248,22 @@ class NativePlan:
                 f"Span count mismatch: expected {len(self.span_order)} ({self.span_order}), got {len(spans)}"
             )
         key = tuple((int(p), int(c)) for p, c in spans)
-        cached = self._bindings_cache.get(key)
-        if cached is not None and not cached.closed:
-            return cached
+        binding = self._pinned_bindings.get(key)
+        if binding is None:
+            binding = self._bindings_cache.pop(key, None)
+        if binding is None or binding.closed:
+            binding = self._create_binding(spans)
+        if pin:
+            self._pinned_bindings[key] = binding
+        elif key not in self._pinned_bindings:
+            self._bindings_cache[key] = binding
+            if len(self._bindings_cache) > MAX_CACHED_BINDINGS and synchronize is not None:
+                synchronize()
+                for old in list(self._bindings_cache)[: len(self._bindings_cache) // 2]:  # half, so waits stay rare
+                    self._bindings_cache.pop(old).close()
+        return binding
+
+    def _create_binding(self, spans: list[tuple[int, int]]) -> "NativeBinding":
         c_spans = (_AasmSpanV1 * len(spans))()
         for i, (ptr, cap) in enumerate(spans):
             c_spans[i].device_ptr = int(ptr)
@@ -240,20 +271,15 @@ class NativePlan:
         out_b = ctypes.c_void_p(0)
         rc = self._rt._lib.aasm_bind_v1(self._handle, c_spans, len(spans), ctypes.byref(out_b))
         self._rt._check(rc, "aasm_bind_v1")
-        binding = NativeBinding(self, out_b)
-        # Bound cache size so dynamic allocators do not leak bindings
-        if len(self._bindings_cache) >= 64:
-            oldest_k, oldest_b = next(iter(self._bindings_cache.items()))
-            oldest_b.close()
-            self._bindings_cache.pop(oldest_k, None)
-        self._bindings_cache[key] = binding
-        return binding
+        return NativeBinding(self, out_b)
 
     def close(self) -> None:
+        """Destroy the plan and its bindings. The caller first waits for their launches and drops their graphs."""
         if not self.closed:
-            for b in list(self._bindings_cache.values()):
-                b.close()
-            self._bindings_cache.clear()
+            for cache in (self._bindings_cache, self._pinned_bindings):
+                for b in cache.values():
+                    b.close()
+                cache.clear()
             if self._handle:
                 self._rt._lib.aasm_plan_destroy_v1(self._handle)
                 self._handle = ctypes.c_void_p(0)
@@ -299,6 +325,24 @@ class PatchStats:
         }
 
 
+def _alignment_guards(guards: dict[str, Any]) -> dict[str, int]:
+    """Required alignments by tensor name. Older packs spell the key ``alignments``."""
+    return {**(guards.get("alignments") or {}), **(guards.get("alignment") or {})}
+
+
+def _dim_matches(got: int, want: Any) -> bool:
+    """``want`` is an exact size or a range such as ``{"min": 16, "max": 8192, "multiple_of": 16}``."""
+    if not isinstance(want, dict):
+        return got == int(want)
+    if not want.keys() <= {"min", "max", "multiple_of"}:
+        return False  # a limit this version does not know cannot be shown to hold
+    return want.get("min", got) <= got <= want.get("max", got) and got % int(want.get("multiple_of", 1)) == 0
+
+
+def _shape_matches(got: list[int], want: Any) -> bool:
+    return len(got) == len(want) and all(_dim_matches(g, w) for g, w in zip(got, want))
+
+
 def check_tensor_guards(
     *,
     tensors_by_name: dict[str, Any],
@@ -316,6 +360,9 @@ def check_tensor_guards(
 
     Works on real `torch.Tensor` objects as well as lightweight duck-typed test tensors
     exposing `.shape`, `.dtype`, `.is_contiguous()`, `.data_ptr()`, `.device.type`.
+
+    `guards["shapes"]` holds exact shapes. An entry in `guards["shape_ranges"]` replaces the exact shape of
+    that tensor; each of its dimensions is an integer or a `{"min", "max", "multiple_of"}` range.
     """
     if training and not guards.get("training_allowed", False):
         return False, "training_mode"
@@ -332,9 +379,9 @@ def check_tensor_guards(
         if weight_versions_expected != weight_versions_current:
             return False, "weight_mutated_or_moved"
 
-    expected_shapes: dict[str, list[int]] = guards.get("shapes", {})
-    expected_dtypes: dict[str, str] = guards.get("dtypes", {})
-    expected_align: dict[str, int] = guards.get("alignment", {})
+    expected_shapes: dict[str, list[Any]] = {**(guards.get("shapes") or {}), **(guards.get("shape_ranges") or {})}
+    expected_dtypes: dict[str, str] = guards.get("dtypes") or {}
+    expected_align = _alignment_guards(guards)
     require_contig = bool(guards.get("contiguous_required", True))
 
     seen_ptrs: dict[int, str] = {}
@@ -343,7 +390,7 @@ def check_tensor_guards(
             continue
         t = tensors_by_name[name]
         got_shape = [int(d) for d in t.shape]
-        if got_shape != [int(d) for d in exp_shape]:
+        if not _shape_matches(got_shape, exp_shape):
             return False, f"shape_mismatch:{name}:{got_shape}!={exp_shape}"
         got_dt = TORCH_DTYPE_STR_TO_AASM.get(str(t.dtype), str(t.dtype))
         exp_dt = expected_dtypes.get(name)
@@ -446,13 +493,60 @@ def _load_pack_bundle(pack: str | Path | dict[str, Any]) -> tuple[dict[str, Any]
 
 
 def _capture_weight_versions(module: Any) -> dict[str, tuple[int, int]]:
+    """Address and version counter of every parameter of ``module`` and its children."""
     out: dict[str, tuple[int, int]] = {}
     if hasattr(module, "named_parameters"):
-        for name, p in module.named_parameters(recurse=False):
+        for name, p in module.named_parameters(recurse=True):
             ver = int(getattr(p, "_version", 0))
             ptr = int(p.data_ptr()) if hasattr(p, "data_ptr") else id(p)
             out[name] = (ptr, ver)
     return out
+
+
+def _named_weights(module: Any) -> dict[str, Any]:
+    """Parameters and buffers of ``module`` and its children, under every name a contract buffer may use.
+
+    ``gate_proj.weight`` is also ``gate_proj_weight``, because contract buffer names cannot contain dots, and
+    each name also exists with a ``w_`` prefix. A flat name that two tensors share is left out.
+    """
+    exact: dict[str, Any] = {}
+    for listing in ("named_parameters", "named_buffers"):
+        if hasattr(module, listing):
+            for name, tensor in getattr(module, listing)(recurse=True):
+                exact.setdefault(name, tensor)
+    flat: dict[str, Any] = {}
+    for name, tensor in exact.items():
+        key = name.replace(".", "_")
+        flat[key] = None if key in flat else tensor
+    out: dict[str, Any] = {}
+    for table in (flat, exact):  # later entries win: a module's own name beats a derived one
+        for prefix in ("w_", ""):
+            out.update({prefix + name: tensor for name, tensor in table.items() if tensor is not None})
+    return out
+
+
+@dataclass
+class _Match:
+    """Outcome of the guard checks for one call. ``reason`` is None when the pack may run."""
+
+    reason: str | None
+    tensors: dict[str, Any]
+    torch_mod: Any
+    first_tensor: Any
+    sm_arch: str | None
+
+
+@dataclass
+class _CapturedGraph:
+    graph: Any
+    inputs: dict[str, Any]
+    outputs: dict[str, Any]
+
+
+def _synchronize(device: str) -> None:
+    import torch
+
+    torch.cuda.synchronize(device)
 
 
 class _PatchedRegionRunner:
@@ -482,10 +576,8 @@ class _PatchedRegionRunner:
         self.stats = PatchStats()
         self._weight_versions = _capture_weight_versions(orig_module)
         self._scratch_tensors: dict[str, Any] = {}
-        self._plans: dict[str, NativePlan] = {}
-        self._graph: Any = None
-        self._graph_static_in: dict[str, Any] = {}
-        self._graph_static_out: Any = None
+        self._plans: dict[tuple[str, str], NativePlan] = {}  # by SM arch and device
+        self._graph: dict[tuple[Any, ...], _CapturedGraph] = {}  # by SM arch, device and input shapes
         self._custom_op_name: str | None = None
         if register_custom_op:
             self._maybe_register_custom_op()
@@ -516,9 +608,10 @@ class _PatchedRegionRunner:
     def _execute_single_tensor_fastpath(self, x: Any) -> Any:
         return self.orig_module(x)
 
-    def _get_or_load_plan(self, sm_arch: str) -> NativePlan:
-        if sm_arch in self._plans:
-            return self._plans[sm_arch]
+    def _get_or_load_plan(self, sm_arch: str, device: str = "cuda") -> NativePlan:
+        """Load the plan into the current CUDA context, which must be the one of ``device``."""
+        if (sm_arch, device) in self._plans:
+            return self._plans[sm_arch, device]
         if self.native_rt is None:
             raise AasmRuntimeError("NativeRuntime not initialized")
         target_entry = self.targets[sm_arch]
@@ -529,9 +622,11 @@ class _PatchedRegionRunner:
             if h not in self.images:
                 raise AasmRuntimeError(f"Pack image missing for digest {h}")
             img_blobs.append(self.images[h])
-        cache_key = f"{self.manifest.get('pack_id', 'pack')}:{sm_arch}"
+        # Layers patched with one pack share its plan. The digest keeps packs that share an id apart.
+        digest = hashlib.sha256(json.dumps(program, sort_keys=True).encode("utf-8")).hexdigest()
+        cache_key = f"{self.manifest.get('pack_id', 'pack')}:{sm_arch}:{device}:{digest}"
         plan = self.native_rt.create_plan(program, img_blobs, cache_key=cache_key)
-        self._plans[sm_arch] = plan
+        self._plans[sm_arch, device] = plan
         return plan
 
     def _resolve_inputs(
@@ -562,15 +657,9 @@ class _PatchedRegionRunner:
             tensors[k] = v
             tensors.setdefault(f"in_{k}", v)
 
-        # 3. Module parameters and persistent buffers (both exact name and w_<name>)
-        if hasattr(self.orig_module, "named_parameters"):
-            for pname, param in self.orig_module.named_parameters(recurse=False):
-                tensors.setdefault(pname, param)
-                tensors.setdefault(f"w_{pname}", param)
-        if hasattr(self.orig_module, "named_buffers"):
-            for bname, buf in self.orig_module.named_buffers(recurse=False):
-                tensors.setdefault(bname, buf)
-                tensors.setdefault(f"w_{bname}", buf)
+        # 3. Parameters and buffers of the module and its children
+        for name, tensor in _named_weights(self.orig_module).items():
+            tensors.setdefault(name, tensor)
 
         # 4. Explicit input_names mapping from manifest metadata/guards if provided
         explicit_names = self.guards.get("input_names") or (self.manifest.get("metadata") or {}).get("input_names")
@@ -603,7 +692,7 @@ class _PatchedRegionRunner:
         merged = dict(self.guards)
         shapes = dict(merged.get("shapes") or {})
         dtypes = dict(merged.get("dtypes") or {})
-        aligns = dict(merged.get("alignments") or {})
+        aligns = _alignment_guards(merged)
         for bname, bspec in contract_bufs.items():
             if bspec.get("role") == "out":
                 continue
@@ -613,11 +702,36 @@ class _PatchedRegionRunner:
                 aligns.setdefault(bname, int(bspec["alignment"]))
         merged["shapes"] = shapes
         merged["dtypes"] = dtypes
-        merged["alignments"] = aligns
+        merged["alignment"] = aligns
         return merged, contract_bufs
 
+    def _static_plan_mismatch(self, tensors: dict[str, Any], program: dict[str, Any]) -> str | None:
+        """A compiled plan works on fixed sizes, whatever range of shapes the pack's guards allow."""
+        contract = program["contract"]
+        ranged = self.guards.get("shape_ranges") or {}
+        for name, spec in contract["buffers"].items():
+            if spec.get("role") == "out" or name not in tensors:
+                continue
+            got = [int(d) for d in tensors[name].shape]
+            want = [int(d) for d in spec.get("shape", [])]
+            if spec.get("axis") == "step":
+                want.insert(0, int(contract.get("steps", 1)))
+            same = math.prod(got) == math.prod(want)
+            if same and name in ranged:  # equal size is not enough here: [16, 2048] is not [2048, 16]
+                same = [d for d in got if d != 1] == [d for d in want if d != 1]
+            if not same:
+                return f"static_plan_shape:{name}:{got}!={want}"
+        return None
+
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        # Collect runtime state for strict guard checks BEFORE any enqueue
+        found = self.match(args, kwargs)
+        if found.reason is not None:
+            self.stats.record_fallback(found.reason)
+            return self.orig_module(*args, **kwargs)
+        return self.run(found, args, kwargs)
+
+    def match(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> _Match:
+        """Check every guard for this call. Nothing is enqueued and no counter changes."""
         training = bool(getattr(self.orig_module, "training", False))
         grad_enabled = False
         autocast_enabled = False
@@ -685,8 +799,14 @@ class _PatchedRegionRunner:
             autocast_enabled=autocast_enabled,
         )
         if not ok:
-            self.stats.record_fallback(reason or "guard_miss")
-            return self.orig_module(*args, **kwargs)
+            reason = reason or "guard_miss"
+        elif self.custom_executor is None and contract_bufs is not None and sm_arch is not None:
+            reason = self._static_plan_mismatch(tensors_by_name, self.targets[sm_arch]["program_json"])
+        return _Match(reason, tensors_by_name, torch_mod, first_tensor, sm_arch)
+
+    def run(self, found: _Match, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        """Execute the pack for a call that passed :meth:`match`."""
+        tensors_by_name, torch_mod, sm_arch = found.tensors, found.torch_mod, found.sm_arch
 
         # Custom test/mock executor path (zero-GPU verification of runtime guard & dispatch)
         if self.custom_executor is not None:
@@ -694,100 +814,151 @@ class _PatchedRegionRunner:
             return self.custom_executor(tensors_by_name, self.manifest)
 
         # Native `libaasm.so` GPU execution path (PyTorch + active CUDA stream)
-        assert torch_mod is not None and first_tensor is not None and sm_arch is not None
-        plan = self._get_or_load_plan(sm_arch)
-        contract_bufs = plan.program["contract"]["buffers"]
-        scratch_bufs = plan.program["plan"].get("scratch", {})
+        assert torch_mod is not None and found.first_tensor is not None and sm_arch is not None
+        device = found.first_tensor.device
+        with torch_mod.cuda.device(device):
+            plan = self._get_or_load_plan(sm_arch, str(device))
+            contract_bufs = plan.program["contract"]["buffers"]
+            scratch_bufs = plan.program["plan"].get("scratch", {})
 
-        # Allocate outputs on the exact same device as input
-        outputs: dict[str, Any] = {}
-        for bname, bspec in contract_bufs.items():
-            if bspec["role"] == "out":
-                dt_attr = AASM_DTYPE_TO_TORCH_NAME[bspec["dtype"]]
-                dt = getattr(torch_mod, dt_attr)
-                outputs[bname] = torch_mod.empty(tuple(bspec["shape"]), dtype=dt, device=first_tensor.device)
-
-        # Allocate private scratch buffers once per device
-        for sname, sbytes in scratch_bufs.items():
-            key = f"{first_tensor.device}:{sname}:{sbytes}"
-            if key not in self._scratch_tensors:
-                self._scratch_tensors[key] = torch_mod.empty(int(sbytes), dtype=torch_mod.uint8, device=first_tensor.device)
-
-        # Assemble spans in exact ABI order: sorted contract buffers then sorted scratch buffers
-        spans: list[tuple[int, int]] = []
-        for bname in plan.contract_buffer_names:
-            t = outputs.get(bname)
-            if t is None:
-                t = tensors_by_name.get(bname)
-            if t is None:
-                self.stats.record_fallback(f"missing_buffer:{bname}")
+            missing = next((n for n in plan.contract_buffer_names
+                            if contract_bufs[n]["role"] != "out" and tensors_by_name.get(n) is None), None)
+            if missing is not None:
+                self.stats.record_fallback(f"missing_buffer:{missing}")
                 return self.orig_module(*args, **kwargs)
-            spans.append((int(t.data_ptr()), int(t.numel() * t.element_size())))
-        for sname in plan.scratch_buffer_names:
-            sbytes = int(scratch_bufs[sname])
-            st = self._scratch_tensors[f"{first_tensor.device}:{sname}:{sbytes}"]
-            spans.append((int(st.data_ptr()), sbytes))
 
-        with torch_mod.cuda.device(first_tensor.device):
-            stream_ptr = int(torch_mod.cuda.current_stream(first_tensor.device).cuda_stream)
-            capturing = bool(torch_mod.cuda.is_current_stream_capturing())
+            outputs: dict[str, Any] = {}
+            for bname, bspec in contract_bufs.items():
+                if bspec["role"] == "out":
+                    dt = getattr(torch_mod, AASM_DTYPE_TO_TORCH_NAME[bspec["dtype"]])
+                    outputs[bname] = torch_mod.empty(tuple(bspec["shape"]), dtype=dt, device=device)
+
+            # Allocate private scratch buffers once per device
+            scratch: dict[str, Any] = {}
+            for sname, sbytes in scratch_bufs.items():
+                key = f"{device}:{sname}:{sbytes}"
+                if key not in self._scratch_tensors:
+                    self._scratch_tensors[key] = torch_mod.empty(int(sbytes), dtype=torch_mod.uint8, device=device)
+                scratch[sname] = self._scratch_tensors[key]
 
             # Never begin nested capture if caller already owns CUDA Graph capture
+            capturing = bool(torch_mod.cuda.is_current_stream_capturing())
             if capturing or not self.use_cuda_graph:
-                binding = plan.bind(spans)
-                binding.enqueue(stream_ptr)
-                self.stats.hits += 1
+                spans = self._spans(plan, {**tensors_by_name, **outputs}, scratch)
+                binding = plan.bind(spans, pin=capturing, synchronize=lambda: _synchronize(str(device)))
+                binding.enqueue(int(torch_mod.cuda.current_stream(device).cuda_stream))
             else:
-                # Standalone CUDA Graph capture on non-default stream with stable static storage
-                if self._graph is None:
-                    self._graph_static_in = {k: v.clone() for k, v in tensors_by_name.items() if hasattr(v, "clone")}
-                    self._graph_static_out = {k: v.clone() for k, v in outputs.items()}
-                    static_spans: list[tuple[int, int]] = []
-                    for bname in plan.contract_buffer_names:
-                        t = self._graph_static_out.get(bname) or self._graph_static_in[bname]
-                        static_spans.append((int(t.data_ptr()), int(t.numel() * t.element_size())))
-                    for sname in plan.scratch_buffer_names:
-                        sbytes = int(scratch_bufs[sname])
-                        st = self._scratch_tensors[f"{first_tensor.device}:{sname}:{sbytes}"]
-                        static_spans.append((int(st.data_ptr()), sbytes))
-                    binding = plan.bind(static_spans)
-                    cap_stream = torch_mod.cuda.Stream(device=first_tensor.device)
-                    cap_stream.wait_stream(torch_mod.cuda.current_stream(first_tensor.device))
-                    with torch_mod.cuda.stream(cap_stream):
-                        binding.enqueue(int(cap_stream.cuda_stream))
-                    torch_mod.cuda.current_stream(first_tensor.device).wait_stream(cap_stream)
-                    g = torch_mod.cuda.CUDAGraph()
-                    with torch_mod.cuda.graph(g, stream=cap_stream):
-                        binding.enqueue(int(cap_stream.cuda_stream))
-                    self._graph = g
-
-                for k, v in self._graph_static_in.items():
-                    if k in tensors_by_name and not k.startswith("w_"):
-                        v.copy_(tensors_by_name[k])
-                self._graph.replay()
-                for k, v in outputs.items():
-                    v.copy_(self._graph_static_out[k])
-                self.stats.hits += 1
+                self._replay(found, plan, outputs, scratch)
                 self.stats.graph_replays += 1
+            self.stats.hits += 1
 
         if len(outputs) == 1:
             return next(iter(outputs.values()))
         return tuple(outputs[k] for k in sorted(outputs.keys()))
 
+    @staticmethod
+    def _spans(plan: NativePlan, buffers: dict[str, Any], scratch: dict[str, Any]) -> list[tuple[int, int]]:
+        """Address and size of every buffer in ABI order: sorted contract buffers, then sorted scratch buffers."""
+        tensors = [buffers[n] for n in plan.contract_buffer_names] + [scratch[n] for n in plan.scratch_buffer_names]
+        return [(int(t.data_ptr()), int(t.numel() * t.element_size())) for t in tensors]
+
+    def _replay(self, found: _Match, plan: NativePlan, outputs: dict[str, Any], scratch: dict[str, Any]) -> None:
+        """Run the plan from a CUDA graph over private input and output storage, capturing it on first use."""
+        torch_mod, device = found.torch_mod, found.first_tensor.device
+        roles = {n: spec["role"] for n, spec in plan.program["contract"]["buffers"].items()}
+        bound = {n: found.tensors[n] for n in plan.contract_buffer_names if n not in outputs}
+        # Parameters stay where they are: the weight guard already proved that they have not moved or changed.
+        params = getattr(self.orig_module, "named_parameters", None)
+        fixed = {id(p) for _, p in params(recurse=True)} if params is not None else set()
+        inputs = {n: t for n, t in bound.items() if id(t) not in fixed}
+
+        key = (found.sm_arch, str(device), tuple((n, tuple(t.shape)) for n, t in inputs.items()))
+        captured = self._graph.get(key)
+        if captured is None:
+            static_in = {n: t.clone() for n, t in inputs.items()}
+            static_out = {n: t.clone() for n, t in outputs.items()}
+            binding = plan.bind(self._spans(plan, {**bound, **static_in, **static_out}, scratch), pin=True)
+            cap_stream = torch_mod.cuda.Stream(device=device)
+            cap_stream.wait_stream(torch_mod.cuda.current_stream(device))
+            with torch_mod.cuda.stream(cap_stream):
+                binding.enqueue(int(cap_stream.cuda_stream))
+            torch_mod.cuda.current_stream(device).wait_stream(cap_stream)
+            graph = torch_mod.cuda.CUDAGraph()
+            with torch_mod.cuda.graph(graph, stream=cap_stream):
+                binding.enqueue(int(cap_stream.cuda_stream))
+            captured = self._graph[key] = _CapturedGraph(graph, static_in, static_out)
+
+        for n, static in captured.inputs.items():
+            static.copy_(inputs[n])
+        captured.graph.replay()
+        for n, out in outputs.items():
+            out.copy_(captured.outputs[n])
+        for n, tensor in inputs.items():
+            if roles[n] in {"inout", "state"}:  # the graph updated its private copy
+                tensor.copy_(captured.inputs[n])
+
+    def drop_graphs(self) -> None:
+        self._graph.clear()
+
     def close(self) -> None:
-        self._graph = None
-        for p in self._plans.values():
-            p.close()
+        """Free the plans. Layers can share a plan, so first call :meth:`drop_graphs` on every one of them."""
+        self.drop_graphs()
+        live = [(device, plan) for (_, device), plan in self._plans.items() if not plan.closed]
+        for device in {device for device, _ in live}:
+            _synchronize(device)
+        for _, plan in live:
+            plan.close()
         self._plans.clear()
 
 
-def _make_module_wrapper(runner: _PatchedRegionRunner) -> Any:
-    """Wrap `_PatchedRegionRunner` in a `torch.nn.Module` subclass when torch is present."""
+class _BucketedRegionRunner:
+    """Several packs on one module, for example one per prompt length.
+
+    The first pack whose guards match the call runs it. If none matches, the original module does.
+    """
+
+    def __init__(self, runners: list[_PatchedRegionRunner]) -> None:
+        self.runners = runners
+        self.orig_module = runners[0].orig_module
+        self._misses = PatchStats()
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        reasons: list[str] = []
+        for runner in self.runners:
+            found = runner.match(args, kwargs)
+            if found.reason is None:
+                return runner.run(found, args, kwargs)
+            reasons.append(found.reason)
+        self._misses.record_fallback(reasons[0] if len(set(reasons)) == 1 else "no_bucket_matched")
+        return self.orig_module(*args, **kwargs)
+
+    @property
+    def stats(self) -> PatchStats:
+        total = PatchStats()
+        for part in (self._misses, *(r.stats for r in self.runners)):
+            total.hits += part.hits
+            total.graph_replays += part.graph_replays
+            for reason, count in part.fallbacks.items():
+                total.fallbacks[reason] = total.fallbacks.get(reason, 0) + count
+        return total
+
+    def drop_graphs(self) -> None:
+        for runner in self.runners:
+            runner.drop_graphs()
+
+    def close(self) -> None:
+        self.drop_graphs()
+        for runner in self.runners:
+            runner.close()
+
+
+def _make_module_wrapper(runner: _PatchedRegionRunner | _BucketedRegionRunner) -> Any:
+    """Wrap a region runner in a `torch.nn.Module` subclass when torch is present."""
     try:
         import torch
 
         class _AasmPatchedModule(torch.nn.Module):
-            def __init__(self, r: _PatchedRegionRunner) -> None:
+            def __init__(self, r: _PatchedRegionRunner | _BucketedRegionRunner) -> None:
                 super().__init__()
                 self.orig_module = r.orig_module
                 self._aasm_runner = r
@@ -815,6 +986,24 @@ def _get_submodule(root: Any, dotted_path: str) -> Any:
     return cur
 
 
+def _resolve_module_paths(model: Any, pattern: str, patched: Any) -> list[str]:
+    """The path itself, or every module a glob such as ``layers.*.mlp`` matches (``*`` also crosses dots).
+
+    Modules inside an already matched or patched module are skipped, so ``layers.*`` means the layers only.
+    """
+    if not any(c in pattern for c in "*?["):
+        return [pattern]
+    if not hasattr(model, "named_modules"):
+        raise ValueError(f"module_path pattern '{pattern}' needs a model with named_modules()")
+    found: list[str] = []
+    for name, _ in model.named_modules():
+        if name and fnmatch.fnmatchcase(name, pattern) and not any(name.startswith(f"{p}.") for p in (*patched, *found)):
+            found.append(name)
+    if not found:
+        raise ValueError(f"module_path pattern '{pattern}' matches no module")
+    return found
+
+
 def patch(
     model: Any,
     pack: str | Path | dict[str, Any] | list[str | Path | dict[str, Any]],
@@ -831,6 +1020,11 @@ def patch(
 
     100% reversible via `unpatch(model)`. Never modifies weights; falls back cleanly to
     the original module on any guard miss (shape, dtype, device, training, weight mutation).
+
+    `module_path` (here or in the pack's guards) may be a glob: `layers.*.mlp` patches that block in every
+    layer. Packs that target the same module are tried in list order, and the first whose guards match the
+    call runs it, so a list can hold one pack per prompt length. Packs from a later `patch` call go first.
+    Nothing is installed unless every pack in the call is accepted.
     """
     packs = pack if isinstance(pack, list) else [pack]
     native_rt: NativeRuntime | None = None
@@ -839,11 +1033,9 @@ def patch(
         if lib is not None:
             native_rt = NativeRuntime(lib)
 
-    state = getattr(model, "_aasm_patch_state", None)
-    if state is None:
-        state = {"originals": {}, "runners": {}, "installed_packs": []}
-        setattr(model, "_aasm_patch_state", state)
-
+    state = getattr(model, "_aasm_patch_state", None) or {"originals": {}, "runners": {}, "installed_packs": []}
+    added: dict[str, list[_PatchedRegionRunner]] = {}
+    pack_ids: list[str] = []
     for item in packs:
         manifest, images, pack_path = _load_pack_bundle(item)
         if manifest.get("schema") != "aasm-pack/1":
@@ -862,33 +1054,43 @@ def patch(
         if not target_path:
             raise ValueError(f"Pack '{manifest.get('pack_id')}' does not declare guards.module_path")
 
-        orig = _get_submodule(model, str(target_path))
-        runner = _PatchedRegionRunner(
-            orig,
-            str(target_path),
-            manifest,
-            images,
-            native_rt=native_rt,
-            custom_executor=custom_executor,
-            use_cuda_graph=use_cuda_graph,
-        )
-        wrapper = _make_module_wrapper(runner)
-        if target_path not in state["originals"]:
-            state["originals"][target_path] = orig
-        state["runners"][target_path] = runner
-        state["installed_packs"].append(manifest.get("pack_id", str(target_path)))
-        _set_submodule(model, str(target_path), wrapper)
+        for path in _resolve_module_paths(model, str(target_path), state["originals"]):
+            added.setdefault(path, []).append(_PatchedRegionRunner(
+                state["originals"][path] if path in state["originals"] else _get_submodule(model, path),
+                path,
+                manifest,
+                images,
+                native_rt=native_rt,
+                custom_executor=custom_executor,
+                use_cuda_graph=use_cuda_graph,
+            ))
+        pack_ids.append(manifest.get("pack_id", str(target_path)))
 
+    for path, runners in added.items():
+        previous = state["runners"].get(path)
+        if previous is not None:
+            runners = runners + getattr(previous, "runners", [previous])
+        runner = runners[0] if len(runners) == 1 else _BucketedRegionRunner(runners)
+        state["originals"].setdefault(path, runner.orig_module)
+        state["runners"][path] = runner
+        _set_submodule(model, path, _make_module_wrapper(runner))
+    state["installed_packs"].extend(pack_ids)
+    setattr(model, "_aasm_patch_state", state)
     return model
 
 
 def unpatch(model: Any) -> Any:
-    """Restore every patched submodule on `model` back to its exact original module and free plans."""
+    """Restore every patched submodule on `model` back to its exact original module and free plans.
+
+    Delete any CUDA graph you captured over a patched module first: it still refers to the freed plans.
+    """
     state = getattr(model, "_aasm_patch_state", None)
     if not state:
         return model
-    for path, orig in state["originals"].items():
+    for path, orig in reversed(state["originals"].items()):  # a parent patched after its child is restored before it
         _set_submodule(model, path, orig)
+    for runner in state["runners"].values():
+        runner.drop_graphs()
     for runner in state["runners"].values():
         runner.close()
     delattr(model, "_aasm_patch_state")
@@ -903,5 +1105,11 @@ def patch_stats(model: Any) -> dict[str, Any]:
     return {
         "patched": True,
         "installed_packs": list(state["installed_packs"]),
-        "regions": {path: r.stats.to_dict() for path, r in state["runners"].items()},
+        "regions": {
+            path: r.stats.to_dict() | (
+                {"buckets": [{"pack_id": b.manifest.get("pack_id"), **b.stats.to_dict()} for b in r.runners]}
+                if isinstance(r, _BucketedRegionRunner) else {}
+            )
+            for path, r in state["runners"].items()
+        },
     }

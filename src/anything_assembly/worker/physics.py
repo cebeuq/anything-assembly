@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextvars
 import functools
 import glob
+import hashlib
 import importlib.metadata
 import json
 import os
@@ -323,7 +324,29 @@ DONE_FP8:
 """
 
 
+def _compile_probes(probes_ptx: Path, arch: str, ptxas: str) -> Path | None:
+    """Assemble ``probes.ptx`` for ``arch``. The file name carries the hash of the exact source, so an edited
+    ``probes.ptx`` can never be answered with an older cubin."""
+    src = probes_ptx.read_text(encoding="utf-8")
+    src = src.replace(".version 8.0", f".version {_ptx_version_for_arch(arch)}", 1).replace(".target sm_86", f".target {arch}", 1)
+    if arch in {"sm_89", "sm_90", "sm_90a", "sm_100", "sm_100a", "sm_120", "sm_120a"}:
+        src += "\n" + _FP8_PROBE_SNIPPET
+    cache = _resolve_cache_dir()
+    cubin = cache / f"probes_{arch}_{hashlib.sha256(src.encode('utf-8')).hexdigest()[:16]}.cubin"
+    if cubin.exists():
+        return cubin
+    with tempfile.TemporaryDirectory(dir=cache, prefix="probes_") as td:  # same filesystem, so the rename is atomic
+        ptx, built = Path(td) / "probes.ptx", Path(td) / "probes.cubin"
+        ptx.write_text(src, encoding="utf-8")
+        rc, _, _, _ = run_cmd([ptxas, f"-arch={arch}", "-O3", str(ptx), "-o", str(built)], timeout=30.0)
+        if rc != 0 or not built.exists():
+            return None
+        os.replace(built, cubin)
+    return cubin
+
+
 def _resolve_probes_cubin(run_bin: Path | None = None, dev_idx: int | None = None) -> Path:
+    """``AASM_PROBES_CUBIN``, else a cubin of the current ``probes.ptx``, else (no ptxas) a prebuilt one."""
     host = _HOST.get()
     if host is not None:
         return Path(host.probes_cubin)
@@ -332,25 +355,14 @@ def _resolve_probes_cubin(run_bin: Path | None = None, dev_idx: int | None = Non
         return Path(env_val)
     arch = detect_device_arch(dev_idx)
     rb = run_bin or _resolve_run_bin()
+    probes_ptx, ptxas = _resolve_probes_ptx(rb), find_tool("ptxas")
+    if probes_ptx is not None and ptxas:
+        built = _compile_probes(probes_ptx, arch, ptxas)
+        if built is not None:
+            return built
     for cand in (rb.parent / f"probes_{arch}.cubin", Path(f"/opt/aasm/probes_{arch}.cubin")):
         if cand.exists():
             return cand
-    # Auto-compile arch-specific probes cubin on-the-fly when probes.ptx + ptxas are available
-    probes_ptx = _resolve_probes_ptx(rb)
-    if probes_ptx is not None and find_tool("ptxas"):
-        cache_cubin = _resolve_cache_dir() / f"probes_{arch}.cubin"
-        if cache_cubin.exists():
-            return cache_cubin
-        src = probes_ptx.read_text(encoding="utf-8")
-        ver = _ptx_version_for_arch(arch)
-        src = src.replace(".version 8.0", f".version {ver}", 1).replace(".target sm_86", f".target {arch}", 1)
-        if arch in {"sm_89", "sm_90", "sm_90a", "sm_100", "sm_100a", "sm_120", "sm_120a"}:
-            src = src + "\n" + _FP8_PROBE_SNIPPET
-        tmp_ptx = _resolve_cache_dir() / f"probes_{arch}.ptx"
-        tmp_ptx.write_text(src, encoding="utf-8")
-        rc, _, _, _ = run_cmd([find_tool("ptxas") or "ptxas", f"-arch={arch}", "-O3", str(tmp_ptx), "-o", str(cache_cubin)], timeout=30.0)
-        if rc == 0 and cache_cubin.exists():
-            return cache_cubin
     sibling = rb.parent / "probes_sm86.cubin"
     if sibling.exists():
         return sibling
@@ -498,6 +510,8 @@ TELEMETRY_FIELDS: dict[str, tuple[str, ...]] = {
 }
 EVENT_BITS = {"power_capped": 0x4, "hw_slowdown": 0x8, "sw_thermal": 0x20, "hw_thermal": 0x40, "power_brake": 0x80}
 POWER_TOLERANCE_W = 0.5
+REPROBE_POWER_DELTA_W = 2.0  # a probe made at a limit further away than this says nothing about the card now
+MAX_SOAK_MS = 60_000
 _BAD_FIELD = re.compile(r'Field "([^"]+)" is not a valid field')
 _FIELD_CACHE: dict[str, dict[str, str]] = {}
 
@@ -623,6 +637,12 @@ class PowerSampler:
                 continue
             self.rows.append((at, _parse_telemetry(self.fields, rest)))
 
+    def __enter__(self) -> "PowerSampler":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.stop()
+
     def stop(self) -> list[tuple[float, dict[str, Any]]]:
         if self._proc is not None:
             self._proc.terminate()
@@ -632,6 +652,9 @@ class PowerSampler:
                 self._proc.kill()
             self._thread.join(5)
         return self._host_rows() if self._host_rows else self.rows
+
+
+PowerTelemetryMonitor = PowerSampler  # the name used by benchmark scripts outside the referee
 
 
 def power_metrics(rows: list[tuple[float, dict[str, Any]]], hot: dict[str, Any], *, flops: float,
@@ -680,13 +703,25 @@ def telemetry_warnings(before: dict[str, Any], after: dict[str, Any]) -> list[st
 
 # ---- probing ceilings --------------------------------------------------------------------
 
-def probe_gpu(dev_idx: int) -> dict[str, Any]:
+def check_soak_ms(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= MAX_SOAK_MS:
+        raise ValueError(f"soak_ms must be an integer from 0 to {MAX_SOAK_MS}, got {value!r}")
+    return value
+
+
+def probe_gpu(dev_idx: int, soak_ms: int = 0) -> dict[str, Any]:
+    """Measure one GPU's ceilings and cache them. ``soak_ms`` loads the card first, so that clocks have
+    settled under its power limit; the runner reports the soak it did in the result's ``soak_ms``."""
+    soak_ms = check_soak_ms(soak_ms)
     run_bin = _resolve_run_bin()
     probes_cubin = _resolve_probes_cubin(run_bin, dev_idx=dev_idx)
+    cmd = [str(run_bin), "probe", str(dev_idx), str(probes_cubin)]
+    if soak_ms > 0:
+        cmd += ["--soak-ms", str(soak_ms)]
     with get_gpu_lock(dev_idx):
         sampler = PowerSampler(dev_idx)
         try:
-            rc, out, err, dt = run_cmd([str(run_bin), "probe", str(dev_idx), str(probes_cubin)], timeout=60.0)
+            rc, out, err, dt = run_cmd(cmd, timeout=60.0 + 10 * soak_ms / 1000.0)
         finally:
             rows = sampler.stop()
         res = parse_last_json(out)
@@ -695,6 +730,14 @@ def probe_gpu(dev_idx: int) -> dict[str, Any]:
         res["power"] = {"enforced_w": snap["enforced_power_limit_w"], "default_w": snap["default_power_limit_w"],
                         "max_clock_mhz": snap["max_clock_mhz"], "min_clock_mhz": min(clocks) if clocks else None}
         res["probe_wall_ms"] = round(dt, 1)
+        res["soak_requested_ms"] = soak_ms
+        res.setdefault("soak_ms", 0)  # a runner that predates --soak-ms ignores it and reports nothing
+        measured = res.get("measured")
+        if isinstance(measured, dict) and not measured.get("fp32_to_fp16_ratio"):
+            # About 0.5 on a stock GeForce card, about 1.0 where FP32 accumulation is not limited.
+            f32, f16 = measured.get("tensor_f16_f32_tflops"), measured.get("tensor_f16_f16_tflops")
+            if f32 and f16:
+                measured["fp32_to_fp16_ratio"] = round(f32 / f16, 4)
         if rc != 0:
             res["ok"] = False
             res["stderr"] = err.strip()
@@ -703,13 +746,19 @@ def probe_gpu(dev_idx: int) -> dict[str, Any]:
         return res
 
 
-def ensure_probed(dev_idx: int) -> dict[str, Any]:
-    """Probe the GPU once, and again if its power limit was raised; return :func:`hw_ceilings`."""
-    was = ((_profiles().get(dev_idx) or {}).get("power") or {}).get("enforced_w")
+def ensure_probed(dev_idx: int, soak_ms: int = 0) -> dict[str, Any]:
+    """Return :func:`hw_ceilings`, probing first if the cached probe does not describe the card as it is now:
+    none yet, made at a power limit more than 2 W away, or made with a shorter soak than asked for."""
+    profile = _profiles().get(dev_idx) or {}
+    was = (profile.get("power") or {}).get("enforced_w")
     now = capture_telemetry(dev_idx).get("enforced_power_limit_w") if was is not None else None
-    if dev_idx not in _profiles() or (now is not None and now > was + POWER_TOLERANCE_W):
+    moved = now is not None and abs(now - was) > REPROBE_POWER_DELTA_W
+    probed = isinstance(profile.get("measured"), dict)
+    if not probed or moved or soak_ms > profile.get("soak_requested_ms", 0):
+        if moved:  # keep only the identity: if the new probe fails, the old ceilings must not be used
+            _profiles()[dev_idx] = {k: profile[k] for k in ("device", "name", "uuid") if k in profile}
         try:
-            probe_gpu(dev_idx)
+            probe_gpu(dev_idx, soak_ms=soak_ms)
         except Exception:  # a failed probe leaves the SOL unknown, it never invents one
             pass
     return hw_ceilings(dev_idx)
@@ -725,11 +774,12 @@ def hw_ceilings(dev_idx: int) -> dict[str, Any]:
     def positive(value: Any) -> float | None:
         return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else None
 
-    # A lighter kernel can clock higher than the all-MMA probe did under a lowered power limit. Scale the
-    # probed FLOP ceilings to the maximum clock, so a capped probe can only loosen the bound.
+    # A lighter or shorter kernel can clock higher than the all-MMA probe did under a lowered power limit or
+    # after a soak. Scale the probed FLOP ceilings to the maximum clock, so such a probe can only loosen the bound.
     power, scale = profile.get("power") or {}, 1.0
     enforced, default = power.get("enforced_w"), power.get("default_w")
-    if enforced is not None and default is not None and enforced < default - POWER_TOLERANCE_W:
+    capped = enforced is not None and default is not None and enforced < default - POWER_TOLERANCE_W
+    if capped or profile.get("soak_ms"):
         low, top = power.get("min_clock_mhz"), power.get("max_clock_mhz")
         scale = max(1.0, top / low) if low and top else None  # unknown clock: no FLOP ceiling at all
 

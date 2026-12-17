@@ -151,12 +151,17 @@ def ensure_runner(force: bool = False) -> dict[str, Any]:
     if cc is None:
         result["reason"] = "no C compiler (install gcc, or point AASM_RUN_BIN at a prebuilt aasm_run)"
         return result
-    stamp = crypto.hash_canonical({"cc": cc, "sources": {n: crypto.sha256_file(src / n) for n in RUNNER_SOURCES}})
+    sources = {n: crypto.sha256_file(src / n) for n in RUNNER_SOURCES}
+    probes = src / "probes.ptx"
+    if probes.is_file():
+        sources[probes.name] = crypto.sha256_file(probes)
+    stamp = crypto.hash_canonical({"cc": cc, "sources": sources})
     stamp_file = out_dir / "build.json"
     exe, lib = out_dir / "aasm_run", out_dir / "libaasm.so"
     if not force and exe.is_file() and lib.is_file():
         try:
-            if json.loads(stamp_file.read_text(encoding="utf-8")).get("stamp") == stamp:
+            if (json.loads(stamp_file.read_text(encoding="utf-8")).get("stamp") == stamp and
+                    (probes.name not in sources or crypto.sha256_file(out_dir / probes.name) == sources[probes.name])):
                 result.update(ok=True, reason="up to date")
                 return result
         except (OSError, ValueError):
@@ -181,8 +186,8 @@ def ensure_runner(force: bool = False) -> dict[str, Any]:
             return result
     os.replace(str(lib) + ".tmp", lib)
     os.replace(str(exe) + ".tmp", exe)
-    if (src / "probes.ptx").is_file():
-        shutil.copyfile(src / "probes.ptx", out_dir / "probes.ptx")
+    if probes.name in sources and probes.resolve() != (out_dir / probes.name).resolve():
+        shutil.copyfile(probes, out_dir / probes.name)
     stamp_file.write_text(json.dumps({"stamp": stamp, "compiler": cc, "source": str(src)}), encoding="utf-8")
     result.update(ok=True, built=True, reason="built", warnings=[line for line in log if line][:5])
     return result

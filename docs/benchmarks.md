@@ -28,7 +28,7 @@ During our `v0.5.0` audit we discovered that `bench_dinov2_pytorch.py` in `v0.3`
 | **Genuine `torch.compile(max-autotune)`** (`dynamo_frames > 0`) | **`3.565 ms` / `280.54` / `85.3 TF`** (`frames=1`) | **`2.683 ms` / `372.77` / `113.4 TF`** (`frames=2`) | Genuine Triton + cuBLAS autotuning (`+12.7%` vs Eager at `B=8`) |
 | `aasm-vit` (Strict FP32-acc / `HMMA.F16`, prior RTX 4090 run) | — | `2.306 ms` (`433.7 img/s`) / `1.667 ms` (`599.9 img/s`) | **`1.16×` / `1.61×`** vs genuine `torch.compile(max-autotune)` (`372.77 img/s`) |
 
-*(Note: in Table 0d below, historical `v0.3` `torch.compile` entries predated the `_ForwardFeaturesModule` fix; RTX 4090 has now been re-qualified above with `dynamo_frames > 0`.)*
+*(Note: in Table 1d below, historical `v0.3` `torch.compile` entries predated the `_ForwardFeaturesModule` fix; RTX 4090 has now been re-qualified above with `dynamo_frames > 0`.)*
 
 ### From-Scratch `Qwen4-35B-A3B` Single-Stream Showcase vs. `syv-ai/HyperQwen` (1× RTX 3090)
 
@@ -41,7 +41,7 @@ Built completely from scratch in 3 hr 17 min (`1 hr 01 min` to first `B=1` beat)
 
 ## 1. Multi-Architecture Live Silicon Matrix (`aasm` v0.3.0, CUDA 12.8)
 
-### 0a. Track 0 — Empirical Hardware Ceilings (`aasm hw probe`, Dynamic `4× L2` Cold-DRAM Flush)
+### 1a. Track 0 — Empirical Hardware Ceilings (`aasm hw probe`, Dynamic `4× L2` Cold-DRAM Flush)
 
 Every GPU passed `aasm referee-selftest` (`6/6` adversarial cheats caught + honest kernel passed), CUDA IPC crash recovery (`< 250 ms`), and graceful Nsight Compute (`aasm ncu`) Tier-0 fallback where container perf counters are restricted.
 
@@ -57,7 +57,7 @@ Every GPU passed `aasm referee-selftest` (`6/6` adversarial cheats caught + hone
 
 > **Power-Cap Diagnostics Note:** An earlier B200 cloud host capped at `287 W` (vs `1,000 W` TDP, with `269 W` idle floor) was immediately flagged by `aasm hw probe` (`2,569 GB/s`, `48.4 TF` SIMT) and confirmed via `nvidia-smi`; even PyTorch cuBLAS collapsed to `87.9 TF` (`B=8`) on that host. The table above reports the verified unthrottled `1,000 W` B200.
 
-### 0b. Track 1 — Native Generation-Specific PTX Kernels & ELF64/SASS Verification (`primitives/arch_kernels.py`)
+### 1b. Track 1 — Native Generation-Specific PTX Kernels & ELF64/SASS Verification (`primitives/arch_kernels.py`)
 
 | Target Arch | Native PTX Kernel | Hardware Instruction (`nvdisasm`) | Live Measured Result | Accuracy / Sanitizer | ELF64 `e_flags` & ABI |
 |---|---|---|---|---|---|
@@ -70,7 +70,7 @@ Every GPU passed `aasm referee-selftest` (`6/6` adversarial cheats caught + hone
 | **Blackwell `sm_100a`** (B200 `1kW`) | `aasm_sm100a_tmem_roundtrip` | `UTCATOMSWS` + `STTM` / `LDTM` (256 KB TMEM) | **`128/128` lanes bit-exact** (`0` TMEM leak) | `memcheck: 0` · 12 regs | `0x0600640a` (**ABI 8**, guarded) |
 | **Blackwell `sm_100a`** (B200 `1kW`) | `probe_tcgen05_mma_f16_f32` / `fp8` | `UTCHMMA` / `UTCQMMA` (128×256 TMEM) | **`2,197.03 TF` FP16 (`97.6%`)** / **`4,409.29 TF` FP8 (`98.0%`)** | **`3.96×`/`4.29×` vs `mma.sync`** · `memcheck: 0` | `0x0600640a` (**ABI 8**, guarded) |
 
-### 0c. Track 2 — Whole-Model Pure-PTX `Qwen3.5-0.8B` Scaling Across All 7 GPUs (`tg128`, 4 Prompts)
+### 1c. Track 2 — Whole-Model Pure-PTX `Qwen3.5-0.8B` Scaling Across All 7 GPUs (`tg128`, 4 Prompts)
 
 One unified multi-SM pure-PTX generator (`28`–`170` cooperative CTAs, `0` PyTorch/cuBLAS/Triton, `0` bit diffs across all `497.61M` lossless BF16 weights, `compute-sanitizer --tool memcheck: 0 errors` on all 7 GPUs):
 
@@ -86,7 +86,7 @@ One unified multi-SM pure-PTX generator (`28`–`170` cooperative CTAs, `0` PyTo
 
 > **Why RTX 5090 beats H100/B200 on 0.8B `B=1` decode:** At `264 MB` (`W4A16`), `Qwen3.5-0.8B` is latency-, SM-parallelism-, and L2-cache-sensitive; RTX 5090 combines **170 SMs** (vs 132/148), higher boost clocks (`>2.7 GHz`), `96 MB` L2, and `0.401 µs` graph launch, reaching **`3,664.9 tok/s` (`0.273 ms/tok`)**. On larger models (`≥7B`), H100 (`2.85 TB/s`) and B200 (`6.0 TB/s`) dominate by HBM bandwidth.
 
-### 0d. Track 3 — Whole-Model Pure-PTX `DINOv2-ViT-B/14` (`518×518`, `B=8`) vs PyTorch / `torch.compile` Across All 7 GPUs
+### 1d. Track 3 — Whole-Model Pure-PTX `DINOv2-ViT-B/14` (`518×518`, `B=8`) vs PyTorch / `torch.compile` Across All 7 GPUs
 
 | GPU (`SM`) | PyTorch Eager+CUDAGraph (`B=8`) | `torch.compile(max-autotune)` (`B=8`) | `aasm-vit` Strict FP32-acc (`cos=0.999999`) | `aasm-vit` `HMMA.F16` (`cos≥0.999963`) | `aasm-vit` vs `torch.compile` | Architectural Finding |
 |---|---:|---:|---:|---:|---:|---|
@@ -100,7 +100,7 @@ One unified multi-SM pure-PTX generator (`28`–`170` cooperative CTAs, `0` PyTo
 
 ---
 
-## 1. Detailed RTX 3060 Baseline — `Qwen/Qwen3.5-0.8B` (1× RTX 3060, `tg128`)
+## 2. Detailed RTX 3060 Baseline — `Qwen/Qwen3.5-0.8B` (1× RTX 3060, `tg128`)
 
 Empirical ceilings measured on a **single NVIDIA GeForce RTX 3060 12 GiB** (GA106, SM 8.6, 28 SMs): `329.5 GB/s` STREAM (`213.3 tok/s` uncompressed BF16 ceiling), `25.5–26.1 TFLOPS` FP32-acc TC, `50.6–56.3 TFLOPS` FP16-acc TC, `2.25 MB` L2.
 
@@ -127,7 +127,7 @@ Empirical ceilings measured on a **single NVIDIA GeForce RTX 3060 12 GiB** (GA10
 
 ---
 
-## 2. Whole-Model Vision Transformer — `DINOv2-ViT-B/14` (`518×518`, 1× RTX 3060)
+## 3. Whole-Model Vision Transformer — `DINOv2-ViT-B/14` (`518×518`, 1× RTX 3060)
 
 Real pretrained Meta `vit_base_patch14_reg4_dinov2.lvd142m` (`86.6M` params, 12 layers, `D=768`, 12 heads, `MLP=3072`, `N=1,374` tokens, `304.2 GFLOPs/img`). All 7 kernels emitted in raw SM86 PTX with `0` register spills and executed in a single CUDA Graph (`0` PyTorch, `0` cuBLAS, `0` cuDNN, `0` Triton).
 
@@ -149,9 +149,9 @@ Real pretrained Meta `vit_base_patch14_reg4_dinov2.lvd142m` (`86.6M` params, 12 
 
 ---
 
-## 3. Multi-Archetype Fused PTX Kernels (Cold-L2, `same-math`)
+## 4. Multi-Archetype Fused PTX Kernels (Cold-L2, `same-math`)
 
-All 6 multi-archetype kernels passed `same-math` equivalence (`max_abs ≤ 1.7e-6`), `compute-sanitizer --tool memcheck` (`0` errors), `0` register spills, and interleaved ABAB timing with 24 MB cold-L2 flushes:
+All 7 kernel benchmarks below passed `same-math` equivalence (`max_abs ≤ 1.7e-6`), `compute-sanitizer --tool memcheck` (`0` errors), `0` register spills, and interleaved ABAB timing with 24 MB cold-L2 flushes:
 
 | Archetype | Workload | `torch.compile` *(max-autotune)* | Raw SM86 PTX (`aasm`) | Speedup *(95% CI)* | % GDDR6 SOL |
 |---|---|---:|---:|---:|---:|
@@ -165,14 +165,14 @@ All 6 multi-archetype kernels passed `same-math` equivalence (`max_abs ≤ 1.7e-
 
 ---
 
-## 4. Honesty Gate — Rejected AWQ 3-Bit (`Qwen3.5-0.8B`)
+## 5. Honesty Gate — Rejected AWQ 3-Bit (`Qwen3.5-0.8B`)
 
 Before writing any 3-bit assembly kernel, we evaluated AWQ-calibrated `Q3_g64` perplexity and greedy generation quality (`megakernel/tools/check_awq_q3_honesty.py`):
 
 | Quantization | Mean PPL | Delta vs. BF16 | Greedy Generation Quality | Shipped? |
 |---|---:|---:|---|---|
 | **BF16 Lossless (`aasm` v8.2)** | **`17.807`** | `0.0%` | Bit-identical to PyTorch BF16 | **YES (`625.49` Pure / `876.69` Hybrid)** |
-| **`Q4_g128` (`aasm` v10.4)** | **`18.991`** | `+6.6%` | Fluent, coherent across all prompts | **YES (`1,160.99` Pure / `1,671.73` Hybrid)** |
+| **`Q4_g128` (`aasm` v10.4)** | **`18.991`** | `+6.6%` | Fluent, coherent across all prompts | **YES (`1,102.83` Pure / `1,671.73` Hybrid)** |
 | AWQ `Q3_g64` MLP + `Q4_g128` Attn | `23.528` | `+32.1%` | Severe degradation | **NO (Rejected)** |
 | AWQ `Q3_g64` All Layers | `27.773` | `+56.0%` | Total `-\n-\n-` repetition collapse | **NO (Rejected)** |
 
@@ -180,7 +180,7 @@ We do not ship degraded quantization checkpoints to inflate headline `tok/s`.
 
 ---
 
-## 5. Methodology & Sanitizer Checklist
+## 6. Methodology & Sanitizer Checklist
 
 Every promoted benchmark in this repository enforces:
 1. **Same physical GPU** for baseline and candidate (`interleaved A/B/A/B` trials where thermal drift can matter).

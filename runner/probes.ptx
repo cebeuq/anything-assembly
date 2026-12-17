@@ -176,117 +176,359 @@ DONE_FMA:
     ret;
 }
 
-// 6. SM86 Tensor Core FP16->FP32-acc peak microbenchmark
-// 4 independent MMA accumulators x 4 unrolled = 16 mma.m16n8k16 per iter per warp = 65536 FLOPs/iter/warp
+// 6. Four independent chains x four rounds = 65536 operations/iteration/warp.
 .visible .entry probe_mma_f16_f32(
     .param .u64 sink_ptr,
     .param .u32 iters
 ) {
-    .reg .pred %p<2>;
-    .reg .u32 %r<4>;
-    .reg .b32 %a<4>, %b<2>;
+    .reg .pred %p;
+    .reg .u32 %id, %cta, %block, %thread, %seed, %left, %count, %hash;
+    .reg .b32 %a<4>, %b<8>;
     .reg .f32 %c<16>;
-    .reg .u64 %rd<2>;
+    .reg .u64 %sink, %offset;
 
-    ld.param.u64 %rd0, [sink_ptr];
-    ld.param.u32 %r0, [iters];
-    mov.u32 %r1, 0;
-    mov.b32 %a0, 0x3C003C00; mov.b32 %a1, 0x3C003C00;
-    mov.b32 %a2, 0x3C003C00; mov.b32 %a3, 0x3C003C00;
-    mov.b32 %b0, 0x38003800; mov.b32 %b1, 0x38003800;
+    ld.param.u64 %sink, [sink_ptr];
+    ld.param.u32 %left, [iters];
+    mov.u32 %cta, %ctaid.x;
+    mov.u32 %block, %ntid.x;
+    mov.u32 %thread, %tid.x;
+    mad.lo.u32 %id, %cta, %block, %thread;
+    mad.lo.u32 %seed, %id, 0x9e3779b9, 0x85ebca6b;
 
-    mov.f32 %c0, 0f00000000; mov.f32 %c1, 0f00000000; mov.f32 %c2, 0f00000000; mov.f32 %c3, 0f00000000;
-    mov.f32 %c4, 0f00000000; mov.f32 %c5, 0f00000000; mov.f32 %c6, 0f00000000; mov.f32 %c7, 0f00000000;
-    mov.f32 %c8, 0f00000000; mov.f32 %c9, 0f00000000; mov.f32 %c10, 0f00000000; mov.f32 %c11, 0f00000000;
-    mov.f32 %c12, 0f00000000; mov.f32 %c13, 0f00000000; mov.f32 %c14, 0f00000000; mov.f32 %c15, 0f00000000;
+    // Exact +/-1/8 or +/-1/4. A row and B column each share a sign
+    // across K (four lanes), so every dot moves the accumulator.
+    .reg .b32 %sign;
+    shr.u32 %sign, %id, 2;
+    mul.lo.u32 %sign, %sign, 0x9e3779b9;
+    and.b32 %sign, %sign, 0x8000;
+    mul.lo.u32 %sign, %sign, 0x10001;
+    and.b32 %a0, %seed, 0x04000400;
+    or.b32 %a0, %a0, 0x30003000;
+    or.b32 %a0, %a0, %sign;
+    xor.b32 %a1, %a0, 0x04000000;
+    xor.b32 %a2, %a0, 0x00000400;
+    xor.b32 %a3, %a0, 0x04000400;
+    mov.b32 %b0, %a0; mov.b32 %b1, %a1;
+    mov.b32 %b2, %a2; mov.b32 %b3, %a0;
+    xor.b32 %b4, %a1, 0x80008000; xor.b32 %b5, %a3, 0x80008000;
+    xor.b32 %b6, %a3, 0x80008000; xor.b32 %b7, %a2, 0x80008000;
+    and.b32 %seed, %seed, 0x0007ffff;
+    or.b32 %c0, %seed, 0x3e000000;
+    or.b32 %c1, %seed, 0x3e080000;
+    or.b32 %c2, %seed, 0x3e100000;
+    or.b32 %c3, %seed, 0x3e180000;
+    or.b32 %c4, %seed, 0x3e200000;
+    or.b32 %c5, %seed, 0x3e280000;
+    or.b32 %c6, %seed, 0x3e300000;
+    or.b32 %c7, %seed, 0x3e380000;
+    or.b32 %c8, %seed, 0x3e400000;
+    or.b32 %c9, %seed, 0x3e480000;
+    or.b32 %c10, %seed, 0x3e500000;
+    or.b32 %c11, %seed, 0x3e580000;
+    or.b32 %c12, %seed, 0x3e600000;
+    or.b32 %c13, %seed, 0x3e680000;
+    or.b32 %c14, %seed, 0x3e700000;
+    or.b32 %c15, %seed, 0x3e780000;
 
-LOOP_MMA32:
-    setp.ge.u32 %p0, %r1, %r0;
-    @%p0 bra DONE_MMA32;
+    // Reverse B every 32 iterations (128 MMAs per accumulator).
+    setp.eq.u32 %p, %left, 0;
+    @%p bra.uni DONE_F32;
+BLOCK_F32:
+    min.u32 %count, %left, 32;
+    sub.u32 %left, %left, %count;
+LOOP_F32:
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c0,%c1,%c2,%c3}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c0,%c1,%c2,%c3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c4,%c5,%c6,%c7}, {%a0,%a1,%a2,%a3}, {%b2,%b3}, {%c4,%c5,%c6,%c7};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c8,%c9,%c10,%c11}, {%a0,%a1,%a2,%a3}, {%b4,%b5}, {%c8,%c9,%c10,%c11};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c12,%c13,%c14,%c15}, {%a0,%a1,%a2,%a3}, {%b6,%b7}, {%c12,%c13,%c14,%c15};
 
-    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c0,%c1,%c2,%c3},   {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c0,%c1,%c2,%c3};
-    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c4,%c5,%c6,%c7},   {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c4,%c5,%c6,%c7};
-    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c8,%c9,%c10,%c11}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c8,%c9,%c10,%c11};
-    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c12,%c13,%c14,%c15}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c12,%c13,%c14,%c15};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c0,%c1,%c2,%c3}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c0,%c1,%c2,%c3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c4,%c5,%c6,%c7}, {%a0,%a1,%a2,%a3}, {%b2,%b3}, {%c4,%c5,%c6,%c7};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c8,%c9,%c10,%c11}, {%a0,%a1,%a2,%a3}, {%b4,%b5}, {%c8,%c9,%c10,%c11};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c12,%c13,%c14,%c15}, {%a0,%a1,%a2,%a3}, {%b6,%b7}, {%c12,%c13,%c14,%c15};
 
-    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c0,%c1,%c2,%c3},   {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c0,%c1,%c2,%c3};
-    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c4,%c5,%c6,%c7},   {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c4,%c5,%c6,%c7};
-    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c8,%c9,%c10,%c11}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c8,%c9,%c10,%c11};
-    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c12,%c13,%c14,%c15}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c12,%c13,%c14,%c15};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c0,%c1,%c2,%c3}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c0,%c1,%c2,%c3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c4,%c5,%c6,%c7}, {%a0,%a1,%a2,%a3}, {%b2,%b3}, {%c4,%c5,%c6,%c7};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c8,%c9,%c10,%c11}, {%a0,%a1,%a2,%a3}, {%b4,%b5}, {%c8,%c9,%c10,%c11};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c12,%c13,%c14,%c15}, {%a0,%a1,%a2,%a3}, {%b6,%b7}, {%c12,%c13,%c14,%c15};
 
-    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c0,%c1,%c2,%c3},   {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c0,%c1,%c2,%c3};
-    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c4,%c5,%c6,%c7},   {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c4,%c5,%c6,%c7};
-    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c8,%c9,%c10,%c11}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c8,%c9,%c10,%c11};
-    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c12,%c13,%c14,%c15}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c12,%c13,%c14,%c15};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c0,%c1,%c2,%c3}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c0,%c1,%c2,%c3};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c4,%c5,%c6,%c7}, {%a0,%a1,%a2,%a3}, {%b2,%b3}, {%c4,%c5,%c6,%c7};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c8,%c9,%c10,%c11}, {%a0,%a1,%a2,%a3}, {%b4,%b5}, {%c8,%c9,%c10,%c11};
+    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c12,%c13,%c14,%c15}, {%a0,%a1,%a2,%a3}, {%b6,%b7}, {%c12,%c13,%c14,%c15};
 
-    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c0,%c1,%c2,%c3},   {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c0,%c1,%c2,%c3};
-    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c4,%c5,%c6,%c7},   {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c4,%c5,%c6,%c7};
-    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c8,%c9,%c10,%c11}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c8,%c9,%c10,%c11};
-    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%c12,%c13,%c14,%c15}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c12,%c13,%c14,%c15};
+    sub.u32 %count, %count, 1;
+    setp.ne.u32 %p, %count, 0;
+    @%p bra.uni LOOP_F32;
+    xor.b32 %b0, %b0, 0x80008000;
+    xor.b32 %b1, %b1, 0x80008000;
+    xor.b32 %b2, %b2, 0x80008000;
+    xor.b32 %b3, %b3, 0x80008000;
+    xor.b32 %b4, %b4, 0x80008000;
+    xor.b32 %b5, %b5, 0x80008000;
+    xor.b32 %b6, %b6, 0x80008000;
+    xor.b32 %b7, %b7, 0x80008000;
+    setp.ne.u32 %p, %left, 0;
+    @%p bra.uni BLOCK_F32;
 
-    add.u32 %r1, %r1, 1;
-    bra LOOP_MMA32;
-
-DONE_MMA32:
-    add.f32 %c0, %c0, %c4; add.f32 %c8, %c8, %c12; add.f32 %c0, %c0, %c8;
-    mov.u32 %r2, %tid.x; mov.u32 %r3, %ctaid.x; or.b32 %r2, %r2, %r3;
-    setp.eq.u32 %p1, %r2, 0;
-    @%p1 st.global.f32 [%rd0], %c0;
+DONE_F32:
+    // FNV-style word hash, including thread id and chain boundaries.
+    xor.b32 %hash, %id, 2166136261;
+    mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, 0; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c0; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c1; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c2; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c3; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, 1; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c4; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c5; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c6; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c7; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, 2; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c8; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c9; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c10; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c11; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, 3; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c12; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c13; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c14; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c15; mul.lo.u32 %hash, %hash, 16777619;
+    mul.wide.u32 %offset, %id, 4;
+    add.u64 %sink, %sink, %offset;
+    st.global.u32 [%sink], %hash;
     ret;
 }
 
-// 7. SM86 Tensor Core FP16->FP16-acc peak microbenchmark (2x GeForce consumer rate)
-// 4 independent accumulators x 4 unrolled = 16 mma.m16n8k16 per iter per warp = 65536 FLOPs/iter/warp
+// 7. Four independent chains x four rounds = 65536 operations/iteration/warp.
 .visible .entry probe_mma_f16_f16(
     .param .u64 sink_ptr,
     .param .u32 iters
 ) {
-    .reg .pred %p<2>;
-    .reg .u32 %r<4>;
-    .reg .b32 %a<4>, %b<2>, %d<8>;
-    .reg .u64 %rd<2>;
+    .reg .pred %p;
+    .reg .u32 %id, %cta, %block, %thread, %seed, %left, %count, %hash;
+    .reg .b32 %a<4>, %b<8>;
+    .reg .b32 %c<8>;
+    .reg .u64 %sink, %offset;
 
-    ld.param.u64 %rd0, [sink_ptr];
-    ld.param.u32 %r0, [iters];
-    mov.u32 %r1, 0;
-    mov.b32 %a0, 0x3C003C00; mov.b32 %a1, 0x3C003C00;
-    mov.b32 %a2, 0x3C003C00; mov.b32 %a3, 0x3C003C00;
-    mov.b32 %b0, 0x38003800; mov.b32 %b1, 0x38003800;
+    ld.param.u64 %sink, [sink_ptr];
+    ld.param.u32 %left, [iters];
+    mov.u32 %cta, %ctaid.x;
+    mov.u32 %block, %ntid.x;
+    mov.u32 %thread, %tid.x;
+    mad.lo.u32 %id, %cta, %block, %thread;
+    mad.lo.u32 %seed, %id, 0x9e3779b9, 0x85ebca6b;
 
-    mov.b32 %d0, 0; mov.b32 %d1, 0; mov.b32 %d2, 0; mov.b32 %d3, 0;
-    mov.b32 %d4, 0; mov.b32 %d5, 0; mov.b32 %d6, 0; mov.b32 %d7, 0;
+    // Exact +/-1/8 or +/-1/4. A row and B column each share a sign
+    // across K (four lanes), so every dot moves the accumulator.
+    .reg .b32 %sign;
+    shr.u32 %sign, %id, 2;
+    mul.lo.u32 %sign, %sign, 0x9e3779b9;
+    and.b32 %sign, %sign, 0x8000;
+    mul.lo.u32 %sign, %sign, 0x10001;
+    and.b32 %a0, %seed, 0x04000400;
+    or.b32 %a0, %a0, 0x30003000;
+    or.b32 %a0, %a0, %sign;
+    xor.b32 %a1, %a0, 0x04000000;
+    xor.b32 %a2, %a0, 0x00000400;
+    xor.b32 %a3, %a0, 0x04000400;
+    mov.b32 %b0, %a0; mov.b32 %b1, %a1;
+    mov.b32 %b2, %a2; mov.b32 %b3, %a0;
+    xor.b32 %b4, %a1, 0x80008000; xor.b32 %b5, %a3, 0x80008000;
+    xor.b32 %b6, %a3, 0x80008000; xor.b32 %b7, %a2, 0x80008000;
+    and.b32 %seed, %seed, 0x007f007f;
+    or.b32 %c0, %seed, 0x30003000;
+    or.b32 %c1, %seed, 0x30803080;
+    or.b32 %c2, %seed, 0x31003100;
+    or.b32 %c3, %seed, 0x31803180;
+    or.b32 %c4, %seed, 0x32003200;
+    or.b32 %c5, %seed, 0x32803280;
+    or.b32 %c6, %seed, 0x33003300;
+    or.b32 %c7, %seed, 0x33803380;
 
-LOOP_MMA16:
-    setp.ge.u32 %p0, %r1, %r0;
-    @%p0 bra DONE_MMA16;
+    // Reverse B every 32 iterations (128 MMAs per accumulator).
+    setp.eq.u32 %p, %left, 0;
+    @%p bra.uni DONE_F16;
+BLOCK_F16:
+    min.u32 %count, %left, 32;
+    sub.u32 %left, %left, %count;
+LOOP_F16:
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%c0,%c1}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c0,%c1};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%c2,%c3}, {%a0,%a1,%a2,%a3}, {%b2,%b3}, {%c2,%c3};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%c4,%c5}, {%a0,%a1,%a2,%a3}, {%b4,%b5}, {%c4,%c5};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%c6,%c7}, {%a0,%a1,%a2,%a3}, {%b6,%b7}, {%c6,%c7};
 
-    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%d0,%d1}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%d0,%d1};
-    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%d2,%d3}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%d2,%d3};
-    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%d4,%d5}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%d4,%d5};
-    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%d6,%d7}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%d6,%d7};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%c0,%c1}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c0,%c1};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%c2,%c3}, {%a0,%a1,%a2,%a3}, {%b2,%b3}, {%c2,%c3};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%c4,%c5}, {%a0,%a1,%a2,%a3}, {%b4,%b5}, {%c4,%c5};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%c6,%c7}, {%a0,%a1,%a2,%a3}, {%b6,%b7}, {%c6,%c7};
 
-    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%d0,%d1}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%d0,%d1};
-    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%d2,%d3}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%d2,%d3};
-    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%d4,%d5}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%d4,%d5};
-    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%d6,%d7}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%d6,%d7};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%c0,%c1}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c0,%c1};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%c2,%c3}, {%a0,%a1,%a2,%a3}, {%b2,%b3}, {%c2,%c3};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%c4,%c5}, {%a0,%a1,%a2,%a3}, {%b4,%b5}, {%c4,%c5};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%c6,%c7}, {%a0,%a1,%a2,%a3}, {%b6,%b7}, {%c6,%c7};
 
-    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%d0,%d1}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%d0,%d1};
-    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%d2,%d3}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%d2,%d3};
-    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%d4,%d5}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%d4,%d5};
-    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%d6,%d7}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%d6,%d7};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%c0,%c1}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c0,%c1};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%c2,%c3}, {%a0,%a1,%a2,%a3}, {%b2,%b3}, {%c2,%c3};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%c4,%c5}, {%a0,%a1,%a2,%a3}, {%b4,%b5}, {%c4,%c5};
+    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%c6,%c7}, {%a0,%a1,%a2,%a3}, {%b6,%b7}, {%c6,%c7};
 
-    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%d0,%d1}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%d0,%d1};
-    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%d2,%d3}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%d2,%d3};
-    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%d4,%d5}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%d4,%d5};
-    mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%d6,%d7}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%d6,%d7};
+    sub.u32 %count, %count, 1;
+    setp.ne.u32 %p, %count, 0;
+    @%p bra.uni LOOP_F16;
+    xor.b32 %b0, %b0, 0x80008000;
+    xor.b32 %b1, %b1, 0x80008000;
+    xor.b32 %b2, %b2, 0x80008000;
+    xor.b32 %b3, %b3, 0x80008000;
+    xor.b32 %b4, %b4, 0x80008000;
+    xor.b32 %b5, %b5, 0x80008000;
+    xor.b32 %b6, %b6, 0x80008000;
+    xor.b32 %b7, %b7, 0x80008000;
+    setp.ne.u32 %p, %left, 0;
+    @%p bra.uni BLOCK_F16;
 
-    add.u32 %r1, %r1, 1;
-    bra LOOP_MMA16;
+DONE_F16:
+    // FNV-style word hash, including thread id and chain boundaries.
+    xor.b32 %hash, %id, 2166136261;
+    mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, 0; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c0; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c1; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, 1; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c2; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c3; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, 2; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c4; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c5; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, 3; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c6; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c7; mul.lo.u32 %hash, %hash, 16777619;
+    mul.wide.u32 %offset, %id, 4;
+    add.u64 %sink, %sink, %offset;
+    st.global.u32 [%sink], %hash;
+    ret;
+}
 
-DONE_MMA16:
-    xor.b32 %d0, %d0, %d2; xor.b32 %d4, %d4, %d6; xor.b32 %d0, %d0, %d4;
-    mov.u32 %r2, %tid.x; mov.u32 %r3, %ctaid.x; or.b32 %r2, %r2, %r3;
-    setp.eq.u32 %p1, %r2, 0;
-    @%p1 st.global.u32 [%rd0], %d0;
+// 8. Four independent chains x four rounds = 131072 operations/iteration/warp.
+.visible .entry probe_mma_s8_s32(
+    .param .u64 sink_ptr,
+    .param .u32 iters
+) {
+    .reg .pred %p;
+    .reg .u32 %id, %cta, %block, %thread, %seed, %left, %count, %hash;
+    .reg .b32 %a<4>, %b<8>;
+    .reg .b32 %c<16>;
+    .reg .u64 %sink, %offset;
+
+    ld.param.u64 %sink, [sink_ptr];
+    ld.param.u32 %left, [iters];
+    mov.u32 %cta, %ctaid.x;
+    mov.u32 %block, %ntid.x;
+    mov.u32 %thread, %tid.x;
+    mad.lo.u32 %id, %cta, %block, %thread;
+    mad.lo.u32 %seed, %id, 0x9e3779b9, 0x85ebca6b;
+
+    // Each byte is 4..7 in magnitude. For nonzero bytes, subtracting a
+    // packed word from 0x01010100 negates all four bytes independently.
+    and.b32 %a0, %seed, 0x03030303;
+    or.b32 %a0, %a0, 0x04040404;
+    xor.b32 %a1, %a0, 0x01020300;
+    xor.b32 %a2, %a0, 0x02030001;
+    xor.b32 %a3, %a0, 0x03000102;
+    xor.b32 %b0, %a0, 0x01010101;
+    xor.b32 %b1, %a0, 0x02020202;
+    xor.b32 %b2, %a0, 0x01020003;
+    xor.b32 %b3, %a0, 0x02010300;
+    xor.b32 %b4, %a0, 0x03010200;
+    xor.b32 %b5, %a0, 0x01030002;
+    xor.b32 %b6, %a0, 0x02000103;
+    xor.b32 %b7, %a0, 0x03020001;
+    and.b32 %seed, %seed, 0x000ffff0;
+    add.u32 %c0, %seed, 0;
+    add.u32 %c1, %seed, 1;
+    add.u32 %c2, %seed, 2;
+    add.u32 %c3, %seed, 3;
+    add.u32 %c4, %seed, 4;
+    add.u32 %c5, %seed, 5;
+    add.u32 %c6, %seed, 6;
+    add.u32 %c7, %seed, 7;
+    add.u32 %c8, %seed, 8;
+    add.u32 %c9, %seed, 9;
+    add.u32 %c10, %seed, 10;
+    add.u32 %c11, %seed, 11;
+    add.u32 %c12, %seed, 12;
+    add.u32 %c13, %seed, 13;
+    add.u32 %c14, %seed, 14;
+    add.u32 %c15, %seed, 15;
+
+    // Reverse B every 32 iterations (128 MMAs per accumulator).
+    setp.eq.u32 %p, %left, 0;
+    @%p bra.uni DONE_S32;
+BLOCK_S32:
+    min.u32 %count, %left, 32;
+    sub.u32 %left, %left, %count;
+LOOP_S32:
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%c0,%c1,%c2,%c3}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c0,%c1,%c2,%c3};
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%c4,%c5,%c6,%c7}, {%a0,%a1,%a2,%a3}, {%b2,%b3}, {%c4,%c5,%c6,%c7};
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%c8,%c9,%c10,%c11}, {%a0,%a1,%a2,%a3}, {%b4,%b5}, {%c8,%c9,%c10,%c11};
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%c12,%c13,%c14,%c15}, {%a0,%a1,%a2,%a3}, {%b6,%b7}, {%c12,%c13,%c14,%c15};
+
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%c0,%c1,%c2,%c3}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c0,%c1,%c2,%c3};
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%c4,%c5,%c6,%c7}, {%a0,%a1,%a2,%a3}, {%b2,%b3}, {%c4,%c5,%c6,%c7};
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%c8,%c9,%c10,%c11}, {%a0,%a1,%a2,%a3}, {%b4,%b5}, {%c8,%c9,%c10,%c11};
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%c12,%c13,%c14,%c15}, {%a0,%a1,%a2,%a3}, {%b6,%b7}, {%c12,%c13,%c14,%c15};
+
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%c0,%c1,%c2,%c3}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c0,%c1,%c2,%c3};
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%c4,%c5,%c6,%c7}, {%a0,%a1,%a2,%a3}, {%b2,%b3}, {%c4,%c5,%c6,%c7};
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%c8,%c9,%c10,%c11}, {%a0,%a1,%a2,%a3}, {%b4,%b5}, {%c8,%c9,%c10,%c11};
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%c12,%c13,%c14,%c15}, {%a0,%a1,%a2,%a3}, {%b6,%b7}, {%c12,%c13,%c14,%c15};
+
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%c0,%c1,%c2,%c3}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c0,%c1,%c2,%c3};
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%c4,%c5,%c6,%c7}, {%a0,%a1,%a2,%a3}, {%b2,%b3}, {%c4,%c5,%c6,%c7};
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%c8,%c9,%c10,%c11}, {%a0,%a1,%a2,%a3}, {%b4,%b5}, {%c8,%c9,%c10,%c11};
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%c12,%c13,%c14,%c15}, {%a0,%a1,%a2,%a3}, {%b6,%b7}, {%c12,%c13,%c14,%c15};
+
+    sub.u32 %count, %count, 1;
+    setp.ne.u32 %p, %count, 0;
+    @%p bra.uni LOOP_S32;
+    sub.u32 %b0, 0x01010100, %b0;
+    sub.u32 %b1, 0x01010100, %b1;
+    sub.u32 %b2, 0x01010100, %b2;
+    sub.u32 %b3, 0x01010100, %b3;
+    sub.u32 %b4, 0x01010100, %b4;
+    sub.u32 %b5, 0x01010100, %b5;
+    sub.u32 %b6, 0x01010100, %b6;
+    sub.u32 %b7, 0x01010100, %b7;
+    setp.ne.u32 %p, %left, 0;
+    @%p bra.uni BLOCK_S32;
+
+DONE_S32:
+    // FNV-style word hash, including thread id and chain boundaries.
+    xor.b32 %hash, %id, 2166136261;
+    mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, 0; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c0; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c1; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c2; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c3; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, 1; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c4; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c5; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c6; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c7; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, 2; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c8; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c9; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c10; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c11; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, 3; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c12; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c13; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c14; mul.lo.u32 %hash, %hash, 16777619;
+    xor.b32 %hash, %hash, %c15; mul.lo.u32 %hash, %hash, 16777619;
+    mul.wide.u32 %offset, %id, 4;
+    add.u64 %sink, %sink, %offset;
+    st.global.u32 [%sink], %hash;
     ret;
 }

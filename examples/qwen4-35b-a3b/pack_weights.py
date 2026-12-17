@@ -39,10 +39,21 @@ Formats:
      - lo4_packed: [N/8, K/128, 32 lanes, 4 uint32]
      - S_packed:   [N/8, K/128, 8 rows] uint16 BF16
      - r_l2:       [N] float32 = ||((lo4 - 7.5) * s)||_2 per row (for 100% exact Cauchy-Schwarz screen!)
+
+Usage:
+    python pack_weights.py                  # self-test, then pack the arena and its manifest
+    python pack_weights.py --self-test      # round-trip tests only: no weights, any device, seconds
+    python pack_weights.py --check-hashes   # re-hash the arena and the checkpoint against the manifest
+    python pack_weights.py --record-hashes  # add the hashes to the manifest of an arena packed before they existed
+
+Arena format 1: 21,365,933,312 bytes. The manifest is {"total_bytes", "entries"} plus, since they were added,
+"format_version", "arena_sha256" and "model_sha256". Readers only need the first two.
 """
+import argparse
+import hashlib
 import json
+import math
 import os
-import struct
 import time
 
 import safetensors
@@ -54,7 +65,11 @@ DFLASH_DIR = os.environ.get("QWEN4_DFLASH_DIR", os.path.join(MODELS_ROOT, "qwen4
 OUT_BIN = os.environ.get("QWEN4_ARENA_BIN", os.path.join(MODELS_ROOT, "qwen4_sm86_arena.bin"))
 OUT_META = os.environ.get("QWEN4_MANIFEST", os.path.join(MODELS_ROOT, "qwen4_sm86_manifest.json"))
 
-DEVICE = "cuda"
+FORMAT_VERSION = 1
+ARENA_BYTES = 21_365_933_312  # format 1, all tensors and padding
+
+# Packing needs the GPU for speed only; the self-test also runs on the CPU
+DEVICE = os.environ.get("QWEN4_PACK_DEVICE") or ("cuda" if torch.cuda.is_available() else "cpu")
 
 # Precomputed lane mappings on GPU
 _L = torch.arange(32, device=DEVICE)
@@ -181,46 +196,238 @@ def pack_lm4_split_mma(w_i8: torch.Tensor, s_bf16: torch.Tensor):
     )
 
 
-def self_test():
-    # Verify round-trip unpacking of all 3 pack functions
-    torch.manual_seed(0)
-    # Test W4 GPTQ
+def unpack_u4_mma(W):
+    """Inverse of pack_u4_mma, written from the layout in the header: [..., nt, kt, 32, 4] u32 -> [..., N, K] uint8."""
+    W = W.to(torch.int64) & 0xFFFFFFFF
+    *lead, nt, kt, _, _ = W.shape
+    out = torch.zeros(*lead, nt, kt, 8, 128, dtype=torch.uint8, device=W.device)
+    for lane in range(32):
+        gid, t = lane >> 2, lane & 3
+        for w in range(4):
+            for sub in range(2):
+                for ci, (col, bit) in enumerate(((2 * t, 0), (2 * t + 1, 16), (2 * t + 8, 4), (2 * t + 9, 20))):
+                    out[..., gid, (2 * w + sub) * 16 + col] = ((W[..., lane, w] >> (bit + 8 * sub)) & 15).to(torch.uint8)
+    return out.transpose(-3, -2).reshape(*lead, nt * 8, kt * 128)
+
+
+def unpack_w8_mma(W):
+    """Inverse of the W8_G128 word layout: [nt, kt, 32, 8] u32 -> [N, K] int8."""
+    W = W.to(torch.int64) & 0xFFFFFFFF
+    nt, kt = W.shape[:2]
+    out = torch.zeros(nt, kt, 8, 128, dtype=torch.int16, device=W.device)
+    for lane in range(32):
+        gid, t = lane >> 2, lane & 3
+        for sl in range(8):
+            for byte, col in enumerate((2 * t, 2 * t + 1, 2 * t + 8, 2 * t + 9)):
+                out[:, :, gid, sl * 16 + col] = ((W[:, :, lane, sl] >> (8 * byte)) & 255).to(torch.int16) - 128
+    return out.transpose(1, 2).reshape(nt * 8, kt * 128).to(torch.int8)
+
+
+def e2m1_value(nib):
+    """Value of an E2M1 nibble, from the format: sign, 2 exponent bits (bias 1), 1 mantissa bit, subnormals."""
+    e, m = (nib >> 1) & 3, nib & 1
+    v = m * 0.5 if e == 0 else (1 + m * 0.5) * 2.0 ** (e - 1)
+    return -v if nib & 8 else v
+
+
+def e4m3fn_value(u8):
+    """Value of an E4M3FN byte, from the format: sign, 4 exponent bits (bias 7), 3 mantissa bits, no infinities."""
+    e, m = (u8 >> 3) & 15, u8 & 7
+    v = float("nan") if (u8 & 127) == 127 else m / 8 * 2.0 ** -6 if e == 0 else (1 + m / 8) * 2.0 ** (e - 7)
+    return -v if u8 & 128 else v
+
+
+def test_w4_w8():
     q = torch.randint(-7, 8, (16, 256), dtype=torch.int8, device=DEVICE)
     s = torch.randn(16, 8, dtype=torch.bfloat16, device=DEVICE).abs() + 0.01
     W, S = pack_w4_gptq_mma(q, s)
-    # Reconstruct
-    rec = torch.zeros(16, 256, dtype=torch.int8, device=DEVICE)
-    for l in range(32):
-        gid, tid4 = l >> 2, l & 3
-        cols = [2 * tid4, 2 * tid4 + 1, 2 * tid4 + 8, 2 * tid4 + 9]
-        for nt in range(2):
-            for kt in range(2):
-                for w_i in range(4):
-                    word = int(W[nt, kt, l, w_i].item()) & 0xFFFFFFFF
-                    vals = [
-                        (word >> 0) & 0xF, (word >> 16) & 0xF, (word >> 4) & 0xF, (word >> 20) & 0xF,
-                        (word >> 8) & 0xF, (word >> 24) & 0xF, (word >> 12) & 0xF, (word >> 28) & 0xF,
-                    ]
-                    for sub in range(2):
-                        for ci, c in enumerate(cols):
-                            rec[nt * 8 + gid, kt * 128 + (w_i * 2 + sub) * 16 + c] = vals[sub * 4 + ci] - 8
-    assert torch.equal(rec, q), "W4 pack roundtrip failed!"
-    # Test W8
+    assert torch.equal(unpack_u4_mma(W).to(torch.int8) - 8, q), "W4 pack roundtrip failed!"
+    assert torch.equal(S.permute(0, 2, 1, 3).reshape(16, 8), s.view(torch.uint16)), "W4 scale roundtrip failed!"
     q8 = torch.randint(-127, 128, (16, 256), dtype=torch.int8, device=DEVICE)
     s8 = torch.randn(16, 2, dtype=torch.bfloat16, device=DEVICE).abs() + 0.01
     W8, S8 = pack_w8_g128_mma(q8, s8)
-    rec8 = torch.zeros(16, 256, dtype=torch.int8, device=DEVICE)
-    for l in range(32):
-        gid, tid4 = l >> 2, l & 3
-        cols = [2 * tid4, 2 * tid4 + 1, 2 * tid4 + 8, 2 * tid4 + 9]
-        for nt in range(2):
-            for kt in range(2):
-                for sl in range(8):
-                    word = int(W8[nt, kt, l, sl].item()) & 0xFFFFFFFF
-                    for ci, c in enumerate(cols):
-                        rec8[nt * 8 + gid, kt * 128 + sl * 16 + c] = ((word >> (8 * ci)) & 0xFF) - 128
-    assert torch.equal(rec8, q8), "W8 pack roundtrip failed!"
+    assert torch.equal(unpack_w8_mma(W8), q8), "W8 pack roundtrip failed!"
+    assert torch.equal(S8.permute(0, 2, 1).reshape(16, 2), s8.view(torch.uint16)), "W8 scale roundtrip failed!"
+
+
+def test_nvfp4():
+    """Expert weights: every E2M1 nibble and every finite E4M3 scale, gate and up with a scale_2 of their own, packed
+    the way main() does it and decoded against ref_qwen4.dequant_nvfp4_rows on the unpacked checkpoint layout."""
+    from ref_qwen4 import E2M1_LUT, dequant_nvfp4_rows
+    lut = E2M1_LUT.to(DEVICE)
+    assert all(lut[n].item() == e2m1_value(n) for n in range(16)), "E2M1 table"
+    codes = torch.arange(256, dtype=torch.uint8, device=DEVICE)
+    f8 = codes.view(torch.float8_e4m3fn).float()
+    for u in range(256):
+        v = e4m3fn_value(u)
+        assert f8[u].item() == v or (math.isnan(v) and math.isnan(f8[u].item())), f"E4M3 code {u}"
+    # The kernels read a positive E4M3 byte as FP16 bits u8 << 7 times 256 (same mantissa, exponent bias 15 - 7)
+    pos = codes[:127]
+    assert torch.equal((pos.to(torch.int32) << 7).to(torch.uint16).view(torch.float16).float() * 256, f8[:127]), "E4M3 as FP16"
+
+    E, N, K = 3, 512, 2048
+    gw, uw = (torch.randint(0, 256, (E, N, K // 2), dtype=torch.uint8, device=DEVICE) for _ in range(2))
+    gs, us = (torch.randint(0, 127, (E, N, K // 16), dtype=torch.uint8, device=DEVICE).view(torch.float8_e4m3fn) for _ in range(2))
+    gw[0, 0, :256] = codes                                       # all 16 x 16 nibble pairs
+    gs.view(torch.uint8)[0, 0, :127] = pos                       # all finite positive scales
+    s2g = torch.tensor([0.0123, 0.5, 3.0e-4], device=DEVICE)
+    s2u = torch.tensor([0.0456, 0.25, 7.0e-4], device=DEVICE)
+    W13, S13 = pack_nvfp4_mma(torch.cat([gw, uw], dim=1), torch.cat([gs, us], dim=1))
+    assert W13.shape == (E, 2 * N // 8, K // 128, 32, 4) and S13.shape == (E, 2 * N // 8, K // 128, 8, 8)
+    vals = lut[unpack_u4_mma(W13).long()]
+    scales = S13.permute(0, 1, 3, 2, 4).reshape(E, 2 * N, K // 16).contiguous().view(torch.float8_e4m3fn).float()
+    for e in range(E):
+        for half, w, sc, s2 in ((slice(0, N), gw, gs, s2g), (slice(N, 2 * N), uw, us, s2u)):
+            got = vals[e, half] * (scales[e, half] * s2[e]).repeat_interleave(16, dim=-1)
+            assert torch.equal(got, dequant_nvfp4_rows(w[e], sc[e], s2[e], lut)), "NVFP4 pack roundtrip failed!"
+
+
+def test_lm_split():
+    """The LM head's 4+4 split is exact, and rl2 bounds what the hi4 screen leaves out (the screen must never drop
+    the best row: lm_head_rescore_scan82_m1 and _scan_b keep a row while approx + rl2 * |x| >= tau - 0.002)."""
+    N, K = 64, 2048
+    q = torch.randint(-128, 128, (N, K), dtype=torch.int8, device=DEVICE)
+    q[0], q[1], q[2, :], q[3, ::2] = 127, -128, 0, -127
+    s = (torch.rand(N, K // 128, device=DEVICE) * 0.01 + 1e-4).to(torch.bfloat16)
+    hi4, lo4, S, rl2 = (t.to(DEVICE) for t in pack_lm4_split_mma(q, s))
+    hi, lo = unpack_u4_mma(hi4).to(torch.int32), unpack_u4_mma(lo4).to(torch.int32)
+    assert torch.equal(16 * hi + lo - 128, q.to(torch.int32)), "LM head 4+4 split is not exact!"
+    assert torch.equal(S.permute(0, 2, 1).reshape(N, K // 128), s.view(torch.uint16)), "LM head scale roundtrip failed!"
+    # float64 on the CPU from here: the bound is compared without rounding of its own
+    sf = s.cpu().double().repeat_interleave(128, dim=1)
+    rest = (lo.cpu().double() - 7.5) * sf                        # exact weight minus the screen's weight
+    true = rest.norm(dim=1)
+    err = ((rl2.cpu().double() - true).abs() / true).max().item()
+    assert err < 1e-5, f"rl2 is off by {err:.1e} relative"
+    screen = (16 * hi.cpu().double() - 120.5) * sf
+    exact = q.cpu().double() * sf
+    xs = torch.cat([torch.randn(64, K, dtype=torch.float64), rest / true.unsqueeze(1) * 50.0, -rest / true.unsqueeze(1) * 50.0])
+    gap = (xs @ exact.T - xs @ screen.T).abs()                   # [x, row]; the last 2N rows of xs meet the bound
+    bound = xs.norm(dim=1, keepdim=True) * rl2.cpu().double()
+    assert bool((gap <= bound * (1 + 1e-5)).all()), "rl2 * |x| does not bound the screen's error!"
+    i = torch.arange(N)
+    tight = (gap[64 + i, i] / bound[64 + i, i]).min().item()
+    assert tight > 1 - 1e-5, f"the bound should be met with equality for x along the residual, got {tight}"
+
+
+def test_ple_scale():
+    """ple.scale goes through ArenaWriter as one finite positive float32, readable from the manifest alone."""
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="qwen4_pack_") as d:
+        path = os.path.join(d, "arena.bin")
+        aw = ArenaWriter(path)
+        aw.add("first", torch.arange(3, dtype=torch.uint8))
+        aw.add("ple.scale", check_ple_scale(torch.tensor(0.005126953125, dtype=torch.bfloat16)))
+        aw.close()
+        meta = {"total_bytes": aw.offset, "entries": aw.entries}
+        assert aw.entries["ple.scale"] == {"offset": 256, "nbytes": 4, "shape": [], "dtype": "float32"}
+        assert read_ple_scale(path, meta) == 0.005126953125
+        assert aw.sha256.hexdigest() == sha256_file(path)
+    for bad in (0.0, -1.0, float("nan"), float("inf")):
+        try:
+            check_ple_scale(torch.tensor(bad))
+        except ValueError:
+            continue
+        raise AssertionError(f"ple.scale = {bad} was accepted")
+
+
+def self_test():
+    """Round trips of every packed format. Runs before each packing."""
+    with torch.random.fork_rng():
+        torch.manual_seed(0)
+        for test in (test_w4_w8, test_nvfp4, test_lm_split, test_ple_scale):
+            test()
+            print(f"  {test.__name__}: ok")
     print("Packer self-test: PASSED 100%!")
+
+
+def check_ple_scale(t):
+    """The n-gram embedding's scale as float32. The engine reads it from the arena, so a bad value must stop here."""
+    t = t.float()
+    if t.numel() != 1 or not math.isfinite(t.item()) or t.item() <= 0:
+        raise ValueError(f"ple.scale must be one finite positive number, got {t.tolist()}")
+    return t
+
+
+def read_ple_scale(arena_path, manifest):
+    """ple.scale as the engine will read it: one float32 at the offset the manifest gives."""
+    e = manifest["entries"]["ple.scale"]
+    assert e["nbytes"] == 4 and e["dtype"] == "float32", e
+    with open(arena_path, "rb") as f:
+        f.seek(e["offset"])
+        return check_ple_scale(torch.frombuffer(bytearray(f.read(4)), dtype=torch.float32)).item()
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while chunk := f.read(1 << 24):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def model_files():
+    """{name in the manifest: path} of every checkpoint file the arena or the engine is made from."""
+    wm = json.load(open(f"{MODEL_DIR}/model.safetensors.index.json"))["weight_map"]
+    names = sorted(set(wm.values()) | {"config.json", "model.safetensors.index.json", "w4_gptq.safetensors", "ple-ngram.safetensors"})
+    files = {n: f"{MODEL_DIR}/{n}" for n in names if os.path.exists(f"{MODEL_DIR}/{n}")}
+    files["dflash2/model.safetensors"] = f"{DFLASH_DIR}/model.safetensors"
+    return files
+
+
+def hash_model():
+    out = {}
+    for name, path in model_files().items():
+        t0 = time.time()
+        out[name] = sha256_file(path)
+        print(f"  {out[name][:16]}  {name} ({time.time()-t0:.1f}s)", flush=True)
+    return out
+
+
+def write_manifest(meta):
+    tmp = OUT_META + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(meta, f)
+    os.replace(tmp, OUT_META)
+
+
+def check_hashes():
+    """Compare the arena and the checkpoint files with the manifest. Returns the number of problems."""
+    meta = json.load(open(OUT_META))
+    bad = 0
+
+    def report(ok, what):
+        nonlocal bad
+        bad += not ok
+        print(("ok        " if ok else "MISMATCH  ") + what, flush=True)
+
+    if "arena_sha256" not in meta or "model_sha256" not in meta:
+        print(f"{OUT_META} has no hashes (packed before they were added). Run --record-hashes to add them.")
+        return 1
+    report(meta.get("format_version") == FORMAT_VERSION, f"format_version {meta.get('format_version')}")
+    report(os.path.getsize(OUT_BIN) == meta["total_bytes"] == ARENA_BYTES, f"arena size {os.path.getsize(OUT_BIN):,} B")
+    report(sha256_file(OUT_BIN) == meta["arena_sha256"], "arena sha256")
+    print(f"          ple.scale = {read_ple_scale(OUT_BIN, meta)!r}")
+    now = model_files()
+    for name, want in meta["model_sha256"].items():
+        report(name in now and os.path.exists(now[name]) and sha256_file(now[name]) == want, name)
+    for name in sorted(set(now) - set(meta["model_sha256"])):
+        report(False, f"{name} (not in the manifest)")
+    print("all hashes match" if not bad else f"{bad} problem(s)")
+    return bad
+
+
+def record_hashes():
+    """Add format_version and the hashes to an existing manifest. The arena itself is not touched."""
+    meta = json.load(open(OUT_META))
+    size = os.path.getsize(OUT_BIN)
+    if size != meta["total_bytes"]:
+        raise SystemExit(f"{OUT_BIN} has {size:,} B, its manifest says {meta['total_bytes']:,}")
+    print(f"ple.scale = {read_ple_scale(OUT_BIN, meta)!r}")
+    print("Hashing the arena and the checkpoint files. This records what is on disk now; it does not prove that the "
+          "arena was packed from these files.")
+    meta.update(format_version=FORMAT_VERSION, arena_sha256=sha256_file(OUT_BIN), model_sha256=hash_model())
+    write_manifest(meta)
 
 
 class ArenaWriter:
@@ -228,16 +435,17 @@ class ArenaWriter:
         self.f = open(path, "wb")
         self.offset = 0
         self.entries = {}
+        self.sha256 = hashlib.sha256()
 
     def add(self, name: str, tensor: torch.Tensor):
         t = tensor.detach().cpu().contiguous()
         # Align to 256 bytes for optimal GPU memory alignment
         pad = (256 - (self.offset % 256)) % 256
         if pad:
-            self.f.write(b"\x00" * pad)
+            self._write(b"\x00" * pad)
             self.offset += pad
-        raw = t.view(torch.uint8).numpy().tobytes()
-        self.f.write(raw)
+        raw = t.reshape(-1).view(torch.uint8).numpy().tobytes()
+        self._write(raw)
         self.entries[name] = {
             "offset": self.offset,
             "nbytes": len(raw),
@@ -246,11 +454,15 @@ class ArenaWriter:
         }
         self.offset += len(raw)
 
+    def _write(self, raw):
+        self.f.write(raw)
+        self.sha256.update(raw)
+
     def close(self):
         self.f.close()
 
 
-def main():
+def pack():
     t0 = time.time()
     self_test()
 
@@ -327,7 +539,7 @@ def main():
             aw.add("ple.norm_query", get(f"{lp}.ple.norm_query.weight"))
             aw.add("ple.norm_conv", get(f"{lp}.ple.norm_conv.weight"))
             aw.add("ple.conv1d", get(f"{lp}.ple.conv1d.weight").squeeze(1).contiguous())
-            aw.add("ple.scale", get(f"{lp}.ple.ple_embedding.ngram_embedding.weight_scale").float())
+            aw.add("ple.scale", check_ple_scale(get(f"{lp}.ple.ple_embedding.ngram_embedding.weight_scale")))
             aw.add("ple.mult", get(f"{lp}.ple.ple_embedding.layer_multipliers"))
             aw.add("ple.offs", get(f"{lp}.ple.ple_embedding.ngram_heads_offsets"))
             aw.add("ple.sizes", get(f"{lp}.ple.ple_embedding.ngram_heads_vocab_sizes"))
@@ -524,10 +736,32 @@ def main():
         aw.add(f"{op}.d_w", Wd); aw.add(f"{op}.d_s", Sd)
 
     aw.close()
+    if aw.offset != ARENA_BYTES:
+        raise SystemExit(f"the arena has {aw.offset:,} B, format {FORMAT_VERSION} has {ARENA_BYTES:,}: wrong checkpoint, or a "
+                         "changed layout that needs a new FORMAT_VERSION. No manifest written.")
     meta = {"total_bytes": aw.offset, "entries": aw.entries}
-    with open(OUT_META, "w") as f:
-        json.dump(meta, f)
+    print(f"ple.scale = {read_ple_scale(OUT_BIN, meta)!r}")
+    print(f"Hashing the checkpoint ({time.time()-t0:.1f}s)...")
+    meta.update(format_version=FORMAT_VERSION, arena_sha256=aw.sha256.hexdigest(), model_sha256=hash_model())
+    write_manifest(meta)
     print(f"DONE packing arena: {aw.offset/1e9:.3f} GB ({aw.offset/1024**3:.3f} GiB), {len(aw.entries)} tensors in {time.time()-t0:.1f}s!")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Pack the Qwen4-35B-A3B checkpoint into the SM86 arena.")
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--self-test", action="store_true", help="round-trip tests only")
+    g.add_argument("--check-hashes", action="store_true", help="re-hash arena and checkpoint; exit 1 on a mismatch")
+    g.add_argument("--record-hashes", action="store_true", help="add hashes to the manifest of an existing arena")
+    args = ap.parse_args()
+    if args.self_test:
+        self_test()
+    elif args.check_hashes:
+        raise SystemExit(1 if check_hashes() else 0)
+    elif args.record_hashes:
+        record_hashes()
+    else:
+        pack()
 
 
 if __name__ == "__main__":

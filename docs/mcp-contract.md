@@ -45,6 +45,8 @@
 
 ## Remote GPU Worker Tools
 
+Built-in contract names are in the `contract` description that `tools/list` returns, and in `aasm eval --help`.
+
 Connection resolution uses `AASM_WORKER_URL` → `AASM_SSH_HOST` → local `http://127.0.0.1:7420`.
 
 ### `aasm_doctor`
@@ -60,6 +62,7 @@ Empirically probe GPU speed-of-light ceilings (DRAM BW, Tensor Core FP32-acc/FP1
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `devices` | `integer[]` | no | auto-discover | GPU indices to probe; omit or pass `[]` to auto-discover all visible GPUs |
+| `soak_ms` | `integer` | no | `0` | Load the GPU this long (at most `60000` ms) before each compute probe, for sustained rates at the power limit |
 | `save` | `boolean` | no | `true` | Persist result as an Evidence Page under `.aasm/runs/` |
 
 ### `aasm_build`
@@ -69,7 +72,7 @@ Assemble PTX to cubin via `ptxas` and return compact resource, occupancy, and SA
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `ptx` | `string` | **yes** | — | PTX assembly source code |
-| `arch` | `string` | no | `"sm_86"` | Target SM architecture (`sm_80`, `sm_86`, `sm_89`, `sm_90`) |
+| `arch` | `string` | no | `"auto"` | Target SM architecture (`auto`, `sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_90a`, `sm_100`, `sm_100a`, `sm_120`, `sm_120a`) |
 | `flags` | `string[]` | no | — | Optional extra `ptxas` flags |
 | `save` | `boolean` | no | `true` | Persist result as an Evidence Page under `.aasm/runs/` |
 
@@ -81,10 +84,10 @@ Run the isolated trusted referee (V1 hidden adversarial sweep + V2 `compute-sani
 |---|---|---|---|---|
 | `entry` | `string` | **yes** | — | Kernel entry symbol name in PTX |
 | `ptx` | `string` | **yes** | — | PTX assembly source code |
-| `contract` | `string` | no | — | Built-in contract (`vec_add_f32`, `fused_silu_mul_f32`, `fused_rmsnorm_res_f32`) or custom label when `contract_code` is supplied |
+| `contract` | `string` | no | — | Built-in contract or custom label when `contract_code` is supplied |
 | `contract_code` | `string` | no | — | Python reference oracle defining `make_inputs(n, seed) -> (inputs, ref, meta)` or `reference(*inputs) -> ref` |
 | `contract_spec` | `object` | no | — | Optional tolerance/shape overrides (`test_shapes`, `max_abs_tol`, `rel_tol`, `flops`, `scalars`) |
-| `arch` | `string` | no | `"sm_86"` | Target SM architecture |
+| `arch` | `string` | no | `"auto"` | Target SM architecture (`auto` uses the one of `device`) |
 | `device` | `integer` | no | `0` | GPU index |
 | `bench_n` | `integer` | no | `4194304` | Benchmark problem size |
 | `block` | `integer[]` | no | `[256, 1, 1]` | Thread block dimensions `[bx, by, bz]` |
@@ -146,7 +149,7 @@ Profile a PTX kernel under NVIDIA Nsight Compute (`ncu --csv`) to collect hardwa
 |---|---|---|---|---|
 | `entry` | `string` | **yes** | — | Kernel entry symbol name in PTX |
 | `ptx` | `string` | **yes** | — | PTX assembly source code |
-| `contract` | `string` | no | — | Built-in contract (`vec_add_f32`, `fused_silu_mul_f32`, `fused_rmsnorm_res_f32`) or custom label |
+| `contract` | `string` | no | — | Built-in contract or custom label |
 | `contract_code` | `string` | no | — | Optional Python custom contract oracle |
 | `contract_spec` | `object` | no | — | Optional tolerance/shape overrides |
 | `arch` | `string` | no | `"auto"` | Target SM architecture |
@@ -186,7 +189,7 @@ These tools run completely offline on any host (no GPU, Docker, or SSH required)
 
 ### `aasm_guidance`
 
-Load a compact architecture or pattern playbook (`arch/sm80`, `arch/sm86`, `arch/sm89`, `arch/sm90`, `ladder`, `referee`, `patterns/gated/deltanet`, `patterns/vision/image`, `patterns/w4a16/marlin`).
+Load a compact architecture or pattern playbook (`arch/sm80`, `arch/sm86`, `arch/sm89`, `arch/sm90`, `arch/sm100`, `arch/sm120`, `ladder`, `referee`, `patterns/gated/deltanet`, `patterns/vision/image`, `patterns/w4a16/marlin`).
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -194,7 +197,7 @@ Load a compact architecture or pattern playbook (`arch/sm80`, `arch/sm86`, `arch
 
 ### `aasm_primitives_verify`
 
-Run local zero-dependency mathematical and codegen verification of built-in PTX/SASS primitives (all 3,840 12-bit lossless BF16 states, all 256 `0x6400` Q8 states, 23-bit Ampere control word round-trip, and ViT MMA PTX generation).
+Run local zero-dependency mathematical and codegen verification of built-in PTX/SASS primitives (all 3,840 12-bit lossless BF16 states, all 256 `0x6400` Q8 states, 23-bit Ampere control word round-trip, and PTX generation for the ViT MMA, Ada/Hopper/Blackwell and prefill kernels). `ok` is `false` if any check fails. `aasm primitives --verify` runs the same checks.
 
 - **Arguments:** `{}` (none)
 
@@ -205,7 +208,7 @@ Zero-dependency neural network roofline and assembly planner.
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `target` | `string` | no | — | Built-in preset (`qwen3.5-0.8b`, `dinov2-vit-b14`, `llama-3-8b`, `qwen3-1.7b`, `ergo-1.1t`, `qwen4-35b-a3b`), local HF `config.json` path, or custom JSON spec. Omit to list presets & GPUs |
-| `gpu` | `string` | no | `"rtx3060"` | GPU profile (`rtx3060`, `rtx3090`, `rtx4090`, `a100-80g`, `cmp170hx`, `h100`) |
+| `gpu` | `string` | no | `"rtx3060"` | GPU profile (`rtx3060`, `rtx3090`, `a100-40g`, `a100-80g`, `cmp170hx`, `rtx4090`, `l40s`, `h100-pcie`, `h100`, `h200`, `rtx5090`, `b200`) |
 | `batch_size` | `integer` | no | `1` | Decode tokens or vision images per batch |
 | `seq_len` | `integer` | no | preset default | Optional sequence or token count override |
 | `mode` | `string` | no | `"decode"` | `decode` or `prefill` (needs `seq_len`) |

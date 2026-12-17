@@ -1,4 +1,4 @@
-"""Reusable bare-metal multi-architecture PTX & SASS assembly primitives for anything-assembly (aasm) v0.3.
+"""Reusable bare-metal multi-architecture PTX & SASS assembly primitives for anything-assembly (aasm).
 
 Includes:
   - ptx_mma       : Multi-SM mma.sync.aligned.m16n8k16 W4A16 GEMMs, Zero-Tail 4-warp coop Split-K,
@@ -12,7 +12,15 @@ Includes:
                     (sm_100a tcgen05 + 256 KB TMEM) PTX emitters.
   - sass_hmma     : Direct raw ELF64 .cubin arch detector, 23-bit Ampere/Ada control-code decoder,
                     and dependency-preserving HMMA binary schedule patcher.
+  - prefill       : Whole-prompt kernels: dense and grouped-expert GEMMs, causal attention, Gated DeltaNet.
+
+``verify_all_primitives()`` self-checks all of them without a GPU.
 """
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Callable
 
 from anything_assembly.primitives.arch_kernels import (
     emit_fp8_mma_probe_ptx,
@@ -29,6 +37,7 @@ from anything_assembly.primitives.lossless_bf16 import (
     verify_0x6400_q8_unpack,
     verify_12bit_bf16_theorem_stdlib,
 )
+from anything_assembly.primitives.ptx_mma import PtxMmaBuilder
 from anything_assembly.primitives.sass_hmma import (
     decode_ampere_ctrl,
     detect_cubin_arch,
@@ -36,9 +45,80 @@ from anything_assembly.primitives.sass_hmma import (
     parse_cubin_text_sections,
     patch_cubin_hmma_schedule,
 )
+from anything_assembly.primitives.vit_mma import PtxEmitter, generate_dinov2_ptx
+
+# A fault in the prefill package must not take the other primitives down with it: this module still imports,
+# and verify_all_primitives() reports the reason. A build without the package just leaves it out.
+prefill: Any = None
+verify_prefill_primitives: Callable[[], Any] | None = None
+_HAS_PREFILL = (Path(__file__).parent / "prefill" / "__init__.py").is_file()
+_prefill_error: str | None = None
+try:
+    from anything_assembly.primitives import prefill
+    from anything_assembly.primitives.prefill import verify_prefill_primitives
+except Exception as exc:
+    _prefill_error = f"{type(exc).__name__}: {exc}"
+
+PRIMITIVE_MODULES: tuple[str, ...] = (
+    "anything_assembly.primitives.ptx_mma (Multi-SM mma.sync.m16n8k16 W4A16 + dynamic Split-K L2 atomic + Tree Attention)",
+    "anything_assembly.primitives.lossless_bf16 (100% bit-exact 12-bit MMA BF16 + 0x6400 Q8 Cauchy-Schwarz)",
+    "anything_assembly.primitives.vit_mma (Multi-arch 128x64/128x32 3-stage cp.async XOR-swizzled GEMMs + FlashAttention-2)",
+    "anything_assembly.primitives.arch_kernels (Ada sm_89 FP8, Hopper sm_90a wgmma+TMA, Blackwell sm_120a FP4 & sm_100a tcgen05 TMEM)",
+    "anything_assembly.primitives.sass_hmma (Direct ELF64 arch detector + 23-bit Ampere/Ada control-code HMMA binary scheduler)",
+    *(("anything_assembly.primitives.prefill (Whole-prompt GEMMs, grouped experts, causal attention, chunked Gated DeltaNet)",)
+      if _HAS_PREFILL else ()),
+)
+
+
+def _run_check(check: Callable[[], Any]) -> Any:
+    try:
+        return check()
+    except Exception as exc:  # a broken primitive is a failed check, not a crash of the verifier
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _passed(result: Any) -> bool:
+    return bool(result["ok"]) if isinstance(result, dict) else bool(result)
+
+
+def verify_all_primitives() -> dict[str, Any]:
+    """Run every GPU-free self-check; shared by ``aasm primitives --verify`` and ``aasm_primitives_verify``.
+
+    Returns ``{"ok", "primitives", "verified"}``. ``ok`` is false if any check fails or raises.
+    """
+    def ctrl_roundtrip() -> bool:
+        ctrl = decode_ampere_ctrl(encode_ampere_ctrl(0, stall=4, yld=1, reuse=0x2))
+        return (ctrl["stall"], ctrl["yield"], ctrl["reuse"]) == (4, 1, 2)
+
+    vit_ptx = _run_check(generate_dinov2_ptx)
+    vit_ok = isinstance(vit_ptx, str) and "aasm_vit_flash_attn_f16" in vit_ptx and "mma.sync.aligned.m16n8k16" in vit_ptx
+    checks: dict[str, Any] = {
+        "lossless_12bit_bf16_bit_exact": _run_check(verify_12bit_bf16_theorem_stdlib),
+        "q8_0x6400_exact": _run_check(verify_0x6400_q8_unpack),
+        "ampere_ctrl_roundtrip": _run_check(ctrl_roundtrip),
+        "vit_mma_ptx_valid": vit_ok,
+        "multi_arch_kernels": _run_check(verify_arch_kernels),
+    }
+    if _HAS_PREFILL:
+        checks["prefill"] = (_run_check(verify_prefill_primitives) if verify_prefill_primitives is not None
+                             else {"ok": False, "error": _prefill_error})
+    return {
+        "ok": all(_passed(result) for result in checks.values()),
+        "primitives": list(PRIMITIVE_MODULES),
+        "verified": {
+            **checks,
+            "bf16_states_proven": 2 * 15 * 128 if _passed(checks["lossless_12bit_bf16_bit_exact"]) else 0,
+            "q8_states_proven": 256 if _passed(checks["q8_0x6400_exact"]) else 0,
+            "vit_mma_ptx_lines": len(vit_ptx.splitlines()) if vit_ok else 0,
+        },
+    }
+
 
 __all__ = [
     "EXP_BASE",
+    "PRIMITIVE_MODULES",
+    "PtxEmitter",
+    "PtxMmaBuilder",
     "decode_ampere_ctrl",
     "detect_cubin_arch",
     "emit_fp8_mma_probe_ptx",
@@ -47,11 +127,15 @@ __all__ = [
     "emit_sm100a_tcgen05_tmem_ptx",
     "emit_sm120_fp4_mma_probe_ptx",
     "encode_ampere_ctrl",
+    "generate_dinov2_ptx",
     "pack_bf16_12bit_mma_lossless",
     "parse_cubin_text_sections",
     "patch_cubin_hmma_schedule",
+    "prefill",
     "ptx_version_for_arch",
     "verify_0x6400_q8_unpack",
     "verify_12bit_bf16_theorem_stdlib",
+    "verify_all_primitives",
     "verify_arch_kernels",
+    "verify_prefill_primitives",
 ]

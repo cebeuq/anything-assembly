@@ -4,7 +4,8 @@
  *
  * Subcommands:
  *   exec <spec.json> --images-dir DIR --fixtures-dir DIR --out-dir DIR
- *   probe <dev> <probes.cubin>
+ *        [--persist-l2 buffer,offset,bytes,budget]
+ *   probe <dev> <probes.cubin> [--soak-ms N]
  *   canary <dev> <probes.cubin>
  *   ipc-serve <dev> <n_bytes> <seed>
  *   run|eval <dev> <probes.cubin> <cubin> <entry> <mode:verify|bench>
@@ -48,9 +49,11 @@ static const aasm_cuda *cuda;
 static volatile sig_atomic_t g_stop = 0;
 static void handle_sig(int s) { (void)s; g_stop = 1; }
 
+static _Noreturn void die(const char *stage, const char *code, const char *detail);
+
 static double now_ms(void) {
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    if (clock_gettime(CLOCK_MONOTONIC, &ts)) die("clock", NULL, strerror(errno));
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
 }
 
@@ -208,7 +211,88 @@ static int cmd_canary(int dev_idx, const char *probes_cubin) {
     return ok ? 0 : 1;
 }
 
-static int cmd_probe(int dev_idx, const char *probes_cubin) {
+typedef struct {
+    CUstream stream;
+    CUevent start, end;
+    CUdeviceptr sink;
+    unsigned grid, block, iters, soak_ms;
+} tensor_probe;
+
+static float elapsed_ms(CUevent start, CUevent end, const char *stage) {
+    float ms;
+    CU_CHECK(cuda->cuEventElapsedTime(&ms, start, end), stage);
+    if (!isfinite(ms) || ms <= 0) die(stage, NULL, "invalid GPU elapsed time");
+    return ms;
+}
+
+static CUfunction optional_probe(CUmodule mod, const char *name) {
+    CUfunction fn;
+    CUresult rc = cuda->cuModuleGetFunction(&fn, mod, name);
+    if (rc == CUDA_ERROR_NOT_FOUND) return NULL;
+    if (rc) die_cu(rc, name);
+    return fn;
+}
+
+static void tensor_launch(tensor_probe *p, CUfunction fn, unsigned iters) {
+    void *args[] = {&p->sink, &iters};
+    CU_CHECK(cuda->cuLaunchKernel(fn, p->grid, 1, 1, p->block, 1, 1, 0, p->stream, args, NULL), "mma_launch");
+}
+
+static float tensor_batch(tensor_probe *p, CUfunction fn, unsigned runs) {
+    CU_CHECK(cuda->cuEventRecord(p->start, p->stream), "mma_start");
+    for (unsigned i = 0; i < runs; i++) tensor_launch(p, fn, p->iters);
+    CU_CHECK(cuda->cuEventRecord(p->end, p->stream), "mma_end");
+    CU_CHECK(cuda->cuEventSynchronize(p->end), "mma_wait");
+    return elapsed_ms(p->start, p->end, "mma_elapsed");
+}
+
+static double measure_tensor(tensor_probe *p, CUfunction fn, unsigned ops, int full_sink) {
+    if (!fn) return 0;
+    /* Older FP16 images and the optional FP8 snippet write only word zero. */
+    size_t words = full_sink ? (size_t)p->grid * p->block : 1;
+    size_t bytes = words * sizeof(uint32_t);
+    uint32_t *result = allocate(words, sizeof(*result)), *check = allocate(words, sizeof(*check));
+    if (full_sink) {
+        /* A constant or cancelling reduction can be perfectly reproducible. */
+        tensor_launch(p, fn, 1);
+        CU_CHECK(cuda->cuStreamSynchronize(p->stream), "mma_short_wait");
+        CU_CHECK(cuda->cuMemcpyDtoH(result, p->sink, bytes), "mma_short_read");
+        tensor_launch(p, fn, 2);
+        CU_CHECK(cuda->cuStreamSynchronize(p->stream), "mma_short_wait");
+        CU_CHECK(cuda->cuMemcpyDtoH(check, p->sink, bytes), "mma_short_read");
+        if (!memcmp(result, check, bytes)) die("mma_checksum", NULL, "stationary Tensor Core checksum");
+    }
+    CU_CHECK(cuda->cuMemsetD32(p->sink, 0, words), "mma_clear");
+    CU_CHECK(cuda->cuStreamSynchronize(NULL), "mma_clear_sync");
+    double warm_ms = tensor_batch(p, fn, 3);
+    for (unsigned batches = 0; warm_ms < p->soak_ms; batches++) {
+        if (batches == (1u << 20)) die("mma_soak", NULL, "soak exceeds batch budget");
+        warm_ms += tensor_batch(p, fn, 8);
+    }
+    const unsigned runs = 10;
+    float ms = tensor_batch(p, fn, runs);
+
+    /* Replay from a different fill to catch missing stores, even a single lane.
+     * All transfers and verification stay outside the timed interval. */
+    CU_CHECK(cuda->cuMemcpyDtoH(result, p->sink, bytes), "mma_read");
+    CU_CHECK(cuda->cuMemsetD32(p->sink, UINT32_MAX, words), "mma_refill");
+    CU_CHECK(cuda->cuStreamSynchronize(NULL), "mma_refill_sync");
+    tensor_launch(p, fn, p->iters);
+    CU_CHECK(cuda->cuStreamSynchronize(p->stream), "mma_check_wait");
+    CU_CHECK(cuda->cuMemcpyDtoH(check, p->sink, bytes), "mma_check_read");
+    if (memcmp(result, check, bytes)) die("mma_checksum", NULL, "missing or inconsistent Tensor Core output");
+    free(result);
+    free(check);
+    return (double)runs * p->grid * (p->block / 32) * p->iters * ops / (ms * 1e9);
+}
+
+static void print_rate(const char *key, double value) {
+    printf(",\"%s\":", key);
+    if (value > 0 && isfinite(value)) printf("%.9g", value);
+    else fputs("null", stdout);
+}
+
+static int cmd_probe(int dev_idx, const char *probes_cubin, unsigned soak_ms) {
     CUdevice dev;
     CUcontext ctx = init_device(dev_idx, &dev);
 
@@ -223,15 +307,15 @@ static int cmd_probe(int dev_idx, const char *probes_cubin) {
     CU_CHECK(cuda->cuDeviceGetUuid(&uuid, dev), "cuDeviceGetUuid");
     bytes_to_hex((const uint8_t *)uuid.bytes, 16, uuid_hex);
     CU_CHECK(cuda->cuDeviceTotalMem(&total_mem, dev), "cuDeviceTotalMem");
-    cuda->cuDeviceGetAttribute(&sm_count, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev);
-    cuda->cuDeviceGetAttribute(&max_threads_sm, CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR, dev);
-    cuda->cuDeviceGetAttribute(&max_regs_sm, CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR, dev);
-    cuda->cuDeviceGetAttribute(&max_smem_blk, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK, dev);
-    cuda->cuDeviceGetAttribute(&max_smem_optin, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, dev);
-    cuda->cuDeviceGetAttribute(&l2_bytes, CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE, dev);
-    cuda->cuDeviceGetAttribute(&cc_maj, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev);
-    cuda->cuDeviceGetAttribute(&cc_min, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev);
-    cuda->cuDeviceGetAttribute(&max_blks_sm, CU_DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR, dev);
+    CU_CHECK(cuda->cuDeviceGetAttribute(&sm_count, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev), "sm_count");
+    CU_CHECK(cuda->cuDeviceGetAttribute(&max_threads_sm, CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR, dev), "max_threads_sm");
+    CU_CHECK(cuda->cuDeviceGetAttribute(&max_regs_sm, CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR, dev), "max_regs_sm");
+    CU_CHECK(cuda->cuDeviceGetAttribute(&max_smem_blk, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK, dev), "max_smem_blk");
+    CU_CHECK(cuda->cuDeviceGetAttribute(&max_smem_optin, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, dev), "max_smem_optin");
+    CU_CHECK(cuda->cuDeviceGetAttribute(&l2_bytes, CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE, dev), "l2_bytes");
+    CU_CHECK(cuda->cuDeviceGetAttribute(&cc_maj, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev), "cc_maj");
+    CU_CHECK(cuda->cuDeviceGetAttribute(&cc_min, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev), "cc_min");
+    CU_CHECK(cuda->cuDeviceGetAttribute(&max_blks_sm, CU_DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR, dev), "max_blks_sm");
 
     size_t len = 0;
     uint8_t *img = read_file_all(probes_cubin, &len);
@@ -245,6 +329,8 @@ static int cmd_probe(int dev_idx, const char *probes_cubin) {
     CU_CHECK(cuda->cuModuleGetFunction(&fn_fma, mod, "probe_fma_fp32"), "get_fma");
     CU_CHECK(cuda->cuModuleGetFunction(&fn_mma32, mod, "probe_mma_f16_f32"), "get_mma32");
     CU_CHECK(cuda->cuModuleGetFunction(&fn_mma16, mod, "probe_mma_f16_f16"), "get_mma16");
+    CUfunction fn_i8 = optional_probe(mod, "probe_mma_s8_s32");
+    CUfunction fn_fp8 = optional_probe(mod, "probe_mma_fp8_f32");
 
     CUstream stream;
     CU_CHECK(cuda->cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING), "cuStreamCreate");
@@ -252,17 +338,21 @@ static int cmd_probe(int dev_idx, const char *probes_cubin) {
     CU_CHECK(cuda->cuEventCreate(&ev0, CU_EVENT_DEFAULT), "cuEventCreate0");
     CU_CHECK(cuda->cuEventCreate(&ev1, CU_EVENT_DEFAULT), "cuEventCreate1");
 
-    /* 1. Sustained DRAM/HBM/GDDR STREAM Copy BW (>= 4x L2 per buffer -> guaranteed cold DRAM!) */
+    /* 1. STREAM copy, targeting four times L2 per buffer. */
     uint64_t stream_bytes = (l2_bytes > 0) ? ((uint64_t)l2_bytes * 4ULL) : (128ULL * 1024ULL * 1024ULL);
     if (stream_bytes < 128ULL * 1024ULL * 1024ULL) stream_bytes = 128ULL * 1024ULL * 1024ULL;
     if (stream_bytes > 512ULL * 1024ULL * 1024ULL) stream_bytes = 512ULL * 1024ULL * 1024ULL;
     uint64_t n_vec4 = stream_bytes / 16ULL;
     CUdeviceptr d_src, d_dst, d_sink;
+    if (sm_count <= 0 || (unsigned)sm_count > UINT32_MAX / (4u * 256u))
+        die("sm_count", NULL, "invalid probe grid size");
+    unsigned comp_grid = (unsigned)sm_count * 4, comp_blk = 256;
     CU_CHECK(cuda->cuMemAlloc(&d_src, n_vec4 * 16ULL), "alloc_src");
     CU_CHECK(cuda->cuMemAlloc(&d_dst, n_vec4 * 16ULL), "alloc_dst");
-    CU_CHECK(cuda->cuMemAlloc(&d_sink, 64), "alloc_sink");
+    CU_CHECK(cuda->cuMemAlloc(&d_sink, sizeof(uint32_t) * comp_grid * comp_blk), "alloc_sink");
     CU_CHECK(cuda->cuMemsetD32(d_src, 0x3F800000u, n_vec4 * 4ULL), "memset_src");
     CU_CHECK(cuda->cuMemsetD32(d_dst, 0x00000000u, n_vec4 * 4ULL), "memset_dst");
+    CU_CHECK(cuda->cuStreamSynchronize(NULL), "bw_fill_sync");
     void *bw_args[] = { &d_dst, &d_src, &n_vec4 };
     unsigned int bw_grid = (unsigned int)(sm_count * 16);
     for (int i = 0; i < 6; i++)
@@ -274,13 +364,10 @@ static int cmd_probe(int dev_idx, const char *probes_cubin) {
         CU_CHECK(cuda->cuLaunchKernel(fn_bw, bw_grid, 1, 1, 256, 1, 1, 0, stream, bw_args, NULL), "bw_run");
     CU_CHECK(cuda->cuEventRecord(ev1, stream), "bw_ev1");
     CU_CHECK(cuda->cuEventSynchronize(ev1), "bw_ev_sync");
-    float bw_ms = 0.0f;
-    CU_CHECK(cuda->cuEventElapsedTime(&bw_ms, ev0, ev1), "bw_elapsed");
+    float bw_ms = elapsed_ms(ev0, ev1, "bw_elapsed");
     double dram_bw_gbs = ((double)bw_iters * (double)n_vec4 * 32.0) / ((double)bw_ms * 1e6);
 
     /* 2. FP32 SIMT TFLOPS */
-    unsigned int comp_grid = (unsigned int)(sm_count * 4);
-    unsigned int comp_blk = 256;
     uint32_t fma_iters = (sm_count >= 100) ? 8192u : 4096u;
     void *fma_args[] = { &d_sink, &fma_iters };
     for (int i = 0; i < 3; i++)
@@ -292,63 +379,19 @@ static int cmd_probe(int dev_idx, const char *probes_cubin) {
         CU_CHECK(cuda->cuLaunchKernel(fn_fma, comp_grid, 1, 1, comp_blk, 1, 1, 0, stream, fma_args, NULL), "fma_run");
     CU_CHECK(cuda->cuEventRecord(ev1, stream), "fma_ev1");
     CU_CHECK(cuda->cuEventSynchronize(ev1), "fma_sync");
-    float fma_ms = 0.0f;
-    CU_CHECK(cuda->cuEventElapsedTime(&fma_ms, ev0, ev1), "fma_elapsed");
+    float fma_ms = elapsed_ms(ev0, ev1, "fma_elapsed");
     double simt_f32_tflops = ((double)comp_runs * (double)comp_grid * (double)comp_blk * (double)fma_iters * 128.0)
                              / ((double)fma_ms * 1e9);
 
-    /* 3. Tensor Core FP16->FP32-acc TFLOPS */
-    uint32_t mma_iters = (sm_count >= 100) ? 16384u : 4096u;
-    void *mma_args[] = { &d_sink, &mma_iters };
-    for (int i = 0; i < 3; i++)
-        CU_CHECK(cuda->cuLaunchKernel(fn_mma32, comp_grid, 1, 1, comp_blk, 1, 1, 0, stream, mma_args, NULL), "mma32_warm");
-    CU_CHECK(cuda->cuStreamSynchronize(stream), "mma32_warm_sync");
-    CU_CHECK(cuda->cuEventRecord(ev0, stream), "mma32_ev0");
-    for (int i = 0; i < comp_runs; i++)
-        CU_CHECK(cuda->cuLaunchKernel(fn_mma32, comp_grid, 1, 1, comp_blk, 1, 1, 0, stream, mma_args, NULL), "mma32_run");
-    CU_CHECK(cuda->cuEventRecord(ev1, stream), "mma32_ev1");
-    CU_CHECK(cuda->cuEventSynchronize(ev1), "mma32_sync");
-    float mma32_ms = 0.0f;
-    CU_CHECK(cuda->cuEventElapsedTime(&mma32_ms, ev0, ev1), "mma32_elapsed");
-    double total_warps = (double)comp_grid * ((double)comp_blk / 32.0);
-    double tensor_f16_f32_tflops = ((double)comp_runs * total_warps * (double)mma_iters * 65536.0)
-                                   / ((double)mma32_ms * 1e9);
+    /* 3. Tensor Cores. Leave an unbalanced tail after the alternating blocks. */
+    tensor_probe probe = {stream, ev0, ev1, d_sink, comp_grid, comp_blk,
+                          sm_count >= 100 ? 16385u : 4097u, soak_ms};
+    double f32 = measure_tensor(&probe, fn_mma32, 65536, fn_i8 != NULL);
+    double f16 = measure_tensor(&probe, fn_mma16, 65536, fn_i8 != NULL);
+    double i8 = measure_tensor(&probe, fn_i8, 131072, 1);
+    double fp8 = measure_tensor(&probe, fn_fp8, 131072, 0);
 
-    /* 4. Tensor Core FP16->FP16-acc TFLOPS (consumer 2x lane) */
-    for (int i = 0; i < 3; i++)
-        CU_CHECK(cuda->cuLaunchKernel(fn_mma16, comp_grid, 1, 1, comp_blk, 1, 1, 0, stream, mma_args, NULL), "mma16_warm");
-    CU_CHECK(cuda->cuStreamSynchronize(stream), "mma16_warm_sync");
-    CU_CHECK(cuda->cuEventRecord(ev0, stream), "mma16_ev0");
-    for (int i = 0; i < comp_runs; i++)
-        CU_CHECK(cuda->cuLaunchKernel(fn_mma16, comp_grid, 1, 1, comp_blk, 1, 1, 0, stream, mma_args, NULL), "mma16_run");
-    CU_CHECK(cuda->cuEventRecord(ev1, stream), "mma16_ev1");
-    CU_CHECK(cuda->cuEventSynchronize(ev1), "mma16_sync");
-    float mma16_ms = 0.0f;
-    CU_CHECK(cuda->cuEventElapsedTime(&mma16_ms, ev0, ev1), "mma16_elapsed");
-    double tensor_f16_f16_tflops = ((double)comp_runs * total_warps * (double)mma_iters * 65536.0)
-                                   / ((double)mma16_ms * 1e9);
-
-    /* 4b. Optional Tensor Core FP8 E4M3->FP32-acc TFLOPS (SM89/SM90/SM100/SM120) */
-    CUfunction fn_mma_fp8 = NULL;
-    int has_fp8 = 0;
-    double tensor_fp8_f32_tflops = 0.0;
-    if (cuda->cuModuleGetFunction(&fn_mma_fp8, mod, "probe_mma_fp8_f32") == CUDA_SUCCESS) {
-        has_fp8 = 1;
-        for (int i = 0; i < 3; i++)
-            CU_CHECK(cuda->cuLaunchKernel(fn_mma_fp8, comp_grid, 1, 1, comp_blk, 1, 1, 0, stream, mma_args, NULL), "mmafp8_warm");
-        CU_CHECK(cuda->cuStreamSynchronize(stream), "mmafp8_warm_sync");
-        CU_CHECK(cuda->cuEventRecord(ev0, stream), "mmafp8_ev0");
-        for (int i = 0; i < comp_runs; i++)
-            CU_CHECK(cuda->cuLaunchKernel(fn_mma_fp8, comp_grid, 1, 1, comp_blk, 1, 1, 0, stream, mma_args, NULL), "mmafp8_run");
-        CU_CHECK(cuda->cuEventRecord(ev1, stream), "mmafp8_ev1");
-        CU_CHECK(cuda->cuEventSynchronize(ev1), "mmafp8_sync");
-        float mmafp8_ms = 0.0f;
-        CU_CHECK(cuda->cuEventElapsedTime(&mmafp8_ms, ev0, ev1), "mmafp8_elapsed");
-        tensor_fp8_f32_tflops = ((double)comp_runs * total_warps * (double)mma_iters * 131072.0)
-                                / ((double)mmafp8_ms * 1e9);
-    }
-
-    /* 5. Direct launch vs CUDA Graph launch latency */
+    /* 4. Direct launch vs CUDA Graph launch latency */
     int lat_n = 500;
     for (int i = 0; i < 50; i++)
         CU_CHECK(cuda->cuLaunchKernel(fn_empty, 1, 1, 1, 32, 1, 1, 0, stream, NULL, NULL), "empty_warm");
@@ -358,8 +401,7 @@ static int cmd_probe(int dev_idx, const char *probes_cubin) {
         CU_CHECK(cuda->cuLaunchKernel(fn_empty, 1, 1, 1, 32, 1, 1, 0, stream, NULL, NULL), "empty_run");
     CU_CHECK(cuda->cuEventRecord(ev1, stream), "empty_ev1");
     CU_CHECK(cuda->cuEventSynchronize(ev1), "empty_sync");
-    float direct_ms = 0.0f;
-    CU_CHECK(cuda->cuEventElapsedTime(&direct_ms, ev0, ev1), "empty_elapsed");
+    float direct_ms = elapsed_ms(ev0, ev1, "empty_elapsed");
     double launch_direct_us = ((double)direct_ms * 1000.0) / (double)lat_n;
 
     CUgraph graph;
@@ -375,40 +417,39 @@ static int cmd_probe(int dev_idx, const char *probes_cubin) {
     CU_CHECK(cuda->cuGraphLaunch(gexec, stream), "graph_run");
     CU_CHECK(cuda->cuEventRecord(ev1, stream), "graph_ev1");
     CU_CHECK(cuda->cuEventSynchronize(ev1), "graph_sync");
-    float graph_ms = 0.0f;
-    CU_CHECK(cuda->cuEventElapsedTime(&graph_ms, ev0, ev1), "graph_elapsed");
+    float graph_ms = elapsed_ms(ev0, ev1, "graph_elapsed");
     double launch_graph_us = ((double)graph_ms * 1000.0) / (double)lat_n;
 
-    cuda->cuGraphExecDestroy(gexec);
-    cuda->cuGraphDestroy(graph);
-    cuda->cuMemFree(d_src);
-    cuda->cuMemFree(d_dst);
-    cuda->cuMemFree(d_sink);
-    cuda->cuEventDestroy(ev0);
-    cuda->cuEventDestroy(ev1);
-    cuda->cuStreamDestroy(stream);
-    cuda->cuModuleUnload(mod);
-    cuda->cuCtxDestroy(ctx);
+    CU_CHECK(cuda->cuGraphExecDestroy(gexec), "cuGraphExecDestroy");
+    CU_CHECK(cuda->cuGraphDestroy(graph), "cuGraphDestroy");
+    CU_CHECK(cuda->cuMemFree(d_src), "cuMemFree");
+    CU_CHECK(cuda->cuMemFree(d_dst), "cuMemFree");
+    CU_CHECK(cuda->cuMemFree(d_sink), "cuMemFree");
+    CU_CHECK(cuda->cuEventDestroy(ev0), "cuEventDestroy");
+    CU_CHECK(cuda->cuEventDestroy(ev1), "cuEventDestroy");
+    CU_CHECK(cuda->cuStreamDestroy(stream), "cuStreamDestroy");
+    CU_CHECK(cuda->cuModuleUnload(mod), "cuModuleUnload");
+    CU_CHECK(cuda->cuCtxDestroy(ctx), "cuCtxDestroy");
 
-    char fp8_buf[64];
-    if (has_fp8) snprintf(fp8_buf, sizeof(fp8_buf), "%.2f", tensor_fp8_f32_tflops);
-    else snprintf(fp8_buf, sizeof(fp8_buf), "null");
-
-    printf("{\"ok\":true,\"device\":%d,\"name\":\"%s\",\"uuid\":\"%s\","
-           "\"compute_capability\":\"%d.%d\",\"sm_count\":%d,"
+    printf("{\"ok\":true,\"device\":%d,\"soak_ms\":%u,\"name\":", dev_idx, soak_ms);
+    json_string(name);
+    printf(",\"uuid\":\"%s\",\"compute_capability\":\"%d.%d\",\"sm_count\":%d,"
            "\"max_threads_per_sm\":%d,\"max_warps_per_sm\":%d,"
            "\"max_blocks_per_sm\":%d,\"max_regs_per_sm\":%d,"
            "\"max_smem_per_block\":%d,\"max_smem_per_block_optin\":%d,"
            "\"l2_bytes\":%d,\"stream_buf_bytes\":%llu,\"total_mem_bytes\":%zu,"
            "\"measured\":{\"dram_bw_gb_s\":%.2f,\"simt_f32_tflops\":%.2f,"
-           "\"tensor_f16_f32_tflops\":%.2f,\"tensor_f16_f16_tflops\":%.2f,"
-           "\"tensor_fp8_f32_tflops\":%s,"
-           "\"launch_direct_us\":%.3f,\"launch_graph_us\":%.3f}}\n",
-           dev_idx, name, uuid_hex, cc_maj, cc_min, sm_count,
+           "\"launch_direct_us\":%.3f,\"launch_graph_us\":%.3f",
+           uuid_hex, cc_maj, cc_min, sm_count,
            max_threads_sm, max_threads_sm / 32, max_blks_sm, max_regs_sm,
            max_smem_blk, max_smem_optin, l2_bytes, (unsigned long long)stream_bytes, total_mem,
-           dram_bw_gbs, simt_f32_tflops, tensor_f16_f32_tflops, tensor_f16_f16_tflops,
-           fp8_buf, launch_direct_us, launch_graph_us);
+           dram_bw_gbs, simt_f32_tflops, launch_direct_us, launch_graph_us);
+    print_rate("tensor_f16_f32_tflops", f32);
+    print_rate("tensor_f16_f16_tflops", f16);
+    print_rate("tensor_i8_i32_tops", i8);
+    print_rate("tensor_fp8_f32_tflops", fp8);
+    print_rate("fp32_to_fp16_ratio", f16 > 0 ? f32 / f16 : 0);
+    puts("}}");
     return 0;
 }
 
@@ -445,14 +486,14 @@ typedef struct {
     uint8_t guard[2][CANARY_BYTES];
     uint8_t *fixture, *reference[2];
     uint64_t hash, poison[2];
-    CUdeviceptr pristine, shadow;  /* hot window only: device copies of the fixture / of one sampled output */
+    CUdeviceptr pristine, shadow;  /* hot fixture or FP64 fills, and one sampled output */
 } storage;
 
 typedef struct {
     CUmodule module;
     CUfunction fn;
     uint32_t grid[3], block[3], smem;
-    int registers, static_bytes, local_bytes, resident;
+    aasm_launch_info info;
     const char *entry;
 } legacy_kernel;
 
@@ -472,7 +513,8 @@ typedef struct {
     aasm_plan_v1 *plan;
     aasm_binding_v1 *binding;
     storage *mem;
-    uint32_t nbuf;
+    uint32_t nbuf, nlaunch;
+    aasm_launch_info *launches;
     uint8_t *readback;
     int out_dir;
     const char *legacy_out;
@@ -586,6 +628,21 @@ static void reset_storage(job *j) {
 
 static int passed(const job *j) { return j->guards_ok && j->inputs_ok && j->deterministic; }
 
+/* Keep both sides of the first mismatch, including a sampled hot output. */
+static void check_reference(job *j, storage *m) {
+    size_t n = m->desc.bytes;
+    const uint8_t *reference = m->reference[j->variant];
+    if (!memcmp(reference, j->readback, n)) return;
+    if (j->deterministic && j->out_dir >= 0) {
+        char name[96];
+        snprintf(name, sizeof(name), "%s.drift_a.bin", m->desc.name);
+        dump_file(j->out_dir, name, reference, n);
+        snprintf(name, sizeof(name), "%s.drift_b.bin", m->desc.name);
+        dump_file(j->out_dir, name, j->readback, n);
+    }
+    j->deterministic = 0;
+}
+
 static void check_storage(job *j, int check_outputs, int dump, uint32_t trial) {
     uint8_t guard[CANARY_BYTES];
     for (uint32_t i = 0; i < j->nbuf; i++) {
@@ -607,16 +664,7 @@ static void check_storage(job *j, int check_outputs, int dump, uint32_t trial) {
             m->reference[j->variant] = allocate(n, 1);
             memcpy(m->reference[j->variant], j->readback, n);
             m->hash = hash;
-        } else if (memcmp(m->reference[j->variant], j->readback, n)) {
-            if (j->deterministic && j->out_dir >= 0) {  /* first mismatch: let the referee measure the drift */
-                char name[96];
-                snprintf(name, sizeof(name), "%s.drift_a.bin", m->desc.name);
-                dump_file(j->out_dir, name, m->reference[j->variant], n);
-                snprintf(name, sizeof(name), "%s.drift_b.bin", m->desc.name);
-                dump_file(j->out_dir, name, j->readback, n);
-            }
-            j->deterministic = 0;
-        }
+        } else check_reference(j, m);
         if (dump && j->out_dir >= 0) {
             char name[96];
             snprintf(name, sizeof(name), "%s.%u.bin", m->desc.name, trial);
@@ -682,21 +730,113 @@ static void enqueue(job *j) {
     }
 }
 
+/* Only the standalone runner owns the stream and context. Keep enough state
+ * to roll back on errors as well as before normal buffer destruction. */
+static struct {
+    const char *name;
+    uint32_t index;
+    size_t offset, bytes, budget, actual, prior_limit;
+    CUstream stream;
+    aasm_attr prior_attr, attr;
+    int limit_changed, stream_changed;
+} l2;
+
+static CUresult restore_l2(void) {
+    CUresult stream_rc = CUDA_SUCCESS, reset_rc = CUDA_SUCCESS, limit_rc = CUDA_SUCCESS;
+    if (l2.stream_changed) {
+        stream_rc = cuda->cuStreamSetAttribute(l2.stream, CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW, &l2.prior_attr);
+        l2.stream_changed = stream_rc != CUDA_SUCCESS;
+    }
+    if (l2.limit_changed) {
+        reset_rc = cuda->cuCtxResetPersistingL2Cache();
+        limit_rc = cuda->cuCtxSetLimit(CU_LIMIT_PERSISTING_L2_CACHE_SIZE, l2.prior_limit);
+        l2.limit_changed = limit_rc != CUDA_SUCCESS;
+    }
+    return stream_rc ? stream_rc : reset_rc ? reset_rc : limit_rc;
+}
+
+static void rollback_l2(void) {
+    if (l2.limit_changed || l2.stream_changed) {
+        (void)cuda->cuStreamSynchronize(l2.stream);
+        (void)restore_l2();
+    }
+}
+
+static void enable_l2(job *j) {
+    if (!cuda->cuCtxGetLimit || !cuda->cuCtxSetLimit || !cuda->cuCtxResetPersistingL2Cache ||
+        !cuda->cuStreamGetAttribute || !cuda->cuStreamSetAttribute ||
+        (j->cfg.graph && (!cuda->cuGraphGetNodes || !cuda->cuGraphNodeGetType ||
+                          !cuda->cuGraphKernelNodeSetAttribute)))
+        die("persist_l2", NULL, "driver lacks requested L2 access policy support");
+    int capacity, max_window, cache;
+    CU_CHECK(cuda->cuDeviceGetAttribute(&capacity, CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE,
+                                         j->dev), "persist_capacity");
+    CU_CHECK(cuda->cuDeviceGetAttribute(&max_window, CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE,
+                                         j->dev), "persist_window");
+    CU_CHECK(cuda->cuDeviceGetAttribute(&cache, CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE, j->dev), "persist_cache");
+    if (capacity <= 0 || cache <= 0 || max_window <= 0 || l2.bytes > (size_t)max_window)
+        die("persist_l2", NULL, "unavailable cache or unsupported window length");
+    size_t request = l2.budget < l2.bytes ? l2.budget : l2.bytes;
+    if (request > (size_t)capacity) request = (size_t)capacity;
+    if (request > (size_t)cache) request = (size_t)cache;
+    l2.stream = j->stream;
+    CU_CHECK(cuda->cuCtxGetLimit(&l2.prior_limit, CU_LIMIT_PERSISTING_L2_CACHE_SIZE), "persist_get_limit");
+    CU_CHECK(cuda->cuStreamGetAttribute(l2.stream, CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW,
+                                        &l2.prior_attr), "persist_get_stream");
+    if (atexit(rollback_l2)) die("persist_l2", NULL, "could not register L2 cleanup");
+    CU_CHECK(cuda->cuCtxSetLimit(CU_LIMIT_PERSISTING_L2_CACHE_SIZE, request), "persist_set_limit");
+    l2.limit_changed = 1;
+    CU_CHECK(cuda->cuCtxGetLimit(&l2.actual, CU_LIMIT_PERSISTING_L2_CACHE_SIZE), "persist_actual");
+    if (!l2.actual) die("persist_l2", NULL, "driver granted no persistent L2");
+    l2.attr.accessPolicyWindow = (aasm_window){
+        .base_ptr = (void *)(uintptr_t)(j->mem[l2.index].ptr + l2.offset),
+        .num_bytes = l2.bytes,
+        .hitRatio = l2.actual >= l2.bytes ? 1.0f : (float)l2.actual / (float)l2.bytes,
+        .hitProp = CU_ACCESS_PROPERTY_PERSISTING, .missProp = CU_ACCESS_PROPERTY_NORMAL
+    };
+    CU_CHECK(cuda->cuStreamSetAttribute(l2.stream, CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW,
+                                        &l2.attr), "persist_set_stream");
+    l2.stream_changed = 1;
+}
+
+static void graph_l2(CUgraph graph) {
+    size_t count = 0;
+    CU_CHECK(cuda->cuGraphGetNodes(graph, NULL, &count), "persist_node_count");
+    CUgraphNode *nodes = allocate(count, sizeof(*nodes));
+    CU_CHECK(cuda->cuGraphGetNodes(graph, nodes, &count), "persist_nodes");
+    size_t kernels = 0;
+    for (size_t i = 0; i < count; i++) {
+        int type;
+        CU_CHECK(cuda->cuGraphNodeGetType(nodes[i], &type), "persist_node_type");
+        if (type != CU_GRAPH_NODE_TYPE_KERNEL) continue;
+        CU_CHECK(cuda->cuGraphKernelNodeSetAttribute(nodes[i], CU_LAUNCH_ATTRIBUTE_ACCESS_POLICY_WINDOW,
+                                                     &l2.attr), "persist_set_node");
+        kernels++;
+    }
+    free(nodes);
+    if (!kernels) die("persist_l2", NULL, "no captured kernels");
+}
+
 static void capture(job *j) {
     CU_CHECK(cuda->cuStreamBeginCapture(j->stream, CU_STREAM_CAPTURE_MODE_GLOBAL), "capture_begin");
     enqueue(j);
     CU_CHECK(cuda->cuStreamEndCapture(j->stream, &j->graph), "capture_end");
+    if (l2.name) graph_l2(j->graph);
     CU_CHECK(cuda->cuGraphInstantiateWithFlags(&j->replay, j->graph, 0), "graph_instantiate");
 }
 
-static double trial_run(job *j, int timed, int check, uint32_t trial) {
-    reset_storage(j);
+static void displace_cache(job *j) {
     if (j->cfg.displaced) {
         j->seed++;
         void *args[] = {&j->flush_ptr, &j->flush_vectors, &j->seed};
         CU_CHECK(cuda->cuLaunchKernel(j->flush_fn, j->flush_grid, 1, 1, 256, 1, 1, 0, j->stream,
                                       args, NULL), "cache_displace");
     }
+}
+
+static double trial_run(job *j, int timed, int check, uint32_t trial) {
+    reset_storage(j);
+    displace_cache(j);
     if (timed) CU_CHECK(cuda->cuEventRecord(j->start, j->stream), "record_start");
     if (j->replay) CU_CHECK(cuda->cuGraphLaunch(j->replay, j->stream), "graph_launch");
     else enqueue(j);
@@ -704,8 +844,7 @@ static double trial_run(job *j, int timed, int check, uint32_t trial) {
     if (timed) {
         CU_CHECK(cuda->cuEventRecord(j->end, j->stream), "record_end");
         CU_CHECK(cuda->cuEventSynchronize(j->end), "wait_end");
-        CU_CHECK(cuda->cuEventElapsedTime(&ms, j->start, j->end), "elapsed");
-        if (!isfinite(ms) || ms <= 0) die("timing", NULL, "invalid elapsed time");
+        ms = elapsed_ms(j->start, j->end, "elapsed");
     } else {
         CU_CHECK(cuda->cuStreamSynchronize(j->stream), "wait_kernel");
     }
@@ -714,9 +853,8 @@ static double trial_run(job *j, int timed, int check, uint32_t trial) {
 }
 
 /* ---- hot window -----------------------------------------------------------------------
- * The cold trials above leave the card idle while the host restores and checks buffers, so it
- * never reaches its power cap. Here the GPU is never idle: launches are queued HOT_RING deep and
- * the untimed work between them (the scrub) also runs on the GPU. */
+ * Queue HOT_RING calls ahead. Restores and cache displacement run on the same
+ * stream outside the timed events. Duty and telemetry indicate saturation. */
 #define HOT_RING 8
 #define HOT_MAX_CALLS (1u << 20)
 
@@ -729,11 +867,15 @@ typedef struct {
 
 static double unix_s(void) {
     struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
+    if (clock_gettime(CLOCK_REALTIME, &ts)) die("clock", NULL, strerror(errno));
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
 static int double_cmp(const void *x, const void *y);
+
+static double sorted_median(const double *x, uint32_t n) {
+    return (x[(n - 1) / 2] + x[n / 2]) / 2;
+}
 
 /* Leaves no writable byte of the previous call behind: outputs and scratch get the other poison,
  * inout and state get their fixture back. */
@@ -742,15 +884,26 @@ static void scrub(job *j) {
         storage *m = j->mem + i;
         size_t n = m->desc.bytes;
         if (readonly(m) || !n) continue;
-        if (m->fixture) CU_CHECK(cuda->cuMemcpyDtoDAsync(m->ptr, m->pristine, n, j->stream), "hot_restore");
-        else if (n >= 4) CU_CHECK(cuda->cuMemsetD32Async(m->ptr, (uint32_t)m->poison[j->resets & 1], n / 4, j->stream), "hot_poison");
+        unsigned pass = j->resets & 1;
+        if (m->pristine) {
+            size_t offset = m->fixture ? 0 : pass * n;
+            CU_CHECK(cuda->cuMemcpyDtoDAsync(m->ptr, m->pristine + offset, n, j->stream), "hot_restore");
+        } else {
+            uint32_t word = (uint32_t)m->poison[pass];
+            if (n >= 4) CU_CHECK(cuda->cuMemsetD32Async(m->ptr, word, n / 4, j->stream), "hot_poison");
+            for (size_t k = 0; k < n % 4; k++)
+                CU_CHECK(cuda->cuMemsetD8Async(m->ptr + n - n % 4 + k, (uint8_t)(word >> (8*k)),
+                                               1, j->stream), "hot_poison_tail");
+        }
     }
     j->resets++;
 }
 
 static void hot_run(job *j, hot_result *r) {
+    if (!cuda->cuMemcpyDtoDAsync || !cuda->cuMemsetD32Async || !cuda->cuMemsetD8Async)
+        die("hot", NULL, "missing asynchronous copy or fill support");
     CUevent ev[HOT_RING][2];
-    uint32_t head = 0, tail = 0, sampled = 0, draw;
+    uint32_t head = 0, tail = 0, first_timed = UINT32_MAX, draw;
     double *soak = allocate(HOT_MAX_CALLS, sizeof(double)), start, window = 0;
     r->ms = allocate(HOT_MAX_CALLS, sizeof(double));
     random_bytes(&draw, sizeof(draw));
@@ -761,9 +914,19 @@ static void hot_run(job *j, hot_result *r) {
         storage *m = j->mem + i;
         if (readonly(m) || m->desc.role == BUF_SCRATCH || !m->desc.bytes) continue;
         CU_CHECK(cuda->cuMemAlloc(&m->shadow, m->desc.bytes), "hot_shadow");
-        if (!m->fixture) continue;
-        CU_CHECK(cuda->cuMemAlloc(&m->pristine, m->desc.bytes), "hot_pristine");
-        CU_CHECK(cuda->cuMemcpyHtoD(m->pristine, m->fixture, m->desc.bytes), "hot_pristine_fill");
+        size_t n = m->desc.bytes;
+        if (m->fixture) {
+            CU_CHECK(cuda->cuMemAlloc(&m->pristine, n), "hot_pristine");
+            CU_CHECK(cuda->cuMemcpyHtoD(m->pristine, m->fixture, n), "hot_pristine_fill");
+        } else if (m->desc.dtype == DT_F64) {
+            /* A repeating 32-bit fill cannot reproduce either 64-bit NaN. */
+            if (n > SIZE_MAX / 2) die("hot", NULL, "poison allocation overflow");
+            CU_CHECK(cuda->cuMemAlloc(&m->pristine, 2*n), "hot_poison_f64");
+            for (unsigned pass = 0; pass < 2; pass++) {
+                for (size_t k = 0; k < n; k += 8) memcpy(j->readback + k, &m->poison[pass], 8);
+                CU_CHECK(cuda->cuMemcpyHtoD(m->pristine + pass*n, j->readback, n), "hot_poison_f64_fill");
+            }
+        }
     }
     reset_storage(j);
     start = now_ms();
@@ -771,31 +934,34 @@ static void hot_run(job *j, hot_result *r) {
         while (running && head - tail < HOT_RING) {
             CUevent *e = ev[head % HOT_RING];
             scrub(j);
+            displace_cache(j);
             CU_CHECK(cuda->cuEventRecord(e[0], j->stream), "hot_start");
             if (j->replay) CU_CHECK(cuda->cuGraphLaunch(j->replay, j->stream), "hot_graph");
             else enqueue(j);
             CU_CHECK(cuda->cuEventRecord(e[1], j->stream), "hot_end");
-            if (window > 0 && !sampled && r->calls >= draw) {
+            if (head >= first_timed && head - first_timed == draw) {
                 for (uint32_t i = 0; i < j->nbuf; i++)
                     if (j->mem[i].shadow)
                         CU_CHECK(cuda->cuMemcpyDtoDAsync(j->mem[i].shadow, j->mem[i].ptr, j->mem[i].desc.bytes, j->stream), "hot_shadow_copy");
-                sampled = 1;
             }
             head++;
         }
-        float ms = 0;
         CUevent *e = ev[tail++ % HOT_RING];
         CU_CHECK(cuda->cuEventSynchronize(e[1]), "hot_wait");
-        CU_CHECK(cuda->cuEventElapsedTime(&ms, e[0], e[1]), "hot_elapsed");
-        if (!isfinite(ms) || ms <= 0) die("timing", NULL, "invalid hot elapsed time");
+        float ms = elapsed_ms(e[0], e[1], "hot_elapsed");
         double now = now_ms();
         if (!running) continue;              /* draining: the queue is no longer full, so do not count these */
-        if (window <= 0) {
-            if (r->soak_calls < HOT_MAX_CALLS) soak[r->soak_calls++] = ms;
-            if (now - start >= j->cfg.soak_ms || r->soak_calls == HOT_MAX_CALLS) { window = now; r->begin_unix = unix_s(); }
+        if (tail <= first_timed) {
+            if (r->soak_calls == HOT_MAX_CALLS) die("hot", NULL, "soak exceeds call budget");
+            soak[r->soak_calls++] = ms;
+            /* Calls already queued were submitted during soak. Mark the
+             * boundary by submission index, then time it at completion. */
+            if (first_timed == UINT32_MAX && now - start >= j->cfg.soak_ms) first_timed = head;
+            if (tail == first_timed) { window = now; r->begin_unix = unix_s(); }
         } else {
+            if (r->calls == HOT_MAX_CALLS) die("hot", NULL, "window exceeds call budget");
             r->ms[r->calls++] = ms;
-            if ((now - window >= j->cfg.window_ms && sampled && r->calls >= 16) || r->calls == HOT_MAX_CALLS) {
+            if (now - window >= j->cfg.window_ms && r->calls >= 16) {
                 r->wall_ms = now - window;
                 r->end_unix = unix_s();
                 running = 0;
@@ -808,13 +974,11 @@ static void hot_run(job *j, hot_result *r) {
         storage *m = j->mem + i;
         if (!m->shadow) continue;
         CU_CHECK(cuda->cuMemcpyDtoH(j->readback, m->shadow, m->desc.bytes), "hot_shadow_read");
-        if (memcmp(m->reference[j->variant], j->readback, m->desc.bytes)) j->deterministic = 0;
-        CU_CHECK(cuda->cuMemFree(m->shadow), "hot_free_shadow");
-        if (m->pristine) CU_CHECK(cuda->cuMemFree(m->pristine), "hot_free_pristine");
+        check_reference(j, m);
     }
     uint32_t q = r->soak_calls / 4 ? r->soak_calls / 4 : 1;
     qsort(soak + r->soak_calls - q, q, sizeof(double), double_cmp);
-    r->soak_ms = soak[r->soak_calls - q + q / 2];
+    r->soak_ms = sorted_median(soak + r->soak_calls - q, q);
     free(soak);
     for (uint32_t i = 0; i < HOT_RING; i++)
         for (int k = 0; k < 2; k++) CU_CHECK(cuda->cuEventDestroy(ev[i][k]), "hot_event_destroy");
@@ -826,18 +990,19 @@ static void print_hot(hot_result *r) {
     for (uint32_t i = 0; i < n; i++) busy += r->ms[i];
     qsort(r->ms, h, sizeof(double), double_cmp);
     qsort(r->ms + h, n - h, sizeof(double), double_cmp);
-    half[0] = r->ms[h / 2];
-    half[1] = r->ms[h + (n - h) / 2];
+    half[0] = sorted_median(r->ms, h);
+    half[1] = sorted_median(r->ms + h, n - h);
     qsort(r->ms, n, sizeof(double), double_cmp);
     printf(",\"hot\":{\"calls\":%u,\"median_ms\":%.9g,\"p10_ms\":%.9g,\"p90_ms\":%.9g,\"half_median_ms\":[%.9g,%.9g],"
            "\"soak_calls\":%u,\"soak_tail_ms\":%.9g,\"window_ms\":%.6f,\"duty\":%.6f,\"begin_unix\":%.6f,\"end_unix\":%.6f}",
-           n, (r->ms[n / 2] + r->ms[(n - 1) / 2]) / 2, r->ms[n / 10], r->ms[n - 1 - n / 10], half[0], half[1],
+           n, sorted_median(r->ms, n), r->ms[n / 10], r->ms[n - 1 - n / 10], half[0], half[1],
            r->soak_calls, r->soak_ms, r->wall_ms, busy / r->wall_ms, r->begin_unix, r->end_unix);
 }
 
 static void finish_job(job *j) {
     if (j->replay) CU_CHECK(cuda->cuGraphExecDestroy(j->replay), "destroy_replay");
     if (j->graph) CU_CHECK(cuda->cuGraphDestroy(j->graph), "destroy_graph");
+    if (l2.name) CU_CHECK(restore_l2(), "persist_restore");
     aasm_binding_destroy_v1(j->binding);
     aasm_plan_destroy_v1(j->plan);
     for (int i = 0; i < 2; i++)
@@ -846,6 +1011,8 @@ static void finish_job(job *j) {
     if (j->flush_module) CU_CHECK(cuda->cuModuleUnload(j->flush_module), "unload_flush");
     for (uint32_t i = 0; i < j->nbuf; i++) {
         storage *m = j->mem + i;
+        if (m->shadow) CU_CHECK(cuda->cuMemFree(m->shadow), "hot_free_shadow");
+        if (m->pristine) CU_CHECK(cuda->cuMemFree(m->pristine), "hot_free_pristine");
         CU_CHECK(cuda->cuMemFree(m->raw), "free_buffer");
         free(m->fixture);
         free(m->reference[0]);
@@ -936,13 +1103,35 @@ static int execute(job *j) {
     printf("},\"checked_trials\":[");
     for (uint32_t i = 0; i < j->nchecked; i++) printf("%s%u", i ? "," : "", j->checked[i]);
     putchar(']');
+    if (l2.name) {
+        printf(",\"persist_l2\":{\"buffer\":\"%s\",\"offset\":%zu,\"bytes\":%zu,\"budget\":%zu,"
+               "\"actual_bytes\":%zu,\"hit_ratio\":%.9g}", l2.name, l2.offset, l2.bytes, l2.budget,
+               l2.actual, l2.attr.accessPolicyWindow.hitRatio);
+    }
+    if (j->launches) {
+        fputs(",\"launches\":[", stdout);
+        for (uint32_t i = 0; i < j->nlaunch; i++) {
+            const aasm_launch_info *l = j->launches + i;
+            printf("%s{\"entry\":\"%s\",\"block_threads\":%d,\"registers\":%d,\"static_bytes\":%d,"
+                   "\"dynamic_bytes\":%u,\"local_bytes\":%d,\"active_blocks_per_sm\":",
+                   i ? "," : "", l->entry, l->block_threads, l->registers, l->static_bytes,
+                   l->dynamic_bytes, l->local_bytes);
+            if (l->active_blocks_per_sm) printf("%d", l->active_blocks_per_sm);
+            else fputs("null", stdout);
+            putchar('}');
+        }
+        putchar(']');
+        free(j->launches);
+    }
     if (j->legacy_out) {
-        legacy_kernel *k = j->kernels;
+        const aasm_launch_info *l = &j->kernels[0].info;
         fputs(",\"entry\":", stdout);
-        json_string(k->entry);
+        json_string(j->kernels[0].entry);
         printf(",\"regs_per_thread\":%d,\"static_smem_bytes\":%d,\"local_bytes\":%d,"
-               "\"active_blocks_per_sm\":%d,\"out_hash\":\"%016llx\"",
-               k->registers, k->static_bytes, k->local_bytes, k->resident, (unsigned long long)j->mem[0].hash);
+               "\"active_blocks_per_sm\":", l->registers, l->static_bytes, l->local_bytes);
+        if (l->active_blocks_per_sm) printf("%d", l->active_blocks_per_sm);
+        else fputs("null", stdout);
+        printf(",\"out_hash\":\"%016llx\"", (unsigned long long)j->mem[0].hash);
         print_samples("samples_ms", j->times, measured);
     }
     print_samples("trial_ms", j->times, measured);
@@ -964,14 +1153,51 @@ static int open_dir(const char *path) {
     return fd;
 }
 
+static uint64_t integer(const char *s, uint64_t min, uint64_t max, int base) {
+    char *end;
+    errno = 0;
+    unsigned long long value = strtoull(s, &end, base);
+    if (errno || *s < '0' || *s > '9' || *end || value < min || value > max)
+        die("cli", NULL, "invalid integer");
+    return value;
+}
+
+static void parse_l2(char *opt, const aasm_spec *s) {
+    if (s->run.displaced) die("cli", NULL, "--persist-l2 conflicts with displaced cache");
+    char *parts[4] = {opt};
+    for (int i = 1; i < 4; i++) {
+        char *comma = strchr(parts[i-1], ',');
+        if (!comma) die("cli", NULL, "expected --persist-l2 buffer,offset,bytes,budget");
+        *comma = 0;
+        parts[i] = comma + 1;
+    }
+    l2.name = parts[0];
+    l2.offset = integer(parts[1], 0, SIZE_MAX, 10);
+    l2.bytes = integer(parts[2], 1, SIZE_MAX, 10);
+    l2.budget = integer(parts[3], 1, SIZE_MAX, 10);
+    for (uint32_t i = 0; i < s->buffer_count; i++) {
+        const aasm_buffer *b = &s->buffers[i];
+        if (strcmp(b->name, l2.name)) continue;
+        if ((b->role != BUF_IN && b->role != BUF_WEIGHT) ||
+            l2.offset >= b->bytes || l2.bytes > b->bytes - l2.offset)
+            die("cli", NULL, "--persist-l2 requires a bounded read-only span");
+        l2.index = i;
+        return;
+    }
+    die("cli", NULL, "unknown --persist-l2 buffer");
+}
+
 static int cmd_exec(int argc, char **argv) {
     const char *images_dir = NULL, *fixtures_dir = NULL, *out_dir = NULL;
-    if (argc != 9) die("cli", NULL, "exec SPEC --images-dir DIR --fixtures-dir DIR --out-dir DIR");
+    char *persist = NULL;
+    if (argc != 9 && argc != 11)
+        die("cli", NULL, "exec SPEC --images-dir DIR --fixtures-dir DIR --out-dir DIR [--persist-l2 buffer,offset,bytes,budget]");
     for (int i = 3; i < argc; i += 2) {
-        if (!strcmp(argv[i], "--images-dir")) images_dir = argv[i + 1];
-        else if (!strcmp(argv[i], "--fixtures-dir")) fixtures_dir = argv[i + 1];
-        else if (!strcmp(argv[i], "--out-dir")) out_dir = argv[i + 1];
-        else die("cli", NULL, "unknown exec option");
+        if (!images_dir && !strcmp(argv[i], "--images-dir")) images_dir = argv[i + 1];
+        else if (!fixtures_dir && !strcmp(argv[i], "--fixtures-dir")) fixtures_dir = argv[i + 1];
+        else if (!out_dir && !strcmp(argv[i], "--out-dir")) out_dir = argv[i + 1];
+        else if (!persist && !strcmp(argv[i], "--persist-l2")) persist = argv[i + 1];
+        else die("cli", NULL, "unknown or duplicate exec option");
     }
     if (!images_dir || !fixtures_dir || !out_dir) die("cli", NULL, "missing exec directory");
     size_t n;
@@ -980,6 +1206,7 @@ static int cmd_exec(int argc, char **argv) {
     engine_check(aasm_parse_spec(data, n, 1, &s), "spec");
     free(data);
 
+    if (persist) parse_l2(persist, s);
     int imdir = open_dir(images_dir), fxdir = open_dir(fixtures_dir);
     aasm_image_v1 *images = allocate(s->image_count, sizeof(*images));
     char name[96];
@@ -1009,6 +1236,9 @@ static int cmd_exec(int argc, char **argv) {
     engine_check(aasm_create_parsed(s, images, s->image_count, &j.plan), "plan");
     for (uint32_t i = 0; i < s->image_count; i++) free((void *)images[i].data);
     free(images);
+    j.nlaunch = s->launch_count;
+    j.launches = allocate(j.nlaunch, sizeof(*j.launches));
+    aasm_copy_launch_info(s, j.launches);
     allocate_storage(&j);
     aasm_span_v1 *spans = allocate(j.nbuf, sizeof(*spans));
     for (uint32_t i = 0; i < j.nbuf; i++)
@@ -1016,16 +1246,8 @@ static int cmd_exec(int argc, char **argv) {
     engine_check(aasm_bind_v1(j.plan, spans, j.nbuf, &j.binding), "bind");
     free(spans);
     prepare_job(&j, NULL);
+    if (persist) enable_l2(&j);
     return execute(&j);
-}
-
-static uint64_t integer(const char *s, uint64_t min, uint64_t max, int base) {
-    char *end;
-    errno = 0;
-    unsigned long long value = strtoull(s, &end, base);
-    if (errno || *s < '0' || *s > '9' || *end || value < min || value > max)
-        die("cli", NULL, "invalid integer");
-    return value;
 }
 
 static uint32_t dimension(const char *s) { return (uint32_t)integer(s, 1, INT_MAX, 10); }
@@ -1084,7 +1306,7 @@ static void legacy_args(job *j, size_t bytes, int argc, char **argv, int start) 
     allocate_storage(j);
 }
 
-static void legacy_load(legacy_kernel *k, const char *path, const char *entry, unsigned smem) {
+static void legacy_load(CUdevice device, legacy_kernel *k, const char *path, const char *entry, unsigned smem) {
     if (k->grid[1] > 65535 || k->grid[2] > 65535 || k->block[0] > 1024 ||
         k->block[1] > 1024 || k->block[2] > 64 ||
         k->block[0] * k->block[1] * k->block[2] > 1024) die("cli", NULL, "invalid grid or block");
@@ -1092,15 +1314,7 @@ static void legacy_load(legacy_kernel *k, const char *path, const char *entry, u
     k->entry = entry;
     k->smem = smem;
     CU_CHECK(cuda->cuModuleGetFunction(&k->fn, k->module, entry), "get_entry");
-    int limit;
-    CU_CHECK(cuda->cuFuncGetAttribute(&limit, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, k->fn), "smem_limit");
-    if ((int)smem > limit)
-        CU_CHECK(cuda->cuFuncSetAttribute(k->fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, (int)smem), "optin_smem");
-    CU_CHECK(cuda->cuFuncGetAttribute(&k->registers, CU_FUNC_ATTRIBUTE_NUM_REGS, k->fn), "registers");
-    CU_CHECK(cuda->cuFuncGetAttribute(&k->static_bytes, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, k->fn), "shared");
-    CU_CHECK(cuda->cuFuncGetAttribute(&k->local_bytes, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, k->fn), "local");
-    CU_CHECK(cuda->cuOccupancyMaxActiveBlocksPerMultiprocessor(&k->resident, k->fn,
-             (int)(k->block[0] * k->block[1] * k->block[2]), smem), "occupancy");
+    engine_check(aasm_check_launch(device, k->fn, entry, k->block, smem, 1, &k->info), "resources");
 }
 
 static int cmd_eval(int argc, char **argv) {
@@ -1121,7 +1335,7 @@ static int cmd_eval(int argc, char **argv) {
     j.cfg.trials = j.cfg.checks = dimension(argv[17]);
     size_t bytes = integer(argv[18], 0, SIZE_MAX - 2 * CANARY_BYTES - 256, 10);
     j.ctx = init_device((int)j.cfg.device, &j.dev);
-    legacy_load(k, argv[4], argv[5], (unsigned)integer(argv[13], 0, INT_MAX, 10));
+    legacy_load(j.dev, k, argv[4], argv[5], (unsigned)integer(argv[13], 0, INT_MAX, 10));
     legacy_args(&j, bytes, argc, argv, 20);
     prepare_job(&j, argv[3]);
     return execute(&j);
@@ -1141,7 +1355,7 @@ static int cmd_bench_ab(int argc, char **argv) {
         k->grid[0] = dimension(argv[offset + 2]);
         k->block[0] = dimension(argv[offset + 3]);
         k->grid[1] = k->grid[2] = k->block[1] = k->block[2] = 1;
-        legacy_load(k, argv[offset], argv[offset + 1], smem);
+        legacy_load(j.dev, k, argv[offset], argv[offset + 1], smem);
     }
     legacy_args(&j, integer(argv[16], 0, SIZE_MAX - 2 * CANARY_BYTES - 256, 10), argc, argv, 17);
     prepare_job(&j, argv[3]);
@@ -1176,7 +1390,12 @@ int main(int argc, char **argv) {
     if (argc < 2) die("cli", NULL, "usage: aasm_run <exec|probe|canary|ipc-serve|run|eval|bench-ab> ...");
     if (!strcmp(argv[1], "exec")) return cmd_exec(argc, argv);
     if (!strcmp(argv[1], "canary") && argc >= 4) return cmd_canary(atoi(argv[2]), argv[3]);
-    if (!strcmp(argv[1], "probe") && argc >= 4) return cmd_probe(atoi(argv[2]), argv[3]);
+    if (!strcmp(argv[1], "probe")) {
+        if (argc != 4 && !(argc == 6 && !strcmp(argv[4], "--soak-ms")))
+            die("cli", NULL, "probe DEVICE CUBIN [--soak-ms N]");
+        unsigned soak_ms = argc == 6 ? (unsigned)integer(argv[5], 0, 60000, 10) : 0;
+        return cmd_probe((int)integer(argv[2], 0, INT_MAX, 10), argv[3], soak_ms);
+    }
     if (!strcmp(argv[1], "ipc-serve") && argc >= 5)
         return cmd_ipc_serve(atoi(argv[2]), integer(argv[3], 1, SIZE_MAX, 10),
                              (uint32_t)integer(argv[4], 0, UINT32_MAX, 0));

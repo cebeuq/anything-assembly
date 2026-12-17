@@ -225,7 +225,7 @@ typedef struct {
 } argument;
 
 typedef struct aasm_launch {
-    char entry[65];
+    aasm_launch_info info;
     uint32_t image, grid[3], block[3], smem, count;
     int cooperative;
     argument *args;
@@ -386,7 +386,7 @@ static int parse_launch(launch *l, const node *v, const aasm_spec *s) {
     int kind = choice(str(field(v, "kind")), "normal cooperative");
     VALID(identifier(entry) && kind >= 0 &&
           number(field(v, "image"), &l->image, 0, s->image_count - 1), "invalid entry, kind or image");
-    strcpy(l->entry, entry);
+    strcpy(l->info.entry, entry);
     l->cooperative = kind;
     VALID(vector(field(v, "grid"), l->grid, 3, INT_MAX) &&
           l->grid[1] <= 65535 && l->grid[2] <= 65535 &&
@@ -421,7 +421,7 @@ static int parse_run(aasm_run_config *cfg, const node *v) {
           number(field(v, "trials"), &cfg->trials, 1, UINT32_MAX) &&
           number(field(v, "checks"), &cfg->checks, 1, cfg->trials), "invalid device, warmup, trials or checks");
     const node *soak = field(v, "soak_ms"), *window = field(v, "window_ms");
-    VALID(!soak == !window, "soak_ms and window_ms go together");
+    VALID((soak == NULL) == (window == NULL), "soak_ms and window_ms go together");
     VALID(!soak || (number(soak, &cfg->soak_ms, 0, 60000) && number(window, &cfg->window_ms, 50, 60000)),
           "invalid soak_ms or window_ms");
     VALID(mode != RUN_PUBLISH || cfg->checks == cfg->trials, "publish requires checks == trials");
@@ -635,14 +635,14 @@ static int validate_layout(aasm_plan_v1 *p, launch *l) {
     size_t n = 0, offset = 0, size = 0;
     if (cu.cuFuncGetParamCount) {
         CALL(cuFuncGetParamCount, l->fn, &n);
-        VALID(n == l->count, "%s: wrong parameter count", l->entry);
+        VALID(n == l->count, "%s: wrong parameter count", l->info.entry);
     }
     for (uint32_t i = 0; i < l->count; i++) {
         argument *a = l->args + i;
         size_t want = a->kind == TMA ? 128 : a->kind == BITS32 || a->kind == STEP ? 4 : 8;
         CUresult rc = cu.cuFuncGetParamInfo(l->fn, i, &offset, &size);
         if (rc && rc != CUDA_ERROR_INVALID_VALUE) return driver_failure(rc, "cuFuncGetParamInfo");
-        VALID(!rc && size == want, "%s: wrong layout at argument %u", l->entry, i);
+        VALID(!rc && size == want, "%s: wrong layout at argument %u", l->info.entry, i);
         if (a->kind == TMA) {
             if (!cu.cuTensorMapEncodeTiled) return fail(AASM_E_DRIVER, "missing cuTensorMapEncodeTiled");
             a->tensor->first = p->maps;
@@ -652,8 +652,82 @@ static int validate_layout(aasm_plan_v1 *p, launch *l) {
     }
     if (!cu.cuFuncGetParamCount) {
         CUresult rc = cu.cuFuncGetParamInfo(l->fn, l->count, &offset, &size);
-        VALID(rc, "%s: missing kernel parameters", l->entry);
+        VALID(rc, "%s: missing kernel parameters", l->info.entry);
         if (rc != CUDA_ERROR_INVALID_VALUE) return driver_failure(rc, "cuFuncGetParamInfo");
+    }
+    return AASM_OK;
+}
+
+/* The function attribute counts dynamic bytes only. The device limit includes
+ * static storage. Check the difference before casting the request to int. */
+static int optin_smem(CUdevice device, CUfunction fn, const char *entry, int fixed, uint32_t requested) {
+    int ordinary, optin = 0, current;
+    CALL(cuDeviceGetAttribute, &ordinary, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK, device);
+    CUresult rc = cu.cuDeviceGetAttribute(&optin, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, device);
+    if (rc && rc != CUDA_ERROR_INVALID_VALUE) return driver_failure(rc, "cuDeviceGetAttribute(optin)");
+    if (rc || optin <= 0) optin = ordinary;
+    VALID(fixed >= 0 && fixed <= optin && requested <= (uint32_t)(optin - fixed),
+          "%s: static and dynamic shared memory exceed device limit", entry);
+    if (requested) {
+        CALL(cuFuncGetAttribute, &current, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, fn);
+        if ((int)requested > current)
+            CALL(cuFuncSetAttribute, fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, (int)requested);
+    }
+    return AASM_OK;
+}
+
+int aasm_check_launch(CUdevice device, CUfunction fn, const char *entry,
+                      const uint32_t block[3], uint32_t smem, int first, aasm_launch_info *info) {
+    int max_threads;
+    info->block_threads = (int)(block[0] * block[1] * block[2]);
+    info->dynamic_bytes = smem;
+    CALL(cuFuncGetAttribute, &max_threads, CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, fn);
+    VALID(info->block_threads <= max_threads, "block exceeds %s thread limit", entry);
+    CALL(cuFuncGetAttribute, &info->static_bytes, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, fn);
+    CALL(cuFuncGetAttribute, &info->registers, CU_FUNC_ATTRIBUTE_NUM_REGS, fn);
+    CALL(cuFuncGetAttribute, &info->local_bytes, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, fn);
+    if (first) {
+        int rc = optin_smem(device, fn, entry, info->static_bytes, smem);
+        if (rc) return rc;
+    }
+    info->active_blocks_per_sm = 0;
+    if (cu.cuOccupancyMaxActiveBlocksPerMultiprocessor) {
+        CALL(cuOccupancyMaxActiveBlocksPerMultiprocessor, &info->active_blocks_per_sm,
+             fn, info->block_threads, smem);
+        VALID(info->active_blocks_per_sm > 0, "%s: no block fits on an SM", entry);
+    }
+    return AASM_OK;
+}
+
+void aasm_copy_launch_info(const aasm_spec *s, aasm_launch_info *dest) {
+    for (uint32_t i = 0; i < s->launch_count; i++) dest[i] = s->launches[i].info;
+}
+
+/* Configure each distinct function once, at its largest request. Preserve the
+ * original execution order and query occupancy at each actual launch size. */
+static int function_order(const void *a, const void *b) {
+    const launch *x = *(launch *const *)a, *y = *(launch *const *)b;
+    if (x->fn != y->fn) return (uintptr_t)x->fn < (uintptr_t)y->fn ? -1 : 1;
+    return (x->smem < y->smem) - (x->smem > y->smem);
+}
+
+static int check_resources(CUdevice device, launch **order, uint32_t count) {
+    qsort(order, count, sizeof(*order), function_order);
+    for (uint32_t i = 0; i < count; i++) {
+        launch *l = order[i];
+        int rc = aasm_check_launch(device, l->fn, l->info.entry, l->block, l->smem,
+                                   !i || l->fn != order[i-1]->fn, &l->info);
+        if (rc) return rc;
+        if (l->cooperative) {
+            int supported, sms;
+            CALL(cuDeviceGetAttribute, &supported, CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH, device);
+            if (!supported || !cu.cuLaunchCooperativeKernel || !cu.cuOccupancyMaxActiveBlocksPerMultiprocessor)
+                return fail(AASM_E_TARGET, "cooperative launch or residency check unavailable");
+            CALL(cuDeviceGetAttribute, &sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, device);
+            uint64_t blocks = (uint64_t)l->grid[0] * l->grid[1] * l->grid[2];
+            VALID(sms > 0 && blocks <= (uint64_t)l->info.active_blocks_per_sm * sms,
+                  "%s: cooperative grid exceeds device residency", l->info.entry);
+        }
     }
     return AASM_OK;
 }
@@ -677,32 +751,17 @@ static int load_program(aasm_plan_v1 *p, CUdevice device, const aasm_image_v1 *i
     }
     for (uint32_t i = 0; i < s->launch_count; i++) {
         launch *l = s->launches + i;
-        CALL(cuModuleGetFunction, &l->fn, p->modules[l->image], l->entry);
+        CALL(cuModuleGetFunction, &l->fn, p->modules[l->image], l->info.entry);
         if (cu.cuFuncLoad) CALL(cuFuncLoad, l->fn);
         int rc = validate_layout(p, l);
         if (rc) return rc;
-        int max_threads, max_dynamic;
-        CALL(cuFuncGetAttribute, &max_threads, CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, l->fn);
-        int threads = (int)(l->block[0] * l->block[1] * l->block[2]);
-        VALID(threads <= max_threads, "block exceeds %s thread limit", l->entry);
-        if (l->smem) {
-            CALL(cuFuncGetAttribute, &max_dynamic, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, l->fn);
-            if ((int)l->smem > max_dynamic)
-                CALL(cuFuncSetAttribute, l->fn, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, (int)l->smem);
-        }
-        if (l->cooperative) {
-            int supported, sms, resident;
-            CALL(cuDeviceGetAttribute, &supported, CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH, device);
-            if (!supported || !cu.cuLaunchCooperativeKernel)
-                return fail(AASM_E_TARGET, "cooperative launch unavailable");
-            CALL(cuDeviceGetAttribute, &sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, device);
-            CALL(cuOccupancyMaxActiveBlocksPerMultiprocessor, &resident, l->fn, threads, l->smem);
-            uint64_t blocks = (uint64_t)l->grid[0] * l->grid[1] * l->grid[2];
-            VALID(resident > 0 && sms > 0 && blocks <= (uint64_t)resident * sms,
-                  "%s: cooperative grid exceeds device residency", l->entry);
-        }
     }
-    return AASM_OK;
+    launch **order = calloc(s->launch_count, sizeof(*order));
+    if (!order) return fail(AASM_E_DRIVER, "launch order allocation failed");
+    for (uint32_t i = 0; i < s->launch_count; i++) order[i] = s->launches + i;
+    int rc = check_resources(device, order, s->launch_count);
+    free(order);
+    return rc;
 }
 
 static void unload(aasm_plan_v1 *p) {

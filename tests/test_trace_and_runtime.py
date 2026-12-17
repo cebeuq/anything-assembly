@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import math
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -17,6 +20,9 @@ from anything_assembly import runtime, trace
 class _FakeDevice:
     def __init__(self, dev_type: str = "cuda") -> None:
         self.type = dev_type
+
+    def __str__(self) -> str:
+        return f"{self.type}:0"
 
 
 class _FakeTensor:
@@ -236,6 +242,333 @@ class TestTraceAndRuntime(unittest.TestCase):
             loaded_m, loaded_imgs, _ = runtime._load_pack_bundle(pdir)
             self.assertEqual(loaded_m["pack_id"], "demo-pack")
             self.assertEqual(loaded_imgs[digest], blob)
+
+
+def _pack(pack_id: str, path: str, **guards) -> dict:
+    return {
+        "schema": "aasm-pack/1", "pack_id": pack_id, "trust_tier": "unsigned",
+        "guards": {"module_path": path, "allow_non_cuda_executor": True, **guards},
+        "targets": {"sm_86": {"program_json": {}}},
+    }
+
+
+def _install(model, packs, **kw):
+    return runtime.patch(model, packs, allow_unsigned=True, custom_executor=lambda t, m: f"fast:{m['pack_id']}", **kw)
+
+
+def _x(*shape: int, **kw) -> _FakeTensor:
+    return _FakeTensor(list(shape), **{"ptr": 0x2000, **kw})
+
+
+class _Block:
+    """A module tree without PyTorch: attributes are children, ``params`` are its own parameters."""
+
+    def __init__(self, params: dict | None = None, **children) -> None:
+        self.training = False
+        self._params = params or {}
+        self._children = children
+        self.__dict__.update(children)
+
+    def __setattr__(self, name, value) -> None:
+        super().__setattr__(name, value)
+        if name in self.__dict__.get("_children", {}):
+            self._children[name] = value
+
+    def named_modules(self, prefix: str = ""):
+        yield prefix, self
+        for name, child in self._children.items():
+            if isinstance(child, _Block):
+                yield from child.named_modules(f"{prefix}.{name}" if prefix else name)
+
+    def named_parameters(self, recurse: bool = True):
+        yield from self._params.items()
+        if recurse:
+            for name, child in self._children.items():
+                if isinstance(child, _Block):
+                    yield from ((f"{name}.{n}", p) for n, p in child.named_parameters())
+
+    def forward(self, x, st=None):
+        return "orig"
+
+    def __call__(self, *args, **kwargs):
+        return self.forward(*args, **kwargs)
+
+
+class TestGuards(unittest.TestCase):
+    def check(self, guards: dict, **tensors) -> str | None:
+        return runtime.check_tensor_guards(
+            tensors_by_name=tensors, guards={"allow_non_cuda_executor": True, **guards}, training=False, grad_enabled=False,
+            device_type="cuda", sm_arch="sm_86", available_targets={"sm_86"}, weight_versions_expected={}, weight_versions_current={},
+        )[1]
+
+    def test_shape_ranges(self) -> None:
+        guards = {"shapes": {"in": [16, 2048]}, "shape_ranges": {"in": [{"min": 16, "max": 8192, "multiple_of": 16}, 2048]}}
+        for rows in (16, 4096, 8192):
+            self.assertIsNone(self.check(guards, **{"in": _x(rows, 2048)}), rows)
+        for shape in ((8, 2048), (8208, 2048), (24, 2048), (16, 1024), (16,), (1, 16, 2048)):
+            self.assertIn("shape_mismatch:in", self.check(guards, **{"in": _x(*shape)}) or "", shape)
+        self.assertIn("shape_mismatch", self.check({"shape_ranges": {"in": [{"minimum": 16}]}}, **{"in": _x(16)}) or "")
+
+    def test_contract_alignment_is_enforced(self) -> None:
+        program = {"contract": {"buffers": {"in": {"role": "in", "dtype": "f16", "shape": [4], "alignment": 256}}}}
+        for given, expected in (({}, 256), ({"alignment": {"in": 64}}, 64), ({"alignments": {"in": 32}}, 32)):
+            pack = _pack("p", "m", **given)
+            pack["targets"]["sm_86"]["program_json"] = program
+            guards, _ = runtime._PatchedRegionRunner(_FakeLayer(), "m", pack, {})._effective_guards("sm_86")
+            self.assertEqual(guards["alignment"], {"in": expected})
+            self.assertIsNone(self.check(guards, **{"in": _x(4, ptr=expected * 3)}))
+            self.assertIn("alignment:in", self.check(guards, **{"in": _x(4, ptr=expected * 3 + expected // 2)}) or "")
+
+
+class TestPatching(unittest.TestCase):
+    def tree(self) -> _Block:
+        return _Block(layers=_Block(**{str(i): _Block(mlp=_Block(up=_Block()), attn=_Block()) for i in range(3)}))
+
+    def test_one_pack_per_prompt_length(self) -> None:
+        model = _Block(mlp=_Block())
+        original = model.mlp
+        _install(model, [_pack("p16", "mlp", shapes={"x": [16, 8]}), _pack("p32", "mlp", shapes={"x": [32, 8]})])
+        self.assertEqual([model.mlp(_x(n, 8)) for n in (16, 32, 64)], ["fast:p16", "fast:p32", "orig"])
+        region = runtime.patch_stats(model)["regions"]["mlp"]
+        self.assertEqual((region["hits"], sum(region["fallbacks"].values())), (2, 1))
+        self.assertEqual([(b["pack_id"], b["hits"]) for b in region["buckets"]], [("p16", 1), ("p32", 1)])
+
+        _install(model, _pack("p64", "mlp", shapes={"x": [64, 8]}))  # a later call adds a bucket
+        self.assertEqual([model.mlp(_x(n, 8)) for n in (16, 64)], ["fast:p16", "fast:p64"])
+        runtime.unpatch(model)
+        self.assertIs(model.mlp, original)
+
+    def test_glob_patches_every_layer(self) -> None:
+        model = self.tree()
+        originals = {i: getattr(model.layers, i).mlp for i in "012"}
+        _install(model, _pack("p", "layers.*.mlp"))
+        self.assertEqual(set(runtime.patch_stats(model)["regions"]), {f"layers.{i}.mlp" for i in "012"})
+        runtime.unpatch(model)
+        for i, mlp in originals.items():
+            self.assertIs(getattr(model.layers, i).mlp, mlp)
+
+        _install(model, _pack("p", "layers.*"))  # `*` also matches dots, but modules inside a match are left alone
+        self.assertEqual(set(runtime.patch_stats(model)["regions"]), {f"layers.{i}" for i in "012"})
+
+    def test_nothing_is_installed_when_a_pack_is_refused(self) -> None:
+        model = self.tree()
+        before = model.layers.__dict__["0"].mlp
+        with self.assertRaises(ValueError):
+            _install(model, [_pack("good", "layers.0.mlp"), _pack("bad", "blocks.*.mlp")])
+        self.assertIs(getattr(model.layers, "0").mlp, before)
+        self.assertFalse(runtime.patch_stats(model)["patched"])
+
+    def test_unpatch_restores_a_parent_patched_after_its_child(self) -> None:
+        model = self.tree()
+        layer = getattr(model.layers, "0")
+        mlp = layer.mlp
+        _install(model, _pack("child", "layers.0.mlp"))
+        _install(model, _pack("parent", "layers.0"))
+        runtime.unpatch(model)
+        self.assertIs(getattr(model.layers, "0"), layer)
+        self.assertIs(layer.mlp, mlp)
+
+    def test_parameters_of_children_are_bound_and_watched(self) -> None:
+        gate, up = _x(8, 8, ptr=0x4000), _x(8, 8, ptr=0x8000)
+        model = _Block(mlp=_Block(gate=_Block({"weight": gate}), up=_Block({"weight": up})))
+        seen: list[dict] = []
+        runtime.patch(model, _pack("p", "mlp"), allow_unsigned=True, custom_executor=lambda t, m: seen.append(t) or "fast")
+        self.assertEqual(model.mlp(_x(4, 8)), "fast")
+        for name in ("gate.weight", "gate_weight", "w_gate_weight"):
+            self.assertIs(seen[0][name], gate)
+        up._version += 1
+        self.assertEqual(model.mlp(_x(4, 8)), "orig")
+
+    def test_ambiguous_flat_names_are_not_bound(self) -> None:
+        block = _Block(a=_Block({"b_c": _x(1)}), a_b=_Block({"c": _x(2)}))
+        names = runtime._named_weights(block)
+        self.assertNotIn("a_b_c", names)
+        self.assertIn("a.b_c", names)
+
+
+class _CudaTensor(_FakeTensor):
+    """A tensor whose content is one number and whose truth value raises, as with real multi-element tensors."""
+
+    memory: dict[int, "_CudaTensor"] = {}
+
+    def __init__(self, shape, dtype="torch.float32", content=0.0) -> None:
+        super().__init__(list(shape), dtype, ptr=0x10000 + 0x10000 * len(self.memory))
+        self.content = content
+        self.memory[self._ptr] = self
+
+    def __bool__(self) -> bool:
+        raise RuntimeError("Boolean value of Tensor with more than one value is ambiguous")
+
+    def numel(self) -> int:
+        return math.prod(self.shape)
+
+    def element_size(self) -> int:
+        return 4
+
+    def clone(self) -> "_CudaTensor":
+        return _CudaTensor(self.shape, self.dtype, self.content)
+
+    def copy_(self, other: "_CudaTensor") -> None:
+        self.content = other.content
+
+
+class _FakeLib:
+    """`libaasm.so` for one program, ``out = 2 * x; st += x``. Records what is alive."""
+
+    def __init__(self) -> None:
+        self.bindings: dict[int, list[int]] = {}
+        self.launches: list = []
+        self.recording: list | None = None
+        self.next = 1
+
+    def aasm_plan_create_v1(self, *_):
+        return 0
+
+    def aasm_plan_destroy_v1(self, _handle):
+        assert not self.bindings, "plan destroyed before its bindings"
+
+    def aasm_bind_v1(self, _plan, spans, count, out):
+        self.bindings[self.next] = [spans[i].device_ptr for i in range(count)]
+        out._obj.value = self.next
+        self.next += 1
+        return 0
+
+    def aasm_binding_destroy_v1(self, handle):
+        del self.bindings[handle.value]
+
+    def aasm_enqueue_v1(self, handle, _stream):
+        def launch(key=handle.value):
+            out, st, x = (_CudaTensor.memory[p] for p in self.bindings[key])  # KeyError if destroyed
+            out.content, st.content = 2 * x.content, st.content + x.content
+
+        (self.launches if self.recording is None else self.recording).append(launch)
+        if self.recording is None:
+            launch()
+        return 0
+
+
+def _fake_torch(lib: _FakeLib, synced: list) -> ModuleType:
+    torch = ModuleType("torch")
+
+    class Graph:
+        def replay(self) -> None:
+            for launch in self.launches:
+                launch()
+
+    @contextlib.contextmanager
+    def capture(graph, stream=None):
+        lib.recording = graph.launches = []
+        yield
+        lib.recording = None
+
+    stream = SimpleNamespace(cuda_stream=7, wait_stream=lambda other: None)
+    torch.is_grad_enabled = torch.is_autocast_enabled = lambda: False
+    torch.float32 = "torch.float32"
+    torch.empty = lambda shape, dtype=None, device=None: _CudaTensor(shape if isinstance(shape, tuple) else (shape,), dtype)
+    torch.nn = SimpleNamespace(Module=type("Module", (), {
+        "__init__": lambda self: None, "__call__": lambda self, *a, **k: self.forward(*a, **k)}))
+    torch.cuda = SimpleNamespace(
+        get_device_capability=lambda d: (8, 6), device=lambda d: contextlib.nullcontext(), stream=lambda s: contextlib.nullcontext(),
+        current_stream=lambda d=None: stream, Stream=lambda device=None: stream, CUDAGraph=Graph, graph=capture,
+        is_current_stream_capturing=lambda: lib.recording is not None, synchronize=lambda d=None: synced.append(d),
+    )
+    return torch
+
+
+class TestNativeExecution(unittest.TestCase):
+    """The GPU path, with the library and PyTorch's CUDA calls replaced by fakes."""
+
+    def setUp(self) -> None:
+        _CudaTensor.memory = {}
+        self.lib, self.synced = _FakeLib(), []
+        self.rt = runtime.NativeRuntime.__new__(runtime.NativeRuntime)
+        self.rt._lib, self.rt._plans, self.rt._lock = self.lib, {}, contextlib.nullcontext()
+        for patcher in (mock.patch.dict(sys.modules, {"torch": _fake_torch(self.lib, self.synced)}),
+                        mock.patch.object(runtime, "find_libaasm", lambda p=None: "libaasm.so"),
+                        mock.patch.object(runtime, "NativeRuntime", lambda lib: self.rt)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def pack(self, rows: int, path: str = "mlp", **guards) -> dict:
+        def buf(role: str) -> dict:
+            return {"role": role, "dtype": "f32", "shape": [rows, 8], "alignment": 64}
+
+        pack = _pack(f"p{rows}", path, **guards)
+        pack["targets"]["sm_86"]["program_json"] = {
+            "contract": {"buffers": {"x": buf("in"), "out": buf("out"), "st": buf("state")}}, "plan": {"images": [], "scratch": {}}}
+        return pack
+
+    def test_graph_replay_reads_inputs_and_writes_state_back(self) -> None:
+        model = _Block(mlp=_Block())
+        runtime.patch(model, [self.pack(16), self.pack(32)], allow_unsigned=True, use_cuda_graph=True)
+        for rows in (16, 32, 16):
+            for value in (3.0, 5.0):
+                st = _CudaTensor((rows, 8), content=1.0)
+                out = model.mlp(_CudaTensor((rows, 8), content=value), st)
+                self.assertEqual((out.content, st.content), (2 * value, 1.0 + value))
+        stats = runtime.patch_stats(model)["regions"]["mlp"]
+        self.assertEqual((stats["hits"], stats["graph_replays"], stats["fallbacks"]), (6, 6, {}))
+        self.assertEqual(len(self.lib.bindings), 2)  # one graph per prompt length
+        runtime.unpatch(model)
+        self.assertEqual(self.lib.bindings, {})
+        self.assertTrue(self.synced)
+
+    def test_a_range_never_runs_a_plan_built_for_another_size(self) -> None:
+        wide = [{"min": 1, "max": 64}, 8]
+        model = _Block(mlp=_Block())
+        runtime.patch(model, self.pack(16, shape_ranges={"x": wide, "st": wide}), allow_unsigned=True)
+        out = model.mlp(_CudaTensor((16, 8), content=2.0), _CudaTensor((16, 8)))
+        self.assertEqual(runtime.patch_stats(model)["regions"]["mlp"]["fallbacks"], {})
+        self.assertEqual(out.content, 4.0)
+        self.assertEqual(model.mlp(_CudaTensor((32, 8)), _CudaTensor((32, 8))), "orig")
+        self.assertIn("static_plan_shape:x", next(iter(runtime.patch_stats(model)["regions"]["mlp"]["fallbacks"])))
+
+    def test_bindings_in_use_are_never_destroyed(self) -> None:
+        plan = self.rt.create_plan({"contract": {"buffers": {"a": {}}}, "plan": {}}, [])
+        waits: list[int] = []
+        with mock.patch.object(runtime, "MAX_CACHED_BINDINGS", 4):
+            pinned = plan.bind([(1, 4)], pin=True)
+            recent = plan.bind([(2, 4)], synchronize=lambda: waits.append(1))
+            for ptr in (3, 4, 5):
+                plan.bind([(ptr, 4)], synchronize=lambda: waits.append(1))
+                self.assertIs(plan.bind([(2, 4)]), recent)
+            self.assertEqual(waits, [])
+            plan.bind([(6, 4)])  # nobody to wait for: keep everything
+            self.assertEqual(len(self.lib.bindings), 6)
+            plan.bind([(7, 4)], synchronize=lambda: waits.append(len(self.lib.bindings)))
+            self.assertEqual(waits, [7])  # waited before destroying anything
+            self.assertFalse(pinned.closed or recent.closed)
+            self.assertLess(len(self.lib.bindings), 7)
+            self.assertIs(plan.bind([(1, 4)]), pinned)
+        plan.close()
+        self.assertEqual(self.lib.bindings, {})
+
+
+class TestTraceWork(unittest.TestCase):
+    def test_attention_is_causal_in_prefill_or_when_the_module_says_so(self) -> None:
+        def flops(mode: str, **extra) -> int:
+            region = {"module_path": "attn", "module_type": "SelfAttention", "measured_ms": 1.0, **extra, "tensors": [
+                {"name": "in", "role": "in", "dtype": "f16", "shape": [2, 100, 64]},
+                {"name": "out", "role": "out", "dtype": "f16", "shape": [2, 100, 64]}]}
+            rep = trace.analyze_traced_regions([region], gpu="rtx3060", total_forward_ms=1.0, mode=mode)
+            self.assertEqual(rep["mode"], mode)
+            return rep["hotspots"][0]["flops"]
+
+        full, causal = 4 * 2 * 64 * 100 * 100, 4 * 2 * 64 * 100 * 101 // 2
+        self.assertEqual([flops("auto"), flops("decode"), flops("prefill"), flops("auto", causal=True)], [full, full, causal, causal])
+        with self.assertRaises(ValueError):
+            trace.analyze_traced_regions([], gpu="rtx3060", total_forward_ms=1.0, mode="train")
+
+    def test_deltanet_counts_every_token_and_state_cell(self) -> None:
+        tokens, d, heads, dk, dv = 50, 256, 4, 32, 16
+        region = {"module_path": "gdn", "module_type": "GatedDeltaNet", "measured_ms": 1.0, "state_shape": [heads, dk, dv], "tensors": [
+            {"name": "in", "role": "in", "dtype": "f16", "shape": [1, tokens, d]},
+            {"name": "w", "role": "weight", "dtype": "f16", "shape": [d, d]},
+            {"name": "out", "role": "out", "dtype": "f16", "shape": [1, tokens, d]}]}
+        rep = trace.analyze_traced_regions([region, {**region, "module_path": "gdn2"}], gpu="rtx3060", total_forward_ms=2.0)
+        one = 2 * tokens * d * d + 6 * tokens * heads * dk * dv
+        self.assertEqual(rep["hotspots"][0]["flops"], one)
+        self.assertEqual([(k["count"], k["flops"], k["measured_ms"]) for k in rep["by_op_kind"]], [(2, 2 * one, 2.0)])
 
 
 if __name__ == "__main__":

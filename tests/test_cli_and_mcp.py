@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import argparse
+import ast
+import contextlib
+import inspect
+import io
 import json
 import os
 import struct
@@ -10,7 +15,19 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
+import anything_assembly
+from anything_assembly import cli, ingest, mcp_server, primitives, trace
+from anything_assembly.evidence import list_runs
+from anything_assembly.worker import physics, referee, worker_server
+
+
+EXPECTED_CLI_COMMANDS = {
+    "setup", "runs", "ingest", "sass-profile", "guidance", "primitives", "trace", "worker", "pack", "claim",
+    "doctor", "hw", "build", "sass-qualify", "ncu", "ipc-crash-test", "referee-selftest", "eval", "eval-batch-demo",
+}
 
 EXPECTED_MCP_TOOLS = {
     # Remote / GPU worker tools
@@ -483,6 +500,211 @@ class TestCliSubprocess(unittest.TestCase):
             c_bad = _run_cli(["claim", "verify", str(tampered_file), "--json"], cwd=root, env=env, check=False)
             self.assertNotEqual(c_bad.returncode, 0)
             self.assertFalse(json.loads(c_bad.stdout)["ok"])
+
+
+def _cli(*argv: str) -> tuple[int, dict]:
+    """Run a CLI command in this process; return its exit code and JSON output."""
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = cli.main([*argv, "--json"])
+    return code, json.loads(out.getvalue())
+
+
+class TestToolSurface(unittest.TestCase):
+    def test_exactly_19_commands_and_17_tools(self) -> None:
+        sub = next(a for a in cli._build_parser()._actions if isinstance(a, argparse._SubParsersAction))
+        self.assertEqual(set(sub.choices), EXPECTED_CLI_COMMANDS)
+        self.assertEqual(len(EXPECTED_CLI_COMMANDS), 19)
+        self.assertEqual({t["name"] for t in mcp_server.TOOLS}, EXPECTED_MCP_TOOLS)
+        self.assertEqual(len(mcp_server.TOOLS), 17)
+
+    def test_schemas_match_the_code(self) -> None:
+        props = {t["name"]: t["inputSchema"]["properties"] for t in mcp_server.TOOLS}
+        for tool in ("aasm_build", "aasm_eval", "aasm_ncu_profile", "aasm_sass_qualify"):
+            self.assertEqual(props[tool]["arch"]["default"], "auto", tool)
+        for name in mcp_server.BUILTIN_CONTRACTS:
+            self.assertIn(name, props["aasm_eval"]["contract"]["description"])
+        for gpu in ingest.GPU_PROFILES:
+            self.assertIn(gpu, props["aasm_ingest_model"]["gpu"]["description"])
+        self.assertEqual(props["aasm_hw_probe"]["soak_ms"]["default"], 0)
+
+
+class TestPrimitives(unittest.TestCase):
+    def test_package_export(self) -> None:
+        self.assertIs(anything_assembly.primitives, primitives)
+        self.assertIn("primitives", anything_assembly.__all__)
+        for name in ("PtxMmaBuilder", "PtxEmitter", "generate_dinov2_ptx"):
+            self.assertIn(name, primitives.__all__)
+            self.assertTrue(callable(getattr(primitives, name)))
+
+    def test_cli_and_mcp_report_the_same_checks(self) -> None:
+        code, from_cli = _cli("primitives", "--verify")
+        self.assertEqual((code, from_cli["ok"]), (0, True))
+        self.assertEqual(from_cli, json.loads(json.dumps(mcp_server.handle_call("aasm_primitives_verify", {}))))
+        self.assertEqual(set(from_cli), {"ok", "primitives", "verified"})
+
+    def test_a_failed_check_is_reported_not_raised(self) -> None:
+        tree = ast.parse(inspect.getsource(primitives))
+        self.assertFalse([n for n in ast.walk(tree) if isinstance(n, ast.Assert)])
+        with mock.patch.object(primitives, "verify_0x6400_q8_unpack", return_value=False):
+            code, res = _cli("primitives", "--verify")
+            self.assertFalse(mcp_server.handle_call("aasm_primitives_verify", {})["ok"])
+        self.assertEqual((code, res["ok"], res["verified"]["q8_0x6400_exact"]), (1, False, False))
+        self.assertIn("FAILED", cli._format_human_primitives(res))
+
+
+class TestTraceCommand(unittest.TestCase):
+    FACTORY = (
+        "def make(mode='decode'):\n    return (lambda x, scale=1: x, (1,), {'scale': mode})\n"
+        "def plain():\n    return (lambda x: x, (1,))\n"
+    )
+
+    def test_kwargs_mode_and_both_target_forms(self) -> None:
+        seen: list[tuple] = []
+
+        def fake_trace(model, inputs, **kw):
+            seen.append((inputs, kw["example_kwargs"], kw["mode"]))
+            return {"ok": True}
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(trace, "trace_pytorch_model", fake_trace):
+            (Path(td) / "aasm_trace_fixture.py").write_text(self.FACTORY, encoding="utf-8")
+            sys.path.insert(0, td)
+            self.addCleanup(sys.path.remove, td)
+            self.addCleanup(sys.modules.pop, "aasm_trace_fixture", None)
+            file = str(Path(td) / "aasm_trace_fixture.py")
+            for argv in ([f"{file}:make"], ["aasm_trace_fixture:make", "--mode", "prefill"], [f"{file}:plain", "--mode", "prefill"]):
+                self.assertEqual(_cli("trace", *argv)[0], 0, argv)
+        self.assertEqual(seen, [((1,), {"scale": "decode"}, "auto"), ((1,), {"scale": "prefill"}, "prefill"), ((1,), {}, "prefill")])
+
+
+class TestIngest(unittest.TestCase):
+    CONFIG = {
+        "quantization_config": {"quantized_layers": {
+            "mtp.layers.0.mlp.experts": {"quant_algo": "FP8"},
+            "model.layers.0.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16},
+            "model.layers.0.self_attn.q_proj": {"quant_algo": "INT8_PB_WO", "group_size": 128},
+        }},
+        "text_config": {
+            "dtype": "bfloat16", "hidden_size": 2048, "num_hidden_layers": 40, "vocab_size": 248320, "head_dim": 256,
+            "num_attention_heads": 16, "num_key_value_heads": 2, "num_experts": 256, "num_experts_per_tok": 8,
+            "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512, "hc_count": 4, "hc_lowrank": 256,
+            "layer_types": (["linear_attention"] * 3 + ["full_attention"]) * 10, "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 128, "linear_value_head_dim": 128, "linear_num_key_heads": 16, "linear_num_value_heads": 32,
+        },
+    }
+
+    def test_hybrid_moe_config_matches_the_preset(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "config.json"
+            path.write_text(json.dumps(self.CONFIG), encoding="utf-8")
+            spec, _ = ingest._load_target_spec(str(path))
+            code, res = _cli("ingest", str(path), "--gpu", "rtx3090", "--mode", "prefill", "--seq-len", "8192")
+        self.assertEqual((code, spec["architecture"]), (0, "hybrid_deltanet_moe_transformer"))
+        self.assertEqual(res["prefill"]["mode"], "prefill")
+        preset = ingest.MODEL_PRESETS["qwen4-35b-a3b"]
+        ours, theirs = ({g[0]: (g[1], g[2]) for g in s["linear_groups"]} for s in (spec, preset))
+        self.assertEqual(theirs.pop("ngram_embedding_projection"), (1, 10240 * 2048))  # the config does not give its size
+        self.assertEqual(ours, theirs)
+        for key in ("gdn", "attention", "num_experts", "num_experts_per_tok", "moe_intermediate_size"):
+            self.assertEqual(spec[key], preset[key], key)
+        bits = {g[0]: g[3] for g in spec["linear_groups"]}
+        self.assertEqual((spec["expert_bpw"], bits["attention_projections"], bits["router"]), (4.5, 8.125 * 9216 / 13312 + 16 * 4096 / 13312, 16.0))
+
+    def test_dense_hybrid_keeps_three_lanes(self) -> None:
+        cfg = {k: v for k, v in self.CONFIG["text_config"].items() if "expert" not in k}
+        self.assertEqual(ingest._normalize_config_json(cfg, "x")["architecture"], "hybrid_deltanet_transformer")
+        self.assertEqual(len(ingest.analyze_model("qwen3.5-0.8b")["lanes"]), 3)
+
+    def test_prefill_under_a_power_limit(self) -> None:
+        argv = ("ingest", "qwen4-35b-a3b", "--gpu", "rtx3090", "--mode", "prefill", "--seq-len", "8192", "--power-limit", "270")
+        code, res = _cli(*argv)
+        self.assertEqual((code, res["ok"]), (0, True))
+        self.assertIn("270", json.dumps(res["prefill"]))
+        via_mcp = mcp_server.handle_call("aasm_ingest_model", {
+            "target": "qwen4-35b-a3b", "gpu": "rtx3090", "mode": "prefill", "seq_len": 8192, "power_limit_w": 270})
+        self.assertEqual(via_mcp["prefill"], res["prefill"])
+
+
+class TestHwProbe(unittest.TestCase):
+    def setUp(self) -> None:
+        self.host = referee.SimulatedHost()
+        self.addCleanup(self.host.close)
+        token = physics._HOST.set(self.host)
+        self.addCleanup(physics._HOST.reset, token)
+
+    def probes(self) -> list[list[str]]:
+        return [c for c in self.host.calls if "probe" in c]
+
+    def test_soak_ms_is_forwarded(self) -> None:
+        posts: list[tuple] = []
+        client = SimpleNamespace(timeout=120.0, post=lambda path, body: posts.append((path, body)) or {"ok": True, "devices": []})
+        with mock.patch.object(cli, "connect_worker", lambda: contextlib.nullcontext(client)), \
+                mock.patch.object(mcp_server, "connect_worker", lambda: contextlib.nullcontext(client)):
+            _cli("hw", "probe", "--devices", "0", "--soak-ms", "350", "--no-save")
+            _cli("hw", "probe", "--devices", "0", "--no-save")
+            mcp_server.handle_call("aasm_hw_probe", {"devices": [0], "soak_ms": 350, "save": False})
+        self.assertEqual([b for _, b in posts], [{"devices": [0], "soak_ms": 350}, {"devices": [0]}, {"devices": [0], "soak_ms": 350}])
+
+        self.assertEqual(worker_server.hw_probe({"devices": [0], "soak_ms": 350})["soak_ms"], 350)
+        self.assertEqual(self.probes()[-1][-2:], ["--soak-ms", "350"])
+        worker_server.hw_probe({"devices": [0]})
+        self.assertNotIn("--soak-ms", self.probes()[-1])
+        for bad in (-1, 60_001, 1.5, "350", True):
+            self.assertFalse(worker_server.hw_probe({"devices": [0], "soak_ms": bad})["ok"], bad)
+
+    def test_cached_probe_is_dropped_when_it_no_longer_fits(self) -> None:
+        physics.ensure_probed(0)
+        physics.ensure_probed(0)
+        self.assertEqual(len(self.probes()), 1)
+        steps = [(351.5, 0, 1), (270.0, 0, 2), (350.0, 0, 3), (350.0, 350, 4), (350.0, 200, 4), (350.0, 0, 4)]
+        for limit, soak, expected in steps:
+            self.host.power["limit"] = limit
+            physics.ensure_probed(0, soak_ms=soak)
+            self.assertEqual(len(self.probes()), expected, (limit, soak))
+
+    def test_rates_are_passed_on(self) -> None:
+        res = physics.probe_gpu(0)
+        res["measured"].update(tensor_f16_f32_tflops=70.0, tensor_f16_f16_tflops=140.0, tensor_i8_i32_tops=260.0)
+        self.assertEqual(physics.FLOP_CLASS_KEYS["tensor_i8_i32"], "tensor_i8_i32_tops")
+        sol = physics.speed_of_light(read_bytes=0, write_bytes=0, flops=2.6e11, flop_class="tensor_i8_i32",
+                                     ceilings=physics.hw_ceilings(0))
+        self.assertAlmostEqual(sol["t_sol_ms"], 1.0)  # 0.26 T operations at 260 T/s
+        raw = {"ok": True, "measured": {"tensor_f16_f32_tflops": 70.0, "tensor_f16_f16_tflops": 140.0}}
+        with mock.patch.object(physics, "parse_last_json", return_value=raw):
+            self.assertEqual(physics.probe_gpu(0)["measured"]["fp32_to_fp16_ratio"], 0.5)
+        raw["measured"]["fp32_to_fp16_ratio"] = 0.49
+        with mock.patch.object(physics, "parse_last_json", return_value=raw):
+            self.assertEqual(physics.probe_gpu(0)["measured"]["fp32_to_fp16_ratio"], 0.49)
+        self.assertIs(physics.PowerTelemetryMonitor, physics.PowerSampler)
+
+    def test_edited_probes_are_never_answered_from_the_cache(self) -> None:
+        built: list[str] = []
+
+        def ptxas(cmd, timeout=None, **_):
+            Path(cmd[-1]).write_bytes(Path(cmd[-3]).read_bytes())
+            built.append(cmd[1])
+            return 0, "", "", 1.0
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(physics, "run_cmd", ptxas), \
+                mock.patch.object(physics, "_resolve_cache_dir", lambda: Path(td)):
+            ptx = Path(td) / "probes.ptx"
+            ptx.write_text(".version 8.0\n.target sm_86\n", encoding="utf-8")
+            first = physics._compile_probes(ptx, "sm_86", "ptxas")
+            self.assertEqual(physics._compile_probes(ptx, "sm_86", "ptxas"), first)
+            ptx.write_text(ptx.read_text(encoding="utf-8") + "// edited\n", encoding="utf-8")
+            second = physics._compile_probes(ptx, "sm_86", "ptxas")
+            self.assertNotEqual(first, second)
+            self.assertIn(b"edited", second.read_bytes())
+        self.assertEqual(len(built), 2)
+
+
+class TestEvidenceKinds(unittest.TestCase):
+    def test_sass_profile_is_saved_under_the_documented_kind(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cubin = Path(td) / "k.cubin"
+            cubin.write_bytes(_build_minimal_cubin([(".text.k", struct.pack("<QQ", 0xCAFE, _encode_ctrl_hi64(stall=5)))]))
+            self.assertEqual(_cli("sass-profile", str(cubin), "--save", "--root", td)[0], 0)
+            self.assertEqual(len(list_runs(kind="sass_profile", root=td)), 1)
 
 
 if __name__ == "__main__":
