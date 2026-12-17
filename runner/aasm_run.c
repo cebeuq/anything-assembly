@@ -445,6 +445,7 @@ typedef struct {
     uint8_t guard[2][CANARY_BYTES];
     uint8_t *fixture, *reference[2];
     uint64_t hash, poison[2];
+    CUdeviceptr pristine, shadow;  /* hot window only: device copies of the fixture / of one sampled output */
 } storage;
 
 typedef struct {
@@ -607,6 +608,13 @@ static void check_storage(job *j, int check_outputs, int dump, uint32_t trial) {
             memcpy(m->reference[j->variant], j->readback, n);
             m->hash = hash;
         } else if (memcmp(m->reference[j->variant], j->readback, n)) {
+            if (j->deterministic && j->out_dir >= 0) {  /* first mismatch: let the referee measure the drift */
+                char name[96];
+                snprintf(name, sizeof(name), "%s.drift_a.bin", m->desc.name);
+                dump_file(j->out_dir, name, m->reference[j->variant], n);
+                snprintf(name, sizeof(name), "%s.drift_b.bin", m->desc.name);
+                dump_file(j->out_dir, name, j->readback, n);
+            }
             j->deterministic = 0;
         }
         if (dump && j->out_dir >= 0) {
@@ -705,6 +713,128 @@ static double trial_run(job *j, int timed, int check, uint32_t trial) {
     return ms;
 }
 
+/* ---- hot window -----------------------------------------------------------------------
+ * The cold trials above leave the card idle while the host restores and checks buffers, so it
+ * never reaches its power cap. Here the GPU is never idle: launches are queued HOT_RING deep and
+ * the untimed work between them (the scrub) also runs on the GPU. */
+#define HOT_RING 8
+#define HOT_MAX_CALLS (1u << 20)
+
+typedef struct {
+    double *ms;               /* per-call GPU time inside the window */
+    double soak_ms, wall_ms;  /* median of the last quarter of the soak; length of the window */
+    double begin_unix, end_unix;
+    uint32_t calls, soak_calls;
+} hot_result;
+
+static double unix_s(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+static int double_cmp(const void *x, const void *y);
+
+/* Leaves no writable byte of the previous call behind: outputs and scratch get the other poison,
+ * inout and state get their fixture back. */
+static void scrub(job *j) {
+    for (uint32_t i = 0; i < j->nbuf; i++) {
+        storage *m = j->mem + i;
+        size_t n = m->desc.bytes;
+        if (readonly(m) || !n) continue;
+        if (m->fixture) CU_CHECK(cuda->cuMemcpyDtoDAsync(m->ptr, m->pristine, n, j->stream), "hot_restore");
+        else if (n >= 4) CU_CHECK(cuda->cuMemsetD32Async(m->ptr, (uint32_t)m->poison[j->resets & 1], n / 4, j->stream), "hot_poison");
+    }
+    j->resets++;
+}
+
+static void hot_run(job *j, hot_result *r) {
+    CUevent ev[HOT_RING][2];
+    uint32_t head = 0, tail = 0, sampled = 0, draw;
+    double *soak = allocate(HOT_MAX_CALLS, sizeof(double)), start, window = 0;
+    r->ms = allocate(HOT_MAX_CALLS, sizeof(double));
+    random_bytes(&draw, sizeof(draw));
+    draw %= 16;                /* which of the first 16 timed calls gets its outputs shadowed */
+    for (uint32_t i = 0; i < HOT_RING; i++)
+        for (int k = 0; k < 2; k++) CU_CHECK(cuda->cuEventCreate(&ev[i][k], CU_EVENT_DEFAULT), "hot_event");
+    for (uint32_t i = 0; i < j->nbuf; i++) {
+        storage *m = j->mem + i;
+        if (readonly(m) || m->desc.role == BUF_SCRATCH || !m->desc.bytes) continue;
+        CU_CHECK(cuda->cuMemAlloc(&m->shadow, m->desc.bytes), "hot_shadow");
+        if (!m->fixture) continue;
+        CU_CHECK(cuda->cuMemAlloc(&m->pristine, m->desc.bytes), "hot_pristine");
+        CU_CHECK(cuda->cuMemcpyHtoD(m->pristine, m->fixture, m->desc.bytes), "hot_pristine_fill");
+    }
+    reset_storage(j);
+    start = now_ms();
+    for (int running = 1; running || tail < head;) {
+        while (running && head - tail < HOT_RING) {
+            CUevent *e = ev[head % HOT_RING];
+            scrub(j);
+            CU_CHECK(cuda->cuEventRecord(e[0], j->stream), "hot_start");
+            if (j->replay) CU_CHECK(cuda->cuGraphLaunch(j->replay, j->stream), "hot_graph");
+            else enqueue(j);
+            CU_CHECK(cuda->cuEventRecord(e[1], j->stream), "hot_end");
+            if (window > 0 && !sampled && r->calls >= draw) {
+                for (uint32_t i = 0; i < j->nbuf; i++)
+                    if (j->mem[i].shadow)
+                        CU_CHECK(cuda->cuMemcpyDtoDAsync(j->mem[i].shadow, j->mem[i].ptr, j->mem[i].desc.bytes, j->stream), "hot_shadow_copy");
+                sampled = 1;
+            }
+            head++;
+        }
+        float ms = 0;
+        CUevent *e = ev[tail++ % HOT_RING];
+        CU_CHECK(cuda->cuEventSynchronize(e[1]), "hot_wait");
+        CU_CHECK(cuda->cuEventElapsedTime(&ms, e[0], e[1]), "hot_elapsed");
+        if (!isfinite(ms) || ms <= 0) die("timing", NULL, "invalid hot elapsed time");
+        double now = now_ms();
+        if (!running) continue;              /* draining: the queue is no longer full, so do not count these */
+        if (window <= 0) {
+            if (r->soak_calls < HOT_MAX_CALLS) soak[r->soak_calls++] = ms;
+            if (now - start >= j->cfg.soak_ms || r->soak_calls == HOT_MAX_CALLS) { window = now; r->begin_unix = unix_s(); }
+        } else {
+            r->ms[r->calls++] = ms;
+            if ((now - window >= j->cfg.window_ms && sampled && r->calls >= 16) || r->calls == HOT_MAX_CALLS) {
+                r->wall_ms = now - window;
+                r->end_unix = unix_s();
+                running = 0;
+            }
+        }
+    }
+    CU_CHECK(cuda->cuStreamSynchronize(j->stream), "hot_drain");
+    check_storage(j, 1, 0, 0);               /* last call: outputs, guards and read-only inputs */
+    for (uint32_t i = 0; i < j->nbuf; i++) {
+        storage *m = j->mem + i;
+        if (!m->shadow) continue;
+        CU_CHECK(cuda->cuMemcpyDtoH(j->readback, m->shadow, m->desc.bytes), "hot_shadow_read");
+        if (memcmp(m->reference[j->variant], j->readback, m->desc.bytes)) j->deterministic = 0;
+        CU_CHECK(cuda->cuMemFree(m->shadow), "hot_free_shadow");
+        if (m->pristine) CU_CHECK(cuda->cuMemFree(m->pristine), "hot_free_pristine");
+    }
+    uint32_t q = r->soak_calls / 4 ? r->soak_calls / 4 : 1;
+    qsort(soak + r->soak_calls - q, q, sizeof(double), double_cmp);
+    r->soak_ms = soak[r->soak_calls - q + q / 2];
+    free(soak);
+    for (uint32_t i = 0; i < HOT_RING; i++)
+        for (int k = 0; k < 2; k++) CU_CHECK(cuda->cuEventDestroy(ev[i][k]), "hot_event_destroy");
+}
+
+static void print_hot(hot_result *r) {
+    double busy = 0, half[2];
+    uint32_t n = r->calls, h = n / 2;
+    for (uint32_t i = 0; i < n; i++) busy += r->ms[i];
+    qsort(r->ms, h, sizeof(double), double_cmp);
+    qsort(r->ms + h, n - h, sizeof(double), double_cmp);
+    half[0] = r->ms[h / 2];
+    half[1] = r->ms[h + (n - h) / 2];
+    qsort(r->ms, n, sizeof(double), double_cmp);
+    printf(",\"hot\":{\"calls\":%u,\"median_ms\":%.9g,\"p10_ms\":%.9g,\"p90_ms\":%.9g,\"half_median_ms\":[%.9g,%.9g],"
+           "\"soak_calls\":%u,\"soak_tail_ms\":%.9g,\"window_ms\":%.6f,\"duty\":%.6f,\"begin_unix\":%.6f,\"end_unix\":%.6f}",
+           n, (r->ms[n / 2] + r->ms[(n - 1) / 2]) / 2, r->ms[n / 10], r->ms[n - 1 - n / 10], half[0], half[1],
+           r->soak_calls, r->soak_ms, r->wall_ms, busy / r->wall_ms, r->begin_unix, r->end_unix);
+}
+
 static void finish_job(job *j) {
     if (j->replay) CU_CHECK(cuda->cuGraphExecDestroy(j->replay), "destroy_replay");
     if (j->graph) CU_CHECK(cuda->cuGraphDestroy(j->graph), "destroy_graph");
@@ -787,6 +917,8 @@ static int execute(job *j) {
         measured++;
     }
     wall = now_ms() - wall;
+    hot_result hot = {0};
+    if (passed(j) && cfg.window_ms) hot_run(j, &hot);
     if (passed(j) && j->nchecked != cfg.checks) die("checks", NULL, "missing checked trials");
     if (passed(j) && j->legacy_out && strcmp(j->legacy_out, "-"))
         dump_file(AT_FDCWD, j->legacy_out, j->mem[0].reference[0], j->mem[0].desc.bytes);
@@ -814,6 +946,8 @@ static int execute(job *j) {
         print_samples("samples_ms", j->times, measured);
     }
     print_samples("trial_ms", j->times, measured);
+    if (hot.calls && passed(j)) print_hot(&hot);
+    free(hot.ms);
     if (measured) {
         qsort(j->times, measured, sizeof(double), double_cmp);
         printf(",\"median_ms\":%.9g}\n", (j->times[measured / 2] + j->times[(measured - 1) / 2]) / 2);

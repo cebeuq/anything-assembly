@@ -93,6 +93,15 @@ Run the isolated trusted referee (V1 hidden adversarial sweep + V2 `compute-sani
 | `sanitizer` | `boolean` | no | `true` | Run `compute-sanitizer` check |
 | `bench` | `boolean` | no | `true` | Run timed benchmark loop |
 | `l2_flush` | `boolean` | no | `true` | Flush L2 cache between timed iterations |
+| `params` | `object` | no | — | Contract parameters (replaces `bench_n`) |
+| `launches` | `object[]` | no | — | Full launch list (`entry`, `grid`, `block`, `smem`, `args`) |
+| `mode` | `string` | no | `"publish"` | `verify`, `bench` or `publish` |
+| `require_power_limit_w` | `number` | no | — | Refuse to measure unless the driver enforces a limit of at most this many watts |
+| `set_power_limit_w` | `number` | no | — | Set this limit first (needs root on the worker), restore the old one afterwards |
+| `hot` | `boolean` | no | `false` | Also time back-to-back calls after a soak, with power, energy and clocks |
+| `soak_ms` | `integer` | no | `350` | Soak before the hot window; implies `hot` |
+| `window_ms` | `integer` | no | `500` | Length of the hot window (`1500` if the driver only reports averaged power) |
+| `repeat_checks` | `integer` | no | `8` | Runs compared bit for bit in the determinism stage (minimum 8) |
 | `save` | `boolean` | no | `true` | Persist signed Claim Card under `.aasm/runs/` |
 
 ### `aasm_eval_batch`
@@ -108,6 +117,13 @@ Evaluate multiple PTX candidates in parallel across available GPUs and promote t
 | `bench_n` | `integer` | no | `8388608` | Benchmark problem size |
 | `gpus` | `integer[]` | no | auto-discover | GPU indices for parallel evaluation |
 | `gold_gpu` | `integer` | no | auto | Judge GPU for interleaved ABAB promotion |
+| `params` | `object` | no | — | Contract parameters (replaces `bench_n`) |
+| `require_power_limit_w` | `number` | no | — | Refuse to measure unless the driver enforces a limit of at most this many watts |
+| `set_power_limit_w` | `number` | no | — | Set this limit first (needs root on the worker), restore the old one afterwards |
+| `hot` | `boolean` | no | `false` | Also time back-to-back calls after a soak, with power, energy and clocks |
+| `soak_ms` | `integer` | no | `350` | Soak before the hot window; implies `hot` |
+| `window_ms` | `integer` | no | `500` | Length of the hot window (`1500` if the driver only reports averaged power) |
+| `repeat_checks` | `integer` | no | `8` | Runs compared bit for bit in the determinism stage (minimum 8) |
 | `save` | `boolean` | no | `true` | Persist batch result under `.aasm/runs/` |
 
 ### `aasm_sass_qualify`
@@ -154,6 +170,12 @@ Evaluate a multi-buffer, multi-launch `aasm-exec/1` program (including stateful 
 | `params` | `object` | no | — | Parameters for the registered contract family |
 | `device` | `integer` | no | `0` | GPU index |
 | `mode` | `string` | no | `"verify"` | Referee mode: `verify` or `publish` |
+| `require_power_limit_w` | `number` | no | — | Refuse to measure unless the driver enforces a limit of at most this many watts |
+| `set_power_limit_w` | `number` | no | — | Set this limit first (needs root on the worker), restore the old one afterwards |
+| `hot` | `boolean` | no | `false` | Also time back-to-back calls after a soak, with power, energy and clocks |
+| `soak_ms` | `integer` | no | `350` | Soak before the hot window; implies `hot` |
+| `window_ms` | `integer` | no | `500` | Length of the hot window (`1500` if the driver only reports averaged power) |
+| `repeat_checks` | `integer` | no | `8` | Runs compared bit for bit in the determinism stage (minimum 8) |
 | `save` | `boolean` | no | `true` | Persist signed Claim Card under `.aasm/runs/` |
 
 ---
@@ -182,10 +204,13 @@ Zero-dependency neural network roofline and assembly planner.
 
 | Parameter | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `target` | `string` | no | — | Built-in preset (`qwen3.5-0.8b`, `dinov2-vit-b14`, `llama-3-8b`, `qwen3-1.7b`, `ergo-1.1t`), local HF `config.json` path, or custom JSON spec. Omit to list presets & GPUs |
+| `target` | `string` | no | — | Built-in preset (`qwen3.5-0.8b`, `dinov2-vit-b14`, `llama-3-8b`, `qwen3-1.7b`, `ergo-1.1t`, `qwen4-35b-a3b`), local HF `config.json` path, or custom JSON spec. Omit to list presets & GPUs |
 | `gpu` | `string` | no | `"rtx3060"` | GPU profile (`rtx3060`, `rtx3090`, `rtx4090`, `a100-80g`, `cmp170hx`, `h100`) |
 | `batch_size` | `integer` | no | `1` | Decode tokens or vision images per batch |
 | `seq_len` | `integer` | no | preset default | Optional sequence or token count override |
+| `mode` | `string` | no | `"decode"` | `decode` or `prefill` (needs `seq_len`) |
+| `chunk` | `integer` | no | whole prompt | Prompt tokens per prefill pass |
+| `power_limit_w` | `number` | no | — | Also estimate the compute floor at this power limit |
 | `list_presets` | `boolean` | no | `false` | Return available presets and GPU profiles |
 | `save` | `boolean` | no | `false` | Save roofline plan to `.aasm/runs/` |
 | `root` | `string` | no | CWD | Optional workspace root for Evidence Store |

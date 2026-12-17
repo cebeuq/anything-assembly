@@ -47,7 +47,7 @@ You can collapse an entire layer—or an entire recurrent decode step—into one
 Load only the playbook that matches your target GPU and bottleneck:
 - Architecture: `arch/sm80` (A100), `arch/sm86` (RTX 3060 / 3090), `arch/sm89` (RTX 4090 / L40S), `arch/sm90` (H100 / H200 `sm_90a`), `arch/sm100` (B200 `sm_100a` `tcgen05` + TMEM), `arch/sm120` (RTX 5090 `sm_120` GDDR7 + FP4)
 - Methodology & Referee: `ladder`, `referee`
-- Patterns: `patterns/gated/deltanet`, `patterns/vision/image`, `patterns/w4a16/marlin`
+- Patterns: `patterns/prefill/gemm`, `patterns/flash/attention`, `patterns/gated/deltanet`, `patterns/vision/image`, `patterns/w4a16/marlin`
 
 ## Built-in PTX/SASS Primitives (`aasm primitives --verify`)
 

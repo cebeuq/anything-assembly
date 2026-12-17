@@ -22,6 +22,7 @@ typedef struct {
     uint32_t device, warmup, trials, checks;
     enum aasm_mode mode;
     int graph, displaced;
+    uint32_t soak_ms, window_ms;  /* 0 = no hot window */
 } aasm_run_config;
 
 typedef struct {

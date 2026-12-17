@@ -37,15 +37,17 @@ import json
 import os
 import re
 import shutil
+import secrets
 import struct
 import subprocess
 import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 try:
     from anything_assembly import contracts as C
@@ -180,6 +182,12 @@ class Job:
     contract_code: str | None = None
     contract_spec: dict[str, Any] | None = None
     ignored: list[str] = field(default_factory=list)
+    require_power_limit_w: float | None = None  # refuse to sign anything measured above this limit
+    set_power_limit_w: float | None = None      # set it first (root), restore afterwards
+    hot: bool = False                           # add a hot window: soak, then time back-to-back calls
+    soak_ms: int = 350
+    window_ms: int | None = None                # None: long enough for this driver's power sensor
+    repeat_checks: int = 0                      # determinism runs; never fewer than DETERMINISM_TRIALS
 
     @property
     def self_attested(self) -> bool:
@@ -188,6 +196,74 @@ class Job:
 
 # Request fields that used to let the caller choose what the referee measures against.
 _IGNORED_REQUEST_FIELDS = ("claimed_bytes_override", "claimed_flops_override", "seed", "bench_seed")
+
+
+_POWER_KEYS = ("require_power_limit_w", "set_power_limit_w", "hot", "soak_ms", "window_ms", "repeat_checks")
+
+
+def _power_options(req: dict[str, Any]) -> dict[str, Any]:
+    """The power, hot-window and repeatability fields of a request, checked, as Job arguments."""
+    out: dict[str, Any] = {}
+    for key in ("require_power_limit_w", "set_power_limit_w"):
+        if req.get(key) is not None:
+            watts = float(req[key])
+            if not 1.0 <= watts <= 10000.0:  # also rejects NaN
+                raise C.ContractError(f"{key} must be a limit in watts, got {req[key]!r}", "invalid_request")
+            out[key] = watts
+    for key, low, high in (("soak_ms", 0, 60000), ("window_ms", 50, 60000), ("repeat_checks", 1, 1000)):
+        if req.get(key) is not None:
+            if isinstance(req[key], bool) or not low <= int(req[key]) <= high:
+                raise C.ContractError(f"{key} must be in [{low}, {high}], got {req[key]!r}", "invalid_request")
+            out[key] = int(req[key])
+    out["hot"] = bool(req.get("hot", "soak_ms" in out or "window_ms" in out))
+    if "set_power_limit_w" in out:
+        out["require_power_limit_w"] = min(out["set_power_limit_w"], out.get("require_power_limit_w", 1e9))
+    return out
+
+
+class PowerPolicyError(RuntimeError):
+    """The GPU is not (provably) running at the power limit the caller asked for."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.code = message.split(":")[0]
+
+
+@contextmanager
+def power_policy(job: Job) -> Iterator[dict[str, Any]]:
+    """Hold the requested power limit for the body (call with the GPU lock held) and report it.
+
+    Raises :class:`PowerPolicyError` before any work if the limit cannot be set or proven.
+    """
+    start = physics.capture_telemetry(job.device)
+    report: dict[str, Any] = {
+        "required_w": job.require_power_limit_w, "set_w": job.set_power_limit_w,
+        "default_w": start["default_power_limit_w"], "previous_w": start["power_limit_w"],
+    }
+    if job.set_power_limit_w is not None:
+        default = start["default_power_limit_w"]
+        if default is None or start["power_limit_w"] is None:
+            raise PowerPolicyError("power_limit_unreadable: cannot set a limit that could not be restored")
+        if job.set_power_limit_w > default + physics.POWER_TOLERANCE_W:
+            raise PowerPolicyError(f"power_limit_above_default: {job.set_power_limit_w:g} W, default {default:g} W")
+    try:
+        if job.set_power_limit_w is not None:
+            error = physics.set_power_limit(job.device, job.set_power_limit_w)
+            if error:
+                raise PowerPolicyError(error)
+            start = physics.capture_telemetry(job.device)
+        if job.require_power_limit_w is not None:
+            error = physics.check_power_limit(start, job.require_power_limit_w)
+            if error:
+                raise PowerPolicyError(f"{error}: enforced {start['enforced_power_limit_w']} W, "
+                                       f"required at most {job.require_power_limit_w:g} W")
+        report["enforced_w"] = start["enforced_power_limit_w"]
+        yield report
+    finally:
+        if job.set_power_limit_w is not None:
+            now = physics.capture_telemetry(job.device)["power_limit_w"]
+            if now != report["previous_w"]:
+                report["restore_error"] = physics.set_power_limit(job.device, report["previous_w"])
 
 
 def job_from_request(req: dict[str, Any]) -> Job:
@@ -269,6 +345,7 @@ def job_from_request(req: dict[str, Any]) -> Job:
         contract_code=str(code) if code else None,
         contract_spec=req.get("contract_spec"),
         ignored=[k for k in _IGNORED_REQUEST_FIELDS if req.get(k) is not None],
+        **_power_options(req),
     )
 
 
@@ -340,6 +417,8 @@ class Session:
         self._n = 0
 
     # ---- contract, plan, fixtures ----------------------------------------------------
+        self.power: dict[str, Any] = {}
+        self.hot: dict[str, Any] | None = None
 
     @property
     def trust_tier(self) -> str:
@@ -416,7 +495,7 @@ class Session:
             bench_mode = job.mode if job.mode in ("bench", "publish") else "bench"
             self.bench_cfg = C.validate_run({
                 "device": job.device, "mode": bench_mode, "graph": job.graph, "cache": job.cache,
-                "warmup": job.warmup, "trials": job.trials, "checks": checks,
+                "warmup": job.warmup, "trials": job.trials, "checks": checks, **self.hot_cfg(jitter=True),
             }).to_dict()
         except C.ContractError as exc:
             return _st(FAIL, exc.code, message=str(exc))
@@ -426,6 +505,18 @@ class Session:
             plan_hash=self.plan_hash, oracle=inst.contract.oracle, policy_hash=inst.policy_hash,
             trust_tier=self.trust_tier, oracle_mode=inst.oracle_mode,
         )
+
+    def hot_cfg(self, jitter: bool = False) -> dict[str, int]:
+        """Runner fields for the hot window (none when not asked for)."""
+        job = self.job
+        if not job.hot:
+            return {}
+        window = job.window_ms
+        if window is None:  # power.draw alone is a one-second average, so it needs a longer window
+            fields = physics.telemetry_fields(physics.smi_target(job.device))
+            window = 500 if "power_instant_w" in fields else 1500
+        # A kernel cannot know when the timed window opens.
+        return {"soak_ms": job.soak_ms + (secrets.randbelow(job.soak_ms // 8 + 1) if jitter else 0), "window_ms": window}
 
     # ---- running the native runner ---------------------------------------------------
 
@@ -489,7 +580,7 @@ class Session:
         if v.get("input_immutability_ok") is False or v.get("inputs_immutable") is False or v.get("stage") == "input_immutability":
             return _st(FAIL, "input_mutated", **info)
         if v.get("deterministic") is False or v.get("stage") == "determinism":
-            return _st(FAIL, "nondeterministic_output", **info, needs_diagnosis=True)
+            return _st(FAIL, "nondeterministic_output", **info, needs_diagnosis=True, drift=self.drift(run, inst))
         if v["verdict"] == "FAIL":
             return _st(FAIL, "runner_rejected", **info)
 
@@ -527,7 +618,24 @@ class Session:
                     reason = "stale_state"
                 return _st(FAIL, reason, **info, buffer=b.name, compare=_slim(report), output_sha256=digests)
         return _st(PASS, None, **info, output_sha256=digests, compare=reports, checked_trials=len(checked),
-                   trial_ms=v.get("trial_ms"), median_ms=v.get("median_ms"))
+                   trial_ms=v.get("trial_ms"), median_ms=v.get("median_ms"), hot=v.get("hot"))
+
+    @staticmethod
+    def drift(run: dict[str, Any], inst: C.ContractInstance) -> dict[str, Any]:
+        """How far apart two runs on the same input were, from the pair of outputs the runner kept."""
+        out: dict[str, Any] = {}
+        for b in inst.contract.buffers:
+            pair = [run["out_dir"] / f"{b.name}.drift_{side}.bin" for side in "ab"]
+            if not all(p.is_file() for p in pair):
+                continue
+            one, two = (p.read_bytes() for p in pair)
+            size = C.DTYPES[b.dtype].itemsize
+            at = [i for i in range(0, len(one), size) if one[i:i + size] != two[i:i + size]]
+            ulps = [C.ulp_distance(b.dtype, one[i:i + size], two[i:i + size]) for i in at[:100_000]]
+            known = [u for u in ulps if u is not None]
+            out[b.name] = {"elements": len(at), "of": len(one) // size, "max_ulp": max(known) if known else None,
+                           "first_index": at[0] // size if at else None}
+        return out
 
     def diagnose(self, case: _Case, plan: C.Plan, run_cfg: dict[str, Any], fx_dir: Path) -> tuple[str, dict[str, Any]]:
         """Tell an unwritten output from real nondeterminism.
@@ -685,11 +793,24 @@ class Session:
             return _st(ERROR, exc.code, message=str(exc)), not_reached
         fx = self.write_fixtures("bench", case)
         before = physics.capture_telemetry(job.device)
-        res = self.checked_run("bench", "bench", case, plan, self.bench_cfg, fx, timeout=600.0, pinned=self.plan_hash)
+        sampler = physics.PowerSampler(job.device) if job.hot or job.require_power_limit_w is not None else None
+        try:
+            res = self.checked_run("bench", "bench", case, plan, self.bench_cfg, fx, timeout=600.0, pinned=self.plan_hash)
+        finally:
+            rows = sampler.stop() if sampler else []
         after = physics.capture_telemetry(job.device)
         shutil.rmtree(fx, ignore_errors=True)
         if res["verdict"] != PASS:
             return res, not_reached
+        limits = [snap["enforced_power_limit_w"] for snap in (before, *(s for _, s in rows), after)]
+        seen = [w for w in limits if w is not None]
+        self.power.update(enforced_w=before["enforced_power_limit_w"], enforced_min_w=min(seen, default=None),
+                          enforced_max_w=max(seen, default=None))
+        if job.require_power_limit_w is not None:
+            if limits[0] is None or limits[-1] is None:
+                return _st(FAIL, "power_limit_unreadable", power=dict(self.power)), not_reached
+            if max(seen) > job.require_power_limit_w + physics.POWER_TOLERANCE_W:
+                return _st(FAIL, "power_limit_raised_during_run", power=dict(self.power)), not_reached
         trial_ms = res["detail"].get("trial_ms")
         if not isinstance(trial_ms, list) or not trial_ms or any(not isinstance(t, (int, float)) or t <= 0 for t in trial_ms):
             return _st(ERROR, "no_timing", **res["detail"]), not_reached
@@ -698,7 +819,7 @@ class Session:
                              telemetry_warnings=physics.telemetry_warnings(before, after), cache=self.bench_cfg["cache"])
         inst = case[0]
         sol = physics.speed_of_light(
-            read_bytes=int(inst.read_bytes() * self.fault.get("claimed_bytes_scale", 1)),
+            read_bytes=int(inst.read_bytes(case[1]) * self.fault.get("claimed_bytes_scale", 1)),
             write_bytes=int(inst.write_bytes() * self.fault.get("claimed_bytes_scale", 1)),
             flops=inst.flops * self.fault.get("claimed_flops_scale", 1),
             flop_class=inst.flop_class,
@@ -707,7 +828,28 @@ class Session:
         )
         judged = physics.judge_physics(res["detail"]["median_ms"], sol)
         phys = _st(judged.pop("verdict"), judged.pop("reason"), **judged, sol=sol)
+        if job.hot:
+            hot = res["detail"].get("hot")
+            if not isinstance(hot, dict):
+                return _st(ERROR, "runner_has_no_hot_window", **res["detail"]), not_reached
+            self.hot = self.hot_report(hot, rows, sol)
+            if self.hot["physics"]["verdict"] == FAIL and phys["verdict"] != FAIL:
+                phys = _st(FAIL, "hot_" + self.hot["physics"]["reason"], **phys["detail"])
+                phys["detail"]["investigate"] = self.hot["physics"]["investigate"]
         return res, phys
+
+    def hot_report(self, hot: dict[str, Any], rows: list[tuple[float, dict[str, Any]]], cold_sol: dict[str, Any]) -> dict[str, Any]:
+        """The signed ``hot`` block: timing, steadiness, energy, and the same physics check as the cold run.
+
+        No L2 flush runs between hot calls, so only bytes beyond one L2 are compulsory here.
+        """
+        sol = physics.speed_of_light(
+            read_bytes=cold_sol["read_bytes"], write_bytes=cold_sol["write_bytes"], flops=cold_sol["flops"],
+            flop_class=cold_sol["flop_class"], ceilings=physics.hw_ceilings(self.job.device), cache="deployment")
+        same_limit = (self.power.get("enforced_max_w") or 0) - (self.power.get("enforced_min_w") or 0) <= physics.POWER_TOLERANCE_W
+        return {**hot, "steady": baseline.settled(hot) and same_limit, "physics": physics.judge_physics(hot["median_ms"], sol),
+                "power": physics.power_metrics(rows, hot, flops=cold_sol["flops"],
+                                               dram_bytes=cold_sol["read_bytes"] + cold_sol["write_bytes"])}
 
 
 def _pipeline(s: Session, st: dict[str, dict[str, Any]]) -> None:
@@ -724,9 +866,10 @@ def _pipeline(s: Session, st: dict[str, dict[str, Any]]) -> None:
     st["adversarial"] = s.adversarial()
     if st["adversarial"]["verdict"] != PASS:
         return
+    repeats = max(DETERMINISM_TRIALS, job.repeat_checks)
     res = s.checked_run(
         "determinism", "determinism", s.primary, s.plan,
-        s._cfg(cache=job.cache, trials=DETERMINISM_TRIALS, checks=DETERMINISM_TRIALS), fx, pinned=s.plan_hash,
+        s._cfg(cache=job.cache, trials=repeats, checks=repeats), fx, pinned=s.plan_hash,
     )
     if res["verdict"] == PASS and res["detail"]["output_sha256"] != first_digests:
         res = _st(FAIL, "cross_process_mismatch", first_process=first_digests, second_process=res["detail"]["output_sha256"])
@@ -795,6 +938,7 @@ def _finish(s: Session, st: dict[str, dict[str, Any]], backend: str) -> dict[str
             "active_blocks_per_sm": (build0.get("occupancy_256t") or {}).get("active_blocks_per_sm"),
             "physics_ok": verdicts["physics"] != FAIL,
             "telemetry_warnings": bench_d.get("telemetry_warnings"),
+            "hot_median_ms": round(s.hot["median_ms"], 5) if s.hot else None,
         }
 
     evidence = _jsonable({"stages": st, "runs": s.evidence, "ignored_fields": job.ignored, "backend": backend})
@@ -822,6 +966,7 @@ def _finish(s: Session, st: dict[str, dict[str, Any]], backend: str) -> dict[str
                 "sol_pct": bench_report["sol_pct"] if bench_report else None,
                 "sol_status": bench_report["sol_status"] if bench_report else None,
                 "program": {"version": C.EXEC_VERSION, "contract": inst.contract_dict, "plan": s.plan.to_dict()},
+                "power": s.power, "hot": s.hot, "repeat_checks": max(DETERMINISM_TRIALS, job.repeat_checks),
             }),
         )
         claim = sign.sign_claim_payload(payload)
@@ -877,6 +1022,8 @@ def _finish(s: Session, st: dict[str, dict[str, Any]], backend: str) -> dict[str
         "v2_detail": san if san != SKIPPED else f"skipped ({st['sanitizer']['reason']})",
         "physics_ok": verdicts["physics"] != FAIL,
         "bench": bench_report,
+        "power": _jsonable(s.power),
+        "hot": _jsonable(s.hot),
         "claim_card": card,
         "claim": claim,
         "evidence": evidence,
@@ -912,14 +1059,17 @@ def evaluate_job(job: Job, fault: dict[str, Any] | None = None) -> dict[str, Any
         res = _early_failure("gpu_quarantined", f"GPU {job.device} is quarantined", "device")
         res["rejected_reason"] = f"GPU {job.device} is quarantined"
         return res
-    if job.mode != "verify":
-        physics.ensure_probed(job.device)  # takes the GPU lock itself, so do it before ours
+    if job.mode != "verify" or job.require_power_limit_w is not None:
+        physics.ensure_probed(job.device)  # takes the GPU lock itself, so do it before ours (and before any new limit)
     st = {name: _st(SKIPPED, "not_reached") for name in STAGES}
     with tempfile.TemporaryDirectory(dir=str(physics._resolve_cache_dir()), prefix="eval_") as td:
         session = Session(job, Path(td), fault)
         with physics.get_gpu_lock(job.device):
             try:
-                _pipeline(session, st)
+                with power_policy(job) as session.power:
+                    _pipeline(session, st)
+            except PowerPolicyError as exc:
+                return _early_failure(exc.code, str(exc), "power")
             except C.ContractError as exc:
                 stage = next((n for n in STAGES if st[n]["reason"] == "not_reached"), "compile")
                 st[stage] = _st(ERROR, exc.code, message=str(exc))
@@ -984,6 +1134,7 @@ def evaluate_exec(body: dict[str, Any]) -> dict[str, Any]:
             checks=run.checks if run else None,
             fixed_plan=spec.plan.to_dict(),
             submitted_contract=spec.contract.to_dict(),
+            **_power_options(body),
         )
     except C.ContractError as exc:
         return _early_failure(exc.code, str(exc))
@@ -997,7 +1148,7 @@ def evaluate_exec(body: dict[str, Any]) -> dict[str, Any]:
 # ======================================================================================
 
 _SHARED_BATCH_KEYS = ("contract", "contract_code", "contract_spec", "bench_n", "params", "test_shapes",
-                      "adversarial_params", "trials", "warmup", "checks", "cache", "graph", "scratch")
+                      "adversarial_params", "trials", "warmup", "checks", "cache", "graph", "scratch", *_POWER_KEYS)
 _CANDIDATE_KEYS = ("entry", "ptx", "cubin_b64", "images", "launches", "grid", "grid_x", "args", "kind", "scratch")
 
 
@@ -1037,7 +1188,7 @@ def promote_on_judge(req: dict[str, Any], baseline_cand: dict[str, Any], challen
     physics.ensure_probed(gold_gpu)
     with tempfile.TemporaryDirectory(dir=str(physics._resolve_cache_dir()), prefix="judge_") as td:
         sessions = [Session(job, Path(td) / side) for job, side in zip(jobs, "ab")]
-        with physics.get_gpu_lock(gold_gpu):
+        with physics.get_gpu_lock(gold_gpu), power_policy(jobs[0]) as power:
             for sess, cand in zip(sessions, (baseline_cand, challenger_cand)):
                 res = sess.compile()
                 if res["verdict"] == PASS:
@@ -1055,28 +1206,37 @@ def promote_on_judge(req: dict[str, Any], baseline_cand: dict[str, Any], challen
             shared_case = sa.primary  # identical hidden inputs and reference for both sides
             fx = sa.write_fixtures("ab", shared_case)
             cfg = sa._cfg(mode="bench", cache=jobs[0].cache, warmup=int(req.get("ab_warmup", 2)),
-                          trials=int(req.get("ab_trials", 5)), checks=1)
+                          trials=int(req.get("ab_trials", 5)), checks=1, **sa.hot_cfg())
             failure: dict[str, Any] = {}
+            starts: dict[str, list[dict[str, Any]]] = {"a": [], "b": []}
+            unsettled: list[str] = []
 
             def block(sess: Session, plan: C.Plan, name: str) -> float:
+                starts["a" if sess is sa else "b"].append(physics.capture_telemetry(gold_gpu))
                 res = sess.checked_run("bench", "ab", shared_case, plan, cfg, fx, timeout=300.0, pinned=sess.plan_hash)
-                if res["verdict"] != PASS or not res["detail"].get("median_ms"):
-                    failure.update(name=name, reason=res["reason"], detail=_jsonable(res))
+                timing = res["detail"].get("hot") if sess.job.hot else res["detail"]
+                if res["verdict"] != PASS or not (timing or {}).get("median_ms"):
+                    failure.update(name=name, reason=res["reason"] or "no_timing", detail=_jsonable(res))
                     raise RuntimeError(name)
-                return float(res["detail"]["median_ms"])
+                if sess.job.hot and not baseline.settled(timing):
+                    unsettled.append(name)
+                return float(timing["median_ms"])
 
             try:
                 report = baseline.interleaved_ab(
                     lambda: block(sa, sa.plan, baseline_cand["name"]),
                     lambda: block(sb, sb.plan, challenger_cand["name"]),
-                    rounds=int(req.get("ab_rounds", 7)), pattern="ABBA",
+                    rounds=int(req.get("ab_rounds", 8 if jobs[0].hot else 7)), pattern="ABBA",
                 )
             except RuntimeError:
                 return {**out, "error": f"{failure['name']} failed during A/B: {failure['reason']}", "detail": failure["detail"]}
             inst = shared_case[0]
-            sol = physics.speed_of_light(read_bytes=inst.read_bytes(), write_bytes=inst.write_bytes(), flops=inst.flops,
-                                         flop_class=inst.flop_class, ceilings=physics.hw_ceilings(gold_gpu), cache=cfg["cache"])
+            sol = physics.speed_of_light(read_bytes=inst.read_bytes(shared_case[1]), write_bytes=inst.write_bytes(), flops=inst.flops,
+                                         flop_class=inst.flop_class, ceilings=physics.hw_ceilings(gold_gpu),
+                                         cache="deployment" if jobs[0].hot else cfg["cache"])
             judged = physics.judge_physics(report["challenger_median_ms"], sol)
+            fair = baseline.same_conditions(starts["a"], [*starts["b"], physics.capture_telemetry(gold_gpu)],
+                                            jobs[0].require_power_limit_w) if jobs[0].hot or jobs[0].require_power_limit_w else None
     out.update(
         baseline_median_ms=round(report["baseline_median_ms"], 5),
         challenger_median_ms=round(report["challenger_median_ms"], 5),
@@ -1087,7 +1247,9 @@ def promote_on_judge(req: dict[str, Any], baseline_cand: dict[str, Any], challen
         ci95_high=round(report["ci95_high"], 4),
         speedup_lower_bound=round(report["speedup_lower_bound"], 4),
         threshold=report["threshold"],
-        promoted=bool(report["promoted"] and judged["verdict"] != FAIL),
+        promoted=bool(report["promoted"] and judged["verdict"] != FAIL and (fair is None or fair["ok"]) and not unsettled),
+        unsettled_blocks=unsettled,
+        conditions=fair, power=_jsonable(power), timing="hot" if jobs[0].hot else "cold",
         order=report["order"],
         n_pairs=report["n_pairs"],
         baseline_plan=sa.plan.to_dict()["launches"],
@@ -1120,7 +1282,10 @@ def eval_batch_parallel(req: dict[str, Any]) -> dict[str, Any]:
     gold_ab = None
     if len(passing) >= 2:
         by_name = {c["name"]: c for c in candidates}
-        gold_ab = promote_on_judge(req, by_name[passing[1]["name"]], by_name[passing[0]["name"]], gold_gpu)
+        try:
+            gold_ab = promote_on_judge(req, by_name[passing[1]["name"]], by_name[passing[0]["name"]], gold_gpu)
+        except PowerPolicyError as exc:
+            gold_ab = {"gold_gpu": gold_gpu, "promoted": False, "error": str(exc)}
     return {
         "ok": len(passing) > 0,
         "parallel_wall_ms": round(parallel_wall_ms, 1),
@@ -1603,6 +1768,8 @@ class SimulatedHost:
         self.tools = {"ptxas", "compute-sanitizer"}
         self.calls: list[list[str]] = []
         self._flags: set[str] = set()
+        self.power = {"limit": 350.0, "default": 350.0, "root": False, "old_driver": False, "readable": True, "temp": 55.0}
+        self._hot: dict[str, Any] | None = None
 
     def __enter__(self) -> "SimulatedHost":
         return self
@@ -1630,8 +1797,19 @@ class SimulatedHost:
         prog = os.path.basename(cmd[0])
         if prog == "nvidia-smi":
             query = next((c for c in cmd if c.startswith("--query-gpu=")), "")
-            if "clocks.sm" in query:
-                return 0, "2100, 2100, 55, 250.0, 350.0, 99\n", ""
+            if "-pl" in cmd:
+                if not self.power["root"]:
+                    return 4, "Changing power management limit: Insufficient Permissions\n", ""
+                self.power["limit"] = float(cmd[cmd.index("-pl") + 1])
+                return 0, f"Power limit was set to {self.power['limit']:.2f} W\n", ""
+            if "clocks.current.sm" in query:
+                names = query.split("=", 1)[1].split(",")
+                new_only = ("clocks_event_reasons.active", "power.draw.instant")
+                bad = next((n for n in names if self.power["old_driver"] and n in new_only), None)
+                if bad:
+                    return 2, f'Field "{bad}" is not a valid field to query.\n', ""
+                row = self._telemetry()
+                return 0, ", ".join(str(row[n]) for n in names) + "\n", ""
             if "driver_version" in query:
                 return 0, "0, GPU-00000000-5111-0000-0000-000000000000, Simulated GPU, 0.0-sim, 8.6\n", ""
             return 0, "0, GPU-00000000-5111-0000-0000-000000000000, Simulated GPU, 8.6, 24576\n", ""
@@ -1650,6 +1828,25 @@ class SimulatedHost:
         if prog == "aasm_run":
             return self._runner(cmd)
         return -127, "", f"executable not found: {cmd[0]}"
+
+    def _telemetry(self) -> dict[str, Any]:
+        limit = self.power["limit"] if self.power["readable"] else "[N/A]"
+        return {
+            "clocks.current.sm": 2100, "clocks.max.sm": 2100, "clocks.current.memory": 9501, "temperature.gpu": self.power["temp"],
+            "power.draw": 250.0, "power.draw.instant": 250.0, "power.limit": limit, "enforced.power.limit": limit,
+            "power.default_limit": self.power["default"], "utilization.gpu": 99,
+            "clocks_event_reasons.active": "0x0000000000000000", "clocks_throttle_reasons.active": "0x0000000000000000",
+        }
+
+    def power_rows(self) -> list[tuple[float, dict[str, Any]]]:
+        """What the 20 ms sampler would have seen during the last hot window: pinned at the limit."""
+        if self._hot is None:
+            return []
+        draw, t0, t1 = self.power["limit"] - 1.0, self._hot["begin_unix"], self._hot["end_unix"]
+        n = max(2, int((t1 - t0) / 0.02))
+        row = {**dict.fromkeys(physics.TELEMETRY_FIELDS), "clock_mhz": 1500.0, "enforced_power_limit_w": self.power["limit"],
+               "power_w": draw, "power_instant_w": None if self.power["old_driver"] else draw, "event_reasons": 0x4}
+        return [(t0 + (t1 - t0) * i / (n - 1), dict(row)) for i in range(n)]
 
     def _ptxas(self, cmd: list[str]) -> tuple[int, str, str]:
         if "--version" in cmd:
@@ -1771,6 +1968,10 @@ class SimulatedHost:
                 if first is None:
                     first = snap
                 elif snap != first:
+                    for name in writable:
+                        if snap[name] != first[name]:
+                            (out_dir / f"{name}.drift_a.bin").write_bytes(first[name])
+                            (out_dir / f"{name}.drift_b.bin").write_bytes(snap[name])
                     return fail("determinism", deterministic=False)
                 if trial >= 0:
                     for name, data in snap.items():
@@ -1781,7 +1982,18 @@ class SimulatedHost:
             if trial >= 0:
                 trial_ms.append(base_ms * (1.0 + 0.004 * ((trial * 7) % 5)))
         ordered = sorted(trial_ms)
+        self._hot, extra = None, {}
+        if run.window_ms:
+            ms, now = base_ms * 1.1, time.time()  # a capped card is a little slower than a cold one
+            calls = max(16, int(run.window_ms / ms))
+            self._hot = {
+                "calls": calls, "median_ms": ms, "p10_ms": ms, "p90_ms": ms, "half_median_ms": [ms, ms],
+                "soak_calls": max(1, int(run.soak_ms / ms)), "soak_tail_ms": ms, "window_ms": calls * ms, "duty": 1.0,
+                "begin_unix": now, "end_unix": now + calls * ms / 1e3,
+            }
+            extra = {"hot": self._hot}
         return 0, {
+            **extra,
             "ok": True, "verdict": "PASS", "stage": "complete", "mode": run.mode, "device": run.device, **flags,
             "cuda_error": None, "l2_flush": run.cache == "displaced", "use_graph": run.graph,
             "output_hashes": {name: crypto.sha256_hex(data)[:16] for name, data in (first or {}).items()},

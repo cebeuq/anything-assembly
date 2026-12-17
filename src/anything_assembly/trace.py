@@ -143,6 +143,8 @@ def _dtype_compute_ceiling_tflops(gpu: dict[str, Any], dtype: str, op_kind: str)
             return float(gpu.get("tc_fp8_tflops") or gpu["tc_fp16_fp32acc_tflops"])
         if dtype in {"f16", "bf16"}:
             return float(gpu["tc_fp16_fp32acc_tflops"])
+        if dtype in {"i8", "u8"}:
+            return float(gpu.get("int8_int32_tops") or 2 * gpu["tc_fp16_fp16acc_tflops"])
         return float(gpu["simt_fp32_tflops"])
     return float(gpu["simt_fp32_tflops"])
 

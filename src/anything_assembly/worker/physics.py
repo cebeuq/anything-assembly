@@ -22,6 +22,7 @@ import glob
 import importlib.metadata
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -49,6 +50,7 @@ FLOP_CLASS_KEYS: dict[str, str] = {
     "tensor_f16_f32": "tensor_f16_f32_tflops",
     "tensor_f16_f16": "tensor_f16_f16_tflops",
     "tensor_fp8_f32": "tensor_fp8_f32_tflops",
+    "tensor_i8_i32": "tensor_i8_i32_tops",
 }
 
 
@@ -457,6 +459,7 @@ def resolve_default_device(requested: Any = None) -> int:
 def gpu_identity(dev_idx: int) -> dict[str, Any]:
     """UUID, name, driver version and compute capability of one GPU (None when unknown)."""
     ident: dict[str, Any] = {"index": dev_idx, "uuid": None, "name": None, "driver": None, "compute_cap": None}
+    target = smi_target(dev_idx)
     rc, out, _, _ = run_cmd(
         ["nvidia-smi", "--query-gpu=index,uuid,name,driver_version,compute_cap", "--format=csv,noheader,nounits"],
         timeout=5.0,
@@ -465,7 +468,7 @@ def gpu_identity(dev_idx: int) -> dict[str, Any]:
         return ident
     for line in out.strip().splitlines():
         parts = [p.strip() for p in line.split(",")]
-        if len(parts) >= 4 and parts[0].isdigit() and int(parts[0]) == dev_idx:
+        if len(parts) >= 4 and target in (parts[0], parts[1].lower().replace("gpu-", "GPU-", 1)):
             ident.update(uuid=parts[1], name=parts[2], driver=parts[3], compute_cap=parts[4] if len(parts) > 4 else None)
     return ident
 
@@ -477,24 +480,186 @@ def _num(text: str) -> float | None:
         return None
 
 
-def capture_telemetry(dev_idx: int) -> dict[str, Any]:
-    """Clock, temperature and power of one GPU right now. Missing readings are None."""
-    fields = ("clocks.sm", "clocks.max.sm", "temperature.gpu", "power.draw", "power.limit", "utilization.gpu")
-    keys = ("clock_mhz", "max_clock_mhz", "temp_c", "power_w", "power_limit_w", "util_pct")
-    snap: dict[str, Any] = {"ok": False, "device": dev_idx, **{k: None for k in keys}}
-    rc, out, _, _ = run_cmd(
-        ["nvidia-smi", "-i", str(dev_idx), "--query-gpu=" + ",".join(fields), "--format=csv,noheader,nounits"],
-        timeout=5.0,
-    )
-    if rc != 0 or not out.strip():
-        return snap
-    parts = [p.strip() for p in out.strip().splitlines()[0].split(",")]
-    for key, text in zip(keys, parts):
-        snap[key] = _num(text)
-    snap["ok"] = True
-    clock, max_clock = snap["clock_mhz"], snap["max_clock_mhz"]
-    snap["clock_fraction"] = round(clock / max_clock, 4) if clock and max_clock else None
+# ---- telemetry and power -----------------------------------------------------------------
+
+# Reading -> nvidia-smi field names, newest first. The first name the driver accepts is used.
+TELEMETRY_FIELDS: dict[str, tuple[str, ...]] = {
+    "clock_mhz": ("clocks.current.sm",),
+    "max_clock_mhz": ("clocks.max.sm",),
+    "mem_clock_mhz": ("clocks.current.memory",),
+    "temp_c": ("temperature.gpu",),
+    "power_w": ("power.draw",),
+    "power_instant_w": ("power.draw.instant",),
+    "power_limit_w": ("power.limit",),
+    "enforced_power_limit_w": ("enforced.power.limit",),
+    "default_power_limit_w": ("power.default_limit",),
+    "util_pct": ("utilization.gpu",),
+    "event_reasons": ("clocks_event_reasons.active", "clocks_throttle_reasons.active"),
+}
+EVENT_BITS = {"power_capped": 0x4, "hw_slowdown": 0x8, "sw_thermal": 0x20, "hw_thermal": 0x40, "power_brake": 0x80}
+POWER_TOLERANCE_W = 0.5
+_BAD_FIELD = re.compile(r'Field "([^"]+)" is not a valid field')
+_FIELD_CACHE: dict[str, dict[str, str]] = {}
+
+
+def smi_target(dev_idx: int) -> str:
+    """How to name this CUDA device to nvidia-smi: by the UUID the runner reported, else by index.
+
+    CUDA may order GPUs by speed and nvidia-smi orders them by PCI address, so the same
+    number can mean two different cards.
+    """
+    raw = str((_profiles().get(dev_idx) or {}).get("uuid") or "").lower()
+    if re.fullmatch(r"[0-9a-f]{32}", raw):
+        return f"GPU-{raw[:8]}-{raw[8:12]}-{raw[12:16]}-{raw[16:20]}-{raw[20:]}"
+    return str(dev_idx)
+
+
+def _smi_query(target: str, fields: list[str]) -> list[str]:
+    return ["nvidia-smi", "-i", target, "--query-gpu=" + ",".join(fields), "--format=csv,noheader,nounits"]
+
+
+def telemetry_fields(target: str) -> dict[str, str]:
+    """The field names this driver accepts: ask, and replace or drop each one it rejects."""
+    cached = _FIELD_CACHE.get(target) if _HOST.get() is None else None
+    if cached:
+        return cached
+    names = {k: list(v) for k, v in TELEMETRY_FIELDS.items()}
+    for _ in range(sum(map(len, names.values()))):
+        use = {k: v[0] for k, v in names.items() if v}
+        rc, out, err, _ = run_cmd(_smi_query(target, list(use.values())), timeout=5.0)
+        if rc == 0 and out.strip():
+            if _HOST.get() is None:
+                _FIELD_CACHE[target] = use
+            return use
+        bad = _BAD_FIELD.search(out + err)
+        key = next((k for k, v in use.items() if bad and v == bad.group(1)), None)
+        if key is None:
+            return {}
+        names[key].pop(0)
+    return {}
+
+
+def _parse_telemetry(use: dict[str, str], line: str) -> dict[str, Any]:
+    snap: dict[str, Any] = dict.fromkeys(TELEMETRY_FIELDS)
+    for key, text in zip(use, (p.strip() for p in line.split(","))):
+        try:
+            snap[key] = int(text, 16) if key == "event_reasons" else _num(text)
+        except ValueError:
+            pass
     return snap
+
+
+def capture_telemetry(dev_idx: int) -> dict[str, Any]:
+    """Clocks, temperature, power and limits of one GPU right now. Missing readings are None."""
+    target = smi_target(dev_idx)
+    use = telemetry_fields(target)
+    rc, out = -1, ""
+    if use:
+        rc, out, _, _ = run_cmd(_smi_query(target, list(use.values())), timeout=5.0)
+    ok = rc == 0 and bool(out.strip())
+    snap = {"ok": ok, "device": dev_idx, **_parse_telemetry(use, out.strip().splitlines()[0] if ok else "")}
+    clock, max_clock = snap["clock_mhz"], snap["max_clock_mhz"]
+    if ok:
+        snap["clock_fraction"] = round(clock / max_clock, 4) if clock and max_clock else None
+    return snap
+
+
+def check_power_limit(snap: dict[str, Any], required_w: float) -> str | None:
+    """None if the enforced limit is at or below ``required_w``. An unreadable limit is a refusal."""
+    enforced = snap.get("enforced_power_limit_w")
+    if enforced is None:
+        return "power_limit_unreadable"
+    return "power_limit_above_required" if enforced > required_w + POWER_TOLERANCE_W else None
+
+
+def set_power_limit(dev_idx: int, watts: float) -> str | None:
+    """Set the limit (needs root) and read it back. Returns an error string, or None once enforced."""
+    before = capture_telemetry(dev_idx)
+    default = before.get("default_power_limit_w")
+    if default is None or before.get("power_limit_w") is None:
+        return "power_limit_unreadable"
+    if watts > default + POWER_TOLERANCE_W:
+        return f"power_limit_above_default: {watts:g} W asked, default is {default:g} W"
+    rc, out, err, _ = run_cmd(["nvidia-smi", "-i", smi_target(dev_idx), "-pl", f"{watts:g}"], timeout=15.0)
+    text = (out + err).strip()
+    if rc != 0:
+        code = "power_limit_permission_denied" if "permission" in text.lower() else "power_limit_rejected"
+        return f"{code}: {text[-200:]}"
+    got = capture_telemetry(dev_idx).get("enforced_power_limit_w")
+    if got is None or abs(got - watts) > POWER_TOLERANCE_W:
+        return f"power_limit_not_enforced: asked {watts:g} W, driver enforces {got} W"
+    return None
+
+
+class PowerSampler:
+    """One long-lived ``nvidia-smi --loop-ms``. Rows carry the tool's own timestamp, so pipe
+    buffering cannot shift them against the runner's window."""
+
+    def __init__(self, dev_idx: int, period_ms: int = 20) -> None:
+        self.rows: list[tuple[float, dict[str, Any]]] = []
+        self._proc: subprocess.Popen[str] | None = None
+        host = _HOST.get()
+        self._host_rows = getattr(host, "power_rows", None)
+        target = smi_target(dev_idx)
+        self.fields = telemetry_fields(target)
+        if host is not None or not self.fields:
+            return
+        cmd = _smi_query(target, ["timestamp", *self.fields.values()]) + [f"--loop-ms={period_ms}"]
+        try:
+            self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        except OSError:
+            return
+        self._thread = threading.Thread(target=self._read, daemon=True)
+        self._thread.start()
+
+    def _read(self) -> None:
+        assert self._proc is not None and self._proc.stdout is not None
+        for line in self._proc.stdout:
+            stamp, _, rest = line.partition(",")
+            try:
+                whole, frac = stamp.strip().rsplit(".", 1)
+                at = time.mktime(time.strptime(whole, "%Y/%m/%d %H:%M:%S")) + float("0." + frac)
+            except ValueError:
+                continue
+            self.rows.append((at, _parse_telemetry(self.fields, rest)))
+
+    def stop(self) -> list[tuple[float, dict[str, Any]]]:
+        if self._proc is not None:
+            self._proc.terminate()
+            try:
+                self._proc.wait(5)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+            self._thread.join(5)
+        return self._host_rows() if self._host_rows else self.rows
+
+
+def power_metrics(rows: list[tuple[float, dict[str, Any]]], hot: dict[str, Any], *, flops: float,
+                  dram_bytes: float | None) -> dict[str, Any]:
+    """Power, clock and energy over the runner's hot window. ``status`` says whether to trust them."""
+    begin, end, calls = hot["begin_unix"], hot["end_unix"], hot["calls"]
+    inside = [s for at, s in rows if begin <= at <= end]
+    key = "power_instant_w" if any(s["power_instant_w"] is not None for s in inside) else "power_w"
+    watts = [s[key] for s in inside if s[key] is not None]
+    out: dict[str, Any] = {"status": "ok", "sensor": "instant" if key == "power_instant_w" else "averaged", "samples": len(watts)}
+    if len(watts) < 5 or end <= begin:
+        return {**out, "status": "insufficient_samples"}
+    if key == "power_w" and end - begin < 1.45:  # power.draw averages over about a second
+        out["status"] = "window_shorter_than_sensor_average"
+    elif hot["duty"] < 0.9:
+        out["status"] = "gpu_idle_inside_window"
+    seconds, mean = end - begin, sum(watts) / len(watts)
+    events = [s["event_reasons"] for s in inside if s["event_reasons"] is not None]
+    clocks = [s["clock_mhz"] for s in inside if s["clock_mhz"]]
+    out.update(
+        mean_power_w=round(mean, 2), peak_power_w=max(watts), joules_per_call=mean * seconds / calls,
+        tflops_per_watt=calls * flops / seconds / 1e12 / mean,
+        gbps_per_watt=calls * dram_bytes / seconds / 1e9 / mean if dram_bytes is not None else None,
+        mean_sm_mhz=round(sum(clocks) / len(clocks), 1) if clocks else None,
+        **{f"pct_samples_{name}": round(100.0 * sum(bool(e & bit) for e in events) / len(events), 1) if events else None
+           for name, bit in EVENT_BITS.items()},
+    )
+    return out
 
 
 def telemetry_warnings(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
@@ -506,8 +671,9 @@ def telemetry_warnings(before: dict[str, Any], after: dict[str, Any]) -> list[st
             notes.append(f"clock_below_max_{label}:{frac:.2f}")
         if temp is not None and temp >= 85:
             notes.append(f"hot_{label}:{temp:.0f}C")
-        power, limit = snap.get("power_w"), snap.get("power_limit_w")
-        if power and limit and power >= 0.98 * limit:
+        power, limit = snap.get("power_w"), snap.get("enforced_power_limit_w") or snap.get("power_limit_w")
+        reasons = snap.get("event_reasons") or 0
+        if reasons & EVENT_BITS["power_capped"] or (power and limit and power >= 0.98 * limit):
             notes.append(f"power_capped_{label}")
     return notes
 
@@ -518,8 +684,16 @@ def probe_gpu(dev_idx: int) -> dict[str, Any]:
     run_bin = _resolve_run_bin()
     probes_cubin = _resolve_probes_cubin(run_bin, dev_idx=dev_idx)
     with get_gpu_lock(dev_idx):
-        rc, out, err, dt = run_cmd([str(run_bin), "probe", str(dev_idx), str(probes_cubin)], timeout=60.0)
+        sampler = PowerSampler(dev_idx)
+        try:
+            rc, out, err, dt = run_cmd([str(run_bin), "probe", str(dev_idx), str(probes_cubin)], timeout=60.0)
+        finally:
+            rows = sampler.stop()
         res = parse_last_json(out)
+        snap = capture_telemetry(dev_idx)
+        clocks = [s["clock_mhz"] for _, s in rows if s["clock_mhz"] and (s["util_pct"] or 0) > 0]
+        res["power"] = {"enforced_w": snap["enforced_power_limit_w"], "default_w": snap["default_power_limit_w"],
+                        "max_clock_mhz": snap["max_clock_mhz"], "min_clock_mhz": min(clocks) if clocks else None}
         res["probe_wall_ms"] = round(dt, 1)
         if rc != 0:
             res["ok"] = False
@@ -530,8 +704,10 @@ def probe_gpu(dev_idx: int) -> dict[str, Any]:
 
 
 def ensure_probed(dev_idx: int) -> dict[str, Any]:
-    """Probe the GPU once; return its ceilings (see :func:`hw_ceilings`)."""
-    if dev_idx not in _profiles():
+    """Probe the GPU once, and again if its power limit was raised; return :func:`hw_ceilings`."""
+    was = ((_profiles().get(dev_idx) or {}).get("power") or {}).get("enforced_w")
+    now = capture_telemetry(dev_idx).get("enforced_power_limit_w") if was is not None else None
+    if dev_idx not in _profiles() or (now is not None and now > was + POWER_TOLERANCE_W):
         try:
             probe_gpu(dev_idx)
         except Exception:  # a failed probe leaves the SOL unknown, it never invents one
@@ -549,10 +725,24 @@ def hw_ceilings(dev_idx: int) -> dict[str, Any]:
     def positive(value: Any) -> float | None:
         return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else None
 
+    # A lighter kernel can clock higher than the all-MMA probe did under a lowered power limit. Scale the
+    # probed FLOP ceilings to the maximum clock, so a capped probe can only loosen the bound.
+    power, scale = profile.get("power") or {}, 1.0
+    enforced, default = power.get("enforced_w"), power.get("default_w")
+    if enforced is not None and default is not None and enforced < default - POWER_TOLERANCE_W:
+        low, top = power.get("min_clock_mhz"), power.get("max_clock_mhz")
+        scale = max(1.0, top / low) if low and top else None  # unknown clock: no FLOP ceiling at all
+
+    def flop_ceiling(key: str) -> float | None:
+        value = positive(measured.get(key))
+        return value * scale if value is not None and scale is not None else None
+
     return {
         "status": "probed",
+        "probed_at_power_limit_w": enforced,
+        "flop_ceiling_clock_scale": scale,
         "dram_bw_gb_s": positive(measured.get("dram_bw_gb_s")),
-        "tflops": {cls: positive(measured.get(key)) for cls, key in FLOP_CLASS_KEYS.items()},
+        "tflops": {cls: flop_ceiling(key) for cls, key in FLOP_CLASS_KEYS.items()},
         "l2_bytes": positive(profile.get("l2_bytes")),
     }
 

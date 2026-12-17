@@ -115,6 +115,32 @@ def paired_speedup(
     }
 
 
+def settled(hot: dict[str, Any]) -> bool:
+    """Was the card in a steady state: end of soak within 3% of the window, window halves within 2%?"""
+    first, second = hot["half_median_ms"]
+    return abs(hot["soak_tail_ms"] / hot["median_ms"] - 1) <= 0.03 and abs(first / second - 1) <= 0.02
+
+
+def same_conditions(a_starts: Sequence[dict[str, Any]], b_starts: Sequence[dict[str, Any]],
+                    required_w: float | None = None, max_delta_c: float = 3.0) -> dict[str, Any]:
+    """Did A and B start their blocks equally warm and under one unchanged power limit?
+
+    Each item is a telemetry snapshot. An unreadable temperature or limit counts as "no".
+    """
+    temps = [[s.get("temp_c") for s in side] for side in (a_starts, b_starts)]
+    limits = [s.get("enforced_power_limit_w") for s in (*a_starts, *b_starts)]
+    out: dict[str, Any] = {"ok": False, "reason": None, "start_temp_delta_c": None, "enforced_w": None}
+    if any(t is None for side in temps for t in side) or None in limits:
+        return {**out, "reason": "telemetry_unreadable"}
+    out.update(start_temp_delta_c=round(abs(statistics.median(temps[0]) - statistics.median(temps[1])), 2),
+               enforced_w=[min(limits), max(limits)])
+    if max(limits) - min(limits) > 0.5 or (required_w is not None and max(limits) > required_w + 0.5):
+        return {**out, "reason": "power_limit_changed"}
+    if out["start_temp_delta_c"] > max_delta_c:
+        return {**out, "reason": "unequal_start_temperature"}
+    return {**out, "ok": True}
+
+
 def same_io_boundary(contract_a: dict[str, Any], contract_b: dict[str, Any]) -> dict[str, Any]:
     """Check two ``aasm-contract/1`` objects describe the same buffers.
 

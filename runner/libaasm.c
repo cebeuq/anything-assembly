@@ -408,7 +408,7 @@ static int parse_launch(launch *l, const node *v, const aasm_spec *s) {
 }
 
 static int parse_run(aasm_run_config *cfg, const node *v) {
-    VALID(fields(v, "device mode graph cache warmup trials checks"), "missing run or unknown run field");
+    VALID(fields(v, "device mode graph cache warmup trials checks soak_ms window_ms"), "missing run or unknown run field");
     int mode = choice(str(field(v, "mode")), "verify bench publish");
     int cache = choice(str(field(v, "cache")), "deployment displaced");
     const node *graph = field(v, "graph");
@@ -420,6 +420,10 @@ static int parse_run(aasm_run_config *cfg, const node *v) {
           number(field(v, "warmup"), &cfg->warmup, 0, UINT32_MAX) &&
           number(field(v, "trials"), &cfg->trials, 1, UINT32_MAX) &&
           number(field(v, "checks"), &cfg->checks, 1, cfg->trials), "invalid device, warmup, trials or checks");
+    const node *soak = field(v, "soak_ms"), *window = field(v, "window_ms");
+    VALID(!soak == !window, "soak_ms and window_ms go together");
+    VALID(!soak || (number(soak, &cfg->soak_ms, 0, 60000) && number(window, &cfg->window_ms, 50, 60000)),
+          "invalid soak_ms or window_ms");
     VALID(mode != RUN_PUBLISH || cfg->checks == cfg->trials, "publish requires checks == trials");
     return AASM_OK;
 }

@@ -3,6 +3,8 @@
 ## Core Rule: Dequantize in Registers, Never in Shared Memory
 At low batch sizes (`B=1..16`), LLM decode is 100% weight-bandwidth bound. Never unpack quantized weights to SMEM or DRAM. Stream packed integers directly from global memory into registers with `ld.global.L1::no_allocate.v4.u32` (preserving L1 for activations), unpack in registers directly into `mma.sync.aligned.m16n8k16` operand registers, and apply group scales once per group in FP32.
 
+**This page is for 1–16 rows.** From about 64 rows a pass is compute- or power-bound: dequantise once per tile into shared memory and reuse it across rows. See `patterns/prefill/gemm`.
+
 ## 1. Offline Lane-Direct Weight Repacking (`m16n8k16`)
 Pre-pack weights offline into exact `mma.sync.aligned.m16n8k16` warp-lane order (`gid = lane >> 2`, `tid4 = lane & 3`, K columns `2*tid4, 2*tid4+1, 2*tid4+8, 2*tid4+9`):
 - **100% coalesced 128-byte global loads** per warp with zero cross-lane shuffles.
@@ -51,6 +53,7 @@ Proven exact for all 256 `uint8` states by `anything_assembly.primitives.lossles
 
 ## 5. Multi-SM Wave-Elimination & Speculative Amortization (`v10.4+`)
 - **Zero-Tail 4-Warp Cooperative SMEM Split-K:** Whenever `N/8` is not an exact multiple of `N_SM * 16` (or `N/8 < N_SM * 16` on high-SM GPUs like RTX 4090 / H100 / RTX 5090 / B200!), split remainder/small-`N` tiles across 4-warp intra-CTA teams (`2` groups/warp instead of `8`) and reduce in SMEM with zero atomics and zero extra grid syncs.
+- **Atomics are not repeatable:** FP32 atomics add in arrival order, so the last bit can change from run to run and flip a greedy token. Above 16 rows write partials and add them in split order (`deterministic_splitk_reduce_f32`).
 - **Dynamic Multi-SM Split-K L2 Atomics (`O_proj`, `MLP_Down`):** Scale Split-K automatically with GPU SM count:
   - `28 SMs` (RTX 3060): `Split-K=4` (`O_proj`, 7 CTAs/slice + 4-warp tail) & `Split-K=7` (`MLP_Down`, 4 CTAs/slice).
   - `64–111 SMs` (RTX 3090 / A100): `Split-K=16` (`O_proj`, 5 CTAs/slice) & `Split-K=14` (`MLP_Down`, 5 CTAs/slice).

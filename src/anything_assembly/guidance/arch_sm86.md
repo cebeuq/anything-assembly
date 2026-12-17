@@ -13,6 +13,9 @@
   - `f16 × f16 → f16` accumulate: **50.60–56.28 TFLOPS** measured (2× rate — strictly `contract-fork` lane!).
   - `f32` SIMT FMA: **12.05–12.25 TFLOPS** measured.
   - Launch overhead: **1.77 µs** direct vs. **0.50 µs** CUDA Graph replay.
+- **Power cap:** MMA-heavy kernels reach the board limit and the SM clock drops until they fit. `aasm hw probe` is short and runs cold, so its FLOP ceilings overstate what you can sustain. Time kernels at your cap: `aasm eval ... --hot --require-power-limit 270`.
+  - At the cap, speed follows energy per call: fewer DRAM bytes and fewer FLOPs pay; a new tile shape that does the same work mostly does not.
+  - Re-sweep wide int8 GEMMs hot. On a capped RTX 3090, 2 pipeline stages and 128-wide tiles won; the cold pick (3 stages) was 14–20% slower at 96 rows (HyperQwen).
 - **Not present on SM86:** No TMA, no `wgmma`, no thread-block clusters, no native FP8 MMA.
 
 ## Key PTX / SASS Idioms for SM86

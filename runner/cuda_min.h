@@ -90,6 +90,8 @@ typedef CUresult (*aasm_getproc_v2)(const char *, void **, int, uint64_t, int *)
  X(cuMemcpyHtoD, 3020, "_v2", (CUdeviceptr, const void *, size_t)) \
  X(cuMemcpyDtoH, 3020, "_v2", (void *, CUdeviceptr, size_t)) \
  X(cuMemsetD32, 3020, "_v2", (CUdeviceptr, unsigned, size_t)) \
+ X(cuMemsetD32Async, 3020, "", (CUdeviceptr, unsigned, size_t, CUstream)) \
+ X(cuMemcpyDtoDAsync, 3020, "_v2", (CUdeviceptr, CUdeviceptr, size_t, CUstream)) \
  X(cuIpcGetMemHandle, 4010, "", (CUipcMemHandle *, CUdeviceptr)) \
  X(cuIpcOpenMemHandle, 11000, "_v2", (CUdeviceptr *, CUipcMemHandle, unsigned)) \
  X(cuIpcCloseMemHandle, 4010, "", (CUdeviceptr)) \

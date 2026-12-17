@@ -12,7 +12,7 @@ import subprocess
 import sys
 from typing import Any
 
-from anything_assembly.client import WorkerConnectionError, connect_worker
+from anything_assembly.client import WorkerConnectionError, confirm_measurement_policy, connect_worker
 from anything_assembly.evidence import list_runs, read_run, resolve_runs_dir, save_run
 from anything_assembly.setup_wizard import SUPPORTED_CLIENTS, run_setup
 
@@ -478,7 +478,7 @@ def _format_human_ingest(data: dict[str, Any]) -> str:
         "",
         f"  {'LANE':<18} {'DRAM/STEP':>11} {'VRAM':>8} {'AI':>8} {'BOUND':<14} {'SOL CEILING':>16}",
     ]
-    for lane_key in ("bf16", "bf12_lossless", "w4a16"):
+    for lane_key in ("bf16", "bf12_lossless", "w4a16", "checkpoint"):
         lane = (data.get("lanes") or {}).get(lane_key)
         if not isinstance(lane, dict):
             continue
@@ -491,6 +491,19 @@ def _format_human_ingest(data: dict[str, Any]) -> str:
             f"{str(lane.get('bound', '')):<14} "
             f"{lane.get('sol_ceiling', 0):10.1f} {unit}"
         )
+
+    pre = data.get("prefill")
+    if pre:
+        low, high = pre["power"]["low"], pre["power"]["high"]
+        lines += ["", f"  Prefill of {pre['seq_len']} tokens, {pre['chunk']} per pass, lane '{pre['lane']}', "
+                  f"{pre['power']['power_limit_w']:g} W (clock x{low:.2f}-{high:.2f}, {pre['power']['source']})",
+                  f"  {'LAYER KIND':<28} {'DRAM GB':>9} {'GFLOP':>9} {'FLOP/B':>9} {'BW ms':>8} {'FP32acc':>8} {'AT LIMIT ms':>15}  BOUND"]
+        for r in pre["layers"]:
+            a, b = r["compute_ms_at_power_limit"]
+            lines.append(f"  {r['name'] + ' x' + str(r['count']):<28} {r['dram_gb']:9.2f} {r['gflops']:9.1f} {r['arithmetic_intensity'] or 0:9.1f} "
+                         f"{r['bandwidth_ms']:8.2f} {r['compute_ms_fp32acc']:8.2f} {a:7.2f}-{b:<7.2f}  {r['bound']}")
+        for r in pre["by_chunk"]:
+            lines.append(f"  chunk {r['chunk']:>5}: {r['dram_gb']:8.1f} GB, floor {r['floor_ms_fp32acc']:7.1f} ms (FP32-acc), {r['floor_ms_fp16acc']:7.1f} ms (FP16-acc)")
 
     lines.append("")
     lines.append(f"Diagnosis:      {diag.get('dominant_bound')} — {diag.get('summary', '')}")
@@ -610,6 +623,25 @@ def _resolve_guidance_file(topic: str) -> Path | None:
     return None
 
 
+def _add_power_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--require-power-limit", type=float, default=None, metavar="W",
+                        help="Refuse to measure unless the driver enforces a limit of at most W watts")
+    parser.add_argument("--power-limit", type=float, default=None, metavar="W",
+                        help="Set the limit to W watts first (needs root on the worker), restore it afterwards")
+    parser.add_argument("--hot", action="store_true", default=False,
+                        help="Also time back-to-back calls after a soak, with power, energy and clocks")
+    parser.add_argument("--soak-ms", type=int, default=None, help="Soak before the hot window (default 350; implies --hot)")
+    parser.add_argument("--window-ms", type=int, default=None, help="Length of the hot window (default 500, or 1500 on old drivers)")
+    parser.add_argument("--check-determinism", type=int, default=None, metavar="N",
+                        help="Compare N runs bit for bit (default and minimum 8)")
+
+
+def _power_payload(args: argparse.Namespace) -> dict[str, Any]:
+    fields = {"require_power_limit_w": args.require_power_limit, "set_power_limit_w": args.power_limit, "hot": args.hot or None,
+              "soak_ms": args.soak_ms, "window_ms": args.window_ms, "repeat_checks": args.check_determinism}
+    return {k: v for k, v in fields.items() if v is not None}
+
+
 def _build_parser() -> argparse.ArgumentParser:
     json_parent = argparse.ArgumentParser(add_help=False)
     json_parent.add_argument(
@@ -683,6 +715,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ingest.add_argument("--gpu", default="rtx3060", help="Target GPU profile (default: rtx3060)")
     p_ingest.add_argument("--batch-size", type=int, default=1, help="Batch size for arithmetic intensity calculation")
     p_ingest.add_argument("--seq-len", type=int, default=None, help="Optional sequence/token length override")
+    p_ingest.add_argument("--mode", choices=["decode", "prefill"], default="decode", help="prefill needs --seq-len (the prompt length)")
+    p_ingest.add_argument("--chunk", type=int, default=None, help="Prompt tokens per prefill pass (default: whole prompt)")
+    p_ingest.add_argument("--power-limit", type=float, default=None, metavar="W", help="Also estimate the compute floor at W watts")
     p_ingest.add_argument("--list-presets", action="store_true", default=False, help="List built-in model presets")
     p_ingest.add_argument("--list-gpus", action="store_true", default=False, help="List built-in GPU profiles")
     p_ingest.add_argument("--save", action="store_true", default=False, help="Persist report into .aasm/runs/")
@@ -808,6 +843,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ev.add_argument("--arch", default="auto")
     p_ev.add_argument("--device", type=int, default=0)
     p_ev.add_argument("--bench-n", type=int, default=4 * 1024 * 1024)
+    p_ev.add_argument("--params", default=None, help="Contract parameters as JSON, e.g. '{\"m\":512,\"n\":2048,\"k\":2048}' (replaces --bench-n)")
+    p_ev.add_argument("--launches", default=None, help="Full launch list as JSON (grid, block, smem, args); --entry is then only a label")
+    p_ev.add_argument("--block", default=None, help="Thread block as X,Y,Z (default 256,1,1)")
+    p_ev.add_argument("--grid", default=None, help="Launch grid as X,Y,Z")
+    p_ev.add_argument("--smem", type=int, default=None, help="Dynamic shared memory bytes")
+    p_ev.add_argument("--mode", choices=["verify", "bench", "publish"], default=None)
+    _add_power_args(p_ev)
     p_ev.add_argument("--no-save", action="store_true", default=False)
     p_ev.add_argument("--root", default=None)
 
@@ -884,6 +926,9 @@ def main(argv: list[str] | None = None) -> int:
                 gpu=args.gpu,
                 batch_size=args.batch_size,
                 seq_len=args.seq_len,
+                mode=args.mode,
+                chunk=args.chunk,
+                power_limit_w=args.power_limit,
             )
         except Exception as exc:
             err = {"ok": False, "error": str(exc), "target": args.target, "gpu": args.gpu}
@@ -1095,11 +1140,23 @@ def main(argv: list[str] | None = None) -> int:
                     "ptx": src,
                     "bench_n": args.bench_n,
                 }
+                if args.params:
+                    payload["params"] = json.loads(args.params)
+                    del payload["bench_n"]
+                if args.launches:
+                    payload["launches"] = json.loads(args.launches)
+                for key in ("block", "grid"):
+                    if getattr(args, key):
+                        payload[key] = [int(v) for v in getattr(args, key).split(",")]
+                for key in ("smem", "mode"):
+                    if getattr(args, key) is not None:
+                        payload[key] = getattr(args, key)
+                payload.update(_power_payload(args))
                 if args.contract:
                     payload["contract"] = args.contract
                 if args.contract_file:
                     payload["contract_code"] = Path(args.contract_file).read_text(encoding="utf-8")
-                res = client.post("/referee/eval", payload)
+                res = confirm_measurement_policy(payload, client.post("/referee/eval", payload))
             elif args.cmd == "eval-batch-demo":
                 devs = _parse_devices_arg(args.devices)
                 batch_payload: dict[str, Any] = {

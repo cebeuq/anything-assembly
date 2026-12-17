@@ -9,6 +9,7 @@ $$T_{\text{meas}} = T_{\text{SOL}} + G_{\text{launch}} + G_{\text{traffic}} + G_
 | Rung | Name | Closes Gap | Concrete Techniques |
 |---|---|---|---|
 | **R0** | **Physics & Roofline Decomposition** | Unknown ceiling | `aasm doctor`, `aasm hw probe`, `aasm ingest <model> --gpu <gpu>`. Measure real DRAM STREAM BW, FP32-acc / FP16-acc Tensor Core TFLOPS, L2 size, and launch latency. |
+| **R0p** | **Prefill and power check** | Wrong regime | `aasm ingest <model> --mode prefill --seq-len N --chunk M --power-limit W`. Says whether each layer is bandwidth-, compute- or power-bound. Fix chunk size before touching a kernel. |
 | **R1** | **Strongest Existing Baseline** | Weak strawman | Benchmark `torch.compile(mode="max-autotune")`, CUDA Graphs, cuBLASLt, FlashAttention, Marlin, or `llama.cpp` on the exact same GPU and dtype. Never claim victory over eager PyTorch alone. |
 | **R2** | **Region Fusion (Triton / CuTe)** | `G_traffic`, `G_launch` | Fuse adjacent memory-bound ops (RMSNorm, RoPE, AdaLN-Zero, GroupNorm+SiLU, LayerScale+Residual) to eliminate intermediate DRAM round-trips. |
 | **R3** | **Custom CUDA / Standalone PTX** | `G_kernel`, `G_traffic`, `G_wave` | Direct SM80/86/89/90 PTX: `mma.sync` / `wgmma`, `ldmatrix.x4`, XOR-swizzled `cp.async` / TMA, register-only `lop3` W4A16 dequant, 12-bit lossless BF16 packing, Stream-K / SM-matched persistent waves, `0` register spills. |
@@ -23,4 +24,5 @@ $$T_{\text{meas}} = T_{\text{SOL}} + G_{\text{launch}} + G_{\text{traffic}} + G_
 3. **Two strict math lanes:**
    - `same-math`: Bit-exact or strict FP32-acc equivalence (`cos_sim ≥ 0.99999`, `ΔPPL ≈ 0`). Example: 12-bit lossless BF16 (`0` bit diffs).
    - `contract-fork`: Explicit opt-in precision/quantization/accumulation changes (`W4A16`, `FP8`, `HMMA.F16`). Must pass an end-to-end quality gate (PPL, cosine similarity, or exact task metrics) — reject degraded checkpoints instead of shipping fake speedups.
-4. **Honest measurement:** Always flush `>8× L2` for cold-DRAM microbenchmarks, check `compute-sanitizer` (`memcheck` + `racecheck`), and promote champions only via interleaved `A/B/A/B` trials on the same GPU. Any result implying `>1.05×` measured SOL is automatically a bug.
+4. **State the power limit:** Every number names the enforced limit and whether it was cold or hot. Compare two kernels hot at the same enforced limit; a cold win is not evidence of a win in serving.
+5. **Honest measurement:** Always flush `>8× L2` for cold-DRAM microbenchmarks, check `compute-sanitizer` (`memcheck` + `racecheck`), and promote champions only via interleaved `A/B/A/B` trials on the same GPU. Any result implying `>1.05×` measured SOL is automatically a bug.

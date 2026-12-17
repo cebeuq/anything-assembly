@@ -21,6 +21,7 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
         "arch": "sm_86",
         "ptxas_arch": "sm_86",
         "sms": 28,
+        "default_tdp_w": 170.0,
         "vram_gb": 12.0,
         "l2_mb": 2.25,
         "dram_bw_peak_gb_s": 360.0,
@@ -36,6 +37,7 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
         "arch": "sm_86",
         "ptxas_arch": "sm_86",
         "sms": 82,
+        "default_tdp_w": 350.0,
         "vram_gb": 24.0,
         "l2_mb": 6.0,
         "dram_bw_peak_gb_s": 936.2,
@@ -51,6 +53,7 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
         "arch": "sm_80",
         "ptxas_arch": "sm_80",
         "sms": 108,
+        "default_tdp_w": 400.0,
         "vram_gb": 40.0,
         "l2_mb": 40.0,
         "dram_bw_peak_gb_s": 1555.0,
@@ -66,6 +69,7 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
         "arch": "sm_80",
         "ptxas_arch": "sm_80",
         "sms": 108,
+        "default_tdp_w": 400.0,
         "vram_gb": 80.0,
         "l2_mb": 40.0,
         "dram_bw_peak_gb_s": 2039.0,
@@ -81,6 +85,7 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
         "arch": "sm_80",
         "ptxas_arch": "sm_80",
         "sms": 70,
+        "default_tdp_w": 250.0,
         "vram_gb": 8.0,
         "l2_mb": 40.0,
         "dram_bw_peak_gb_s": 1493.0,
@@ -96,6 +101,7 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
         "arch": "sm_89",
         "ptxas_arch": "sm_89",
         "sms": 128,
+        "default_tdp_w": 450.0,
         "vram_gb": 24.0,
         "l2_mb": 72.0,
         "dram_bw_peak_gb_s": 1008.0,
@@ -112,6 +118,7 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
         "arch": "sm_89",
         "ptxas_arch": "sm_89",
         "sms": 142,
+        "default_tdp_w": 350.0,
         "vram_gb": 48.0,
         "l2_mb": 96.0,
         "dram_bw_peak_gb_s": 864.0,
@@ -128,6 +135,7 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
         "arch": "sm_90",
         "ptxas_arch": "sm_90a",
         "sms": 114,
+        "default_tdp_w": 350.0,
         "vram_gb": 80.0,
         "l2_mb": 50.0,
         "dram_bw_peak_gb_s": 2039.0,
@@ -144,6 +152,7 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
         "arch": "sm_90",
         "ptxas_arch": "sm_90a",
         "sms": 132,
+        "default_tdp_w": 700.0,
         "vram_gb": 80.0,
         "l2_mb": 50.0,
         "dram_bw_peak_gb_s": 3350.0,
@@ -160,6 +169,7 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
         "arch": "sm_90",
         "ptxas_arch": "sm_90a",
         "sms": 132,
+        "default_tdp_w": 700.0,
         "vram_gb": 141.0,
         "l2_mb": 50.0,
         "dram_bw_peak_gb_s": 4800.0,
@@ -176,6 +186,7 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
         "arch": "sm_120",
         "ptxas_arch": "sm_120a",
         "sms": 170,
+        "default_tdp_w": 575.0,
         "vram_gb": 32.0,
         "l2_mb": 96.0,
         "dram_bw_peak_gb_s": 1792.0,
@@ -193,6 +204,7 @@ GPU_PROFILES: dict[str, dict[str, Any]] = {
         "arch": "sm_100",
         "ptxas_arch": "sm_100a",
         "sms": 148,
+        "default_tdp_w": 1000.0,
         "vram_gb": 180.0,
         "l2_mb": 126.0,
         "dram_bw_peak_gb_s": 8000.0,
@@ -355,6 +367,35 @@ MODEL_PRESETS: dict[str, dict[str, Any]] = {
     },
 }
 
+MODEL_PRESETS["qwen4-35b-a3b"] = {
+    "id": "qwen4-35b-a3b",
+    "name": "Qwen4-35B-A3B (mixed W4/W8)",
+    "kind": "llm",
+    "architecture": "hybrid_deltanet_moe_transformer",
+    "summary": "40-layer hybrid MoE (30x Gated DeltaNet + 10x attention, 256 routed experts, top-8, hyper-connections)",
+    "hidden_size": 2048,
+    "num_layers": 40,
+    "vocab_size": 248320,
+    "num_experts": 256,
+    "num_experts_per_tok": 8,
+    "moe_intermediate_size": 512,
+    # One row per kind of weight: name, copies, weights per copy, bits per weight with scales.
+    "linear_groups": [
+        ["gdn_projections", 30, 12288 * 2048 + 2048 * 4096, 4.5],
+        ["gdn_small", 30, 64 * 2048 + 8192 * 4, 16.0],
+        ["attention_projections", 10, 9216 * 2048 + 2048 * 4096, 8.125],
+        ["hyper_connections", 80, 264 * 8192 + 8192 * 256, 8.125],
+        ["final_hyper_connection", 1, 2 * 256 * 8192, 8.125],
+        ["shared_expert", 40, 3 * 512 * 2048, 8.125],
+        ["router", 40, 257 * 2048, 16.0],
+        ["ngram_embedding_projection", 1, 10240 * 2048, 8.125],
+    ],
+    "expert_bpw": 4.5,
+    "lm_head_bpw": 8.125,
+    "gdn": [30, 32, 128, 128],  # layers, heads, key dim, value dim (FP32 state)
+    "attention": [10, 16, 2, 256],  # layers, query heads, key/value heads, head dim
+}
+
 PRESET_NAMES: tuple[str, ...] = tuple(MODEL_PRESETS.keys())
 
 _PRESET_ALIASES: dict[str, str] = {
@@ -373,6 +414,8 @@ _PRESET_ALIASES: dict[str, str] = {
     "qwen/qwen3-1.7b": "qwen3-1.7b",
     "ergo-1.1t": "ergo-1.1t",
     "ergo-1t": "ergo-1.1t",
+    "qwen4-35b-a3b": "qwen4-35b-a3b",
+    "qwen4-35b": "qwen4-35b-a3b",
 }
 
 
@@ -387,7 +430,32 @@ def resolve_gpu_profile(gpu: str) -> dict[str, Any]:
     bw = prof["dram_bw_gb_s"]
     prof["ridge_point_fp32acc"] = round((prof["tc_fp16_fp32acc_tflops"] * 1e3) / bw, 2)
     prof["ridge_point_fp16acc"] = round((prof["tc_fp16_fp16acc_tflops"] * 1e3) / bw, 2)
+    # One name per numeric path. None: the architecture has no such tensor-core path.
+    prof.update(
+        fp16_fp32_tflops=prof["tc_fp16_fp32acc_tflops"],
+        fp16_fp16_tflops=prof["tc_fp16_fp16acc_tflops"],
+        int8_int32_tops=2 * prof["tc_fp16_fp16acc_tflops"],
+        int8_source="derived: 2x FP16 (FP16-acc); probe before relying on it",
+        fp8_tops=prof.get("tc_fp8_tflops"),
+        nvfp4_tops=prof.get("tc_fp4_tflops"),
+    )
     return prof
+
+
+def power_scaled(prof: dict[str, Any], power_limit_w: float | None) -> dict[str, Any]:
+    """Range of the compute-clock fraction left under a power limit. An estimate, never a ceiling.
+
+    Dynamic power is about ``V^2 * f``. If voltage can still drop with the clock, power falls as f^3
+    (best case, upper end); once voltage is at its floor, only as f (worst case, lower end).
+    """
+    tdp = float(prof["default_tdp_w"])
+    if power_limit_w is None or power_limit_w >= tdp:
+        return {"power_limit_w": power_limit_w or tdp, "low": 1.0, "high": 1.0, "source": "default power limit"}
+    if power_limit_w <= 0:
+        raise ValueError(f"power_limit_w must be positive, got {power_limit_w}")
+    ratio = power_limit_w / tdp
+    return {"power_limit_w": power_limit_w, "low": round(ratio, 4), "high": round(ratio ** (1 / 3), 4),
+            "source": "unprobed estimate; run `aasm hw probe` at this limit"}
 
 
 def list_gpus() -> list[dict[str, Any]]:
@@ -583,7 +651,7 @@ def _compute_sparse_moe(spec: dict[str, Any], batch_size: int, seq_len: int) -> 
 
     total_moe_linear = n_moe * (attn_linear + router_linear + shared_mlp + n_experts * one_expert_mlp)
     # Expected unique experts activated across a batch (upper-bounded by total experts)
-    active_experts_loaded = min(n_experts, top_k * max(1, batch_size))
+    active_experts_loaded = expected_experts(n_experts, top_k, batch_size)
     active_moe_weight_linear = n_moe * (attn_linear + router_linear + shared_mlp + active_experts_loaded * one_expert_mlp)
     active_moe_flop_linear = n_moe * (attn_linear + router_linear + shared_mlp + top_k * one_expert_mlp)
 
@@ -618,8 +686,167 @@ def _compute_sparse_moe(spec: dict[str, Any], batch_size: int, seq_len: int) -> 
     }
 
 
+def expected_experts(n_experts: int, top_k: int, tokens: int) -> float:
+    """Expected number of distinct experts ``tokens`` tokens use if routing is uniform.
+
+    Real routing is skewed, so the true count is lower; it is never below ``top_k``.
+    """
+    return n_experts * (1.0 - (1.0 - top_k / n_experts) ** max(1, tokens))
+
+
+def _work_groups(spec: dict[str, Any], bpw: float | None) -> list[dict[str, Any]]:
+    """Every kind of layer as one row: weights, bits, extra FLOPs. ``bpw=None`` keeps the preset's own bits."""
+    arch, d = spec["architecture"], int(spec["hidden_size"])
+    rows: list[dict[str, Any]] = []
+
+    def linear(name: str, count: int, weights: int, bits: float = W4A16_BPW, **extra: Any) -> None:
+        if count and weights:
+            rows.append({"name": name, "kind": "linear", "count": count, "weights": weights, "bpw": bpw or bits, **extra})
+
+    def attention(count: int, heads: int, kv_heads: int, head_dim: int) -> None:
+        rows.append({"name": "attention", "kind": "attention", "count": count, "heads": heads, "kv_heads": kv_heads, "head_dim": head_dim})
+
+    def experts(count: int, inter: int, mats: int, bits: float = W4A16_BPW) -> None:
+        linear("routed_experts", count, mats * d * inter, bits, experts=int(spec["num_experts"]), top_k=int(spec["num_experts_per_tok"]))
+
+    if arch == "hybrid_deltanet_moe_transformer":
+        for name, count, weights, bits in spec["linear_groups"]:
+            linear(name, count, weights, bits)
+        experts(int(spec["num_layers"]), int(spec["moe_intermediate_size"]), 3, spec["expert_bpw"])
+        n, h, k, v = spec["gdn"]
+        rows.append({"name": "gdn_recurrence", "kind": "gdn", "count": n, "cells": h * k * v})
+        attention(*spec["attention"])
+        linear("lm_head", 1, int(spec["vocab_size"]) * d, spec["lm_head_bpw"], last_token_only=True)
+        return rows
+    mats = int(spec.get("mlp_matrices", 3))
+    if arch == "hybrid_deltanet_transformer":
+        n_gdn, n_fa, inter = int(spec["num_gdn_layers"]), int(spec["num_fa_layers"]), int(spec["intermediate_size"])
+        linear("gdn_projections", n_gdn, (int(spec["gdn_qkvzba_rows"]) + int(spec["gdn_out_in"])) * d)
+        linear("attention_projections", n_fa, (int(spec["fa_qkv_rows"]) + int(spec["fa_out_in"])) * d)
+        linear("mlp", n_gdn + n_fa, mats * d * inter)
+        rows.append({"name": "gdn_recurrence", "kind": "gdn", "count": n_gdn,
+                     "cells": int(spec["gdn_heads"]) * int(spec["gdn_k_dim"]) * int(spec["gdn_v_dim"])})
+        attention(n_fa, int(spec["num_heads"]), int(spec["num_kv_heads"]), int(spec["head_dim"]))
+    else:
+        layers, heads = int(spec["num_layers"]), int(spec["num_heads"])
+        kv, hd = int(spec.get("num_kv_heads", heads)), int(spec.get("head_dim", d // heads))
+        linear("attention_projections", layers, 2 * d * (heads + kv) * hd)
+        dense = layers
+        if arch == "sparse_moe_transformer":
+            dense = min(layers, int(spec.get("first_k_dense_replace", 0)))
+            inter = int(spec.get("moe_intermediate_size", 4 * d))
+            linear("router", layers - dense, d * int(spec["num_experts"]), 16.0)
+            linear("shared_expert", layers - dense, int(spec.get("num_shared_experts", 0)) * mats * d * int(spec.get("shared_intermediate_size", inter)))
+            experts(layers - dense, inter, mats)
+        linear("mlp", dense, mats * d * int(spec.get("intermediate_size", 4 * d)))
+        attention(layers, heads, kv, hd)
+    linear("lm_head", 1, int(spec["vocab_size"]) * d, last_token_only=True)
+    return rows
+
+
+def _prefill_rows(spec: dict[str, Any], prof: dict[str, Any], seq_len: int, chunk: int, bpw: float | None,
+                  scale: dict[str, Any]) -> list[dict[str, Any]]:
+    """DRAM bytes, FLOPs and the binding limit of each layer kind for one prompt, read ``chunk`` tokens at a time.
+
+    Every chunk reads each weight once. Activations are not counted: fused kernels can keep them in L2.
+    """
+    chunks = [min(chunk, seq_len - at) for at in range(0, seq_len, chunk)]
+    bw, f32, f16 = prof["dram_bw_gb_s"] * 1e9, prof["tc_fp16_fp32acc_tflops"] * 1e12, prof["tc_fp16_fp16acc_tflops"] * 1e12
+    simt = prof["simt_fp32_tflops"] * 1e12
+    out = []
+    for g in _work_groups(spec, bpw):
+        n, active, slow = g["count"], None, f32
+        if g["kind"] == "linear":
+            one = g["weights"] * g["bpw"] / 8.0
+            if "experts" in g:
+                active = [expected_experts(g["experts"], g["top_k"], m) for m in chunks]
+                data, flops = n * one * sum(active), 2.0 * n * g["weights"] * g["top_k"] * seq_len
+            elif g.get("last_token_only"):
+                data, flops = n * one, 2.0 * n * g["weights"]
+            else:
+                data, flops = n * one * len(chunks), 2.0 * n * g["weights"] * seq_len
+        elif g["kind"] == "gdn":  # state read and written once per chunk; 6 FLOPs per cell and token
+            data, flops, slow = n * g["cells"] * 4.0 * 2 * len(chunks), 6.0 * n * g["cells"] * seq_len, simt
+        else:  # causal: token i sees i + 1 keys; earlier chunks' keys are read back, new ones written
+            pairs = seq_len * (seq_len + 1) // 2
+            past = sum(chunk * i for i in range(len(chunks)))
+            data = n * 2.0 * 2 * g["kv_heads"] * g["head_dim"] * (past + seq_len)
+            flops = 4.0 * n * g["heads"] * g["head_dim"] * pairs
+        t_bw, t_slow, t_fast = data / bw * 1e3, flops / slow * 1e3, flops / (f16 if slow == f32 else slow) * 1e3
+        bound = "bandwidth" if t_bw >= t_slow / scale["low"] else "compute" if scale["low"] == 1.0 else "power"
+        if bound == "power" and t_bw > t_slow / scale["high"]:
+            bound = "bandwidth_or_power"
+        out.append({
+            "name": g["name"], "count": n, "bits_per_weight": g.get("bpw"), "dram_gb": round(data / 1e9, 4),
+            "gflops": round(flops / 1e9, 3), "arithmetic_intensity": round(flops / data, 2) if data else None,
+            "bandwidth_ms": round(t_bw, 4), "compute_ms_fp32acc": round(t_slow, 4), "compute_ms_fp16acc": round(t_fast, 4),
+            "compute_ms_at_power_limit": [round(t_slow / scale["high"], 4), round(t_slow / scale["low"], 4)],
+            "bound": bound, **({"active_experts_per_chunk": round(sum(active) / len(active), 1)} if active else {}),
+        })
+    return out
+
+
+def analyze_prefill(spec: dict[str, Any], prof: dict[str, Any], seq_len: int, chunk: int | None = None,
+                    power_limit_w: float | None = None) -> dict[str, Any]:
+    """Prefill floor for one prompt: per layer kind, per weight precision, and how it depends on the chunk size."""
+    if spec["kind"] != "llm":
+        raise ValueError("mode 'prefill' needs a language model; use the default mode for vision models")
+    chunk = min(chunk or seq_len, seq_len)
+    if chunk < 1:
+        raise ValueError(f"chunk must be >= 1, got {chunk}")
+    scale = power_scaled(prof, power_limit_w)
+    native = spec["architecture"] == "hybrid_deltanet_moe_transformer"
+    lanes = {"checkpoint": None} if native else {}
+    lanes.update({"bf16": BF16_BPW, "w8": 8.125, "w4a16": W4A16_BPW})
+
+    def total(rows: list[dict[str, Any]]) -> dict[str, Any]:
+        def floor(key: Any) -> float:  # layers run one after another, so each one's own limit adds up
+            return sum(max(r["bandwidth_ms"], key(r)) for r in rows)
+        low, high = (floor(lambda r, i=i: r["compute_ms_at_power_limit"][i]) for i in (0, 1))
+        best = floor(lambda r: r["compute_ms_fp32acc"])
+        return {
+            "dram_gb": round(sum(r["dram_gb"] for r in rows), 3), "gflops": round(sum(r["gflops"] for r in rows), 2),
+            "bandwidth_ms": round(sum(r["bandwidth_ms"] for r in rows), 3), "floor_ms_fp32acc": round(best, 3),
+            "floor_ms_fp16acc": round(floor(lambda r: r["compute_ms_fp16acc"]), 3),
+            "floor_ms_at_power_limit": [round(low, 3), round(high, 3)], "tok_s_fp32acc": round(seq_len / best * 1e3, 1),
+        }
+
+    tables = {name: _prefill_rows(spec, prof, seq_len, chunk, bits, scale) for name, bits in lanes.items()}
+    main = next(iter(tables)) if native else "w4a16"
+    sizes = sorted({c for c in (32, 64, 128, 256, 512, 1024, 2048, 4096, chunk, seq_len) if c <= seq_len})
+    return {
+        "mode": "prefill", "seq_len": seq_len, "chunk": chunk, "power": scale, "lane": main, "layers": tables[main],
+        "lanes": {name: total(rows) for name, rows in tables.items()},
+        "by_chunk": [{"chunk": c, **total(_prefill_rows(spec, prof, seq_len, c, lanes[main], scale))} for c in sizes],
+        "notes": ["Expert counts assume uniform routing; skewed routing reads fewer experts.",
+                  "Activations, KV paging and synchronisation are not counted, so these are floors, not predictions."],
+    }
+
+
+def _compute_grouped(spec: dict[str, Any], batch_size: int, seq_len: int) -> dict[str, Any]:
+    """Decode metrics of a preset described by ``linear_groups`` (weights already have their own precision)."""
+    rows = _work_groups(spec, None)
+    linear = [g for g in rows if g["kind"] == "linear"]
+    used = {id(g): expected_experts(g["experts"], g["top_k"], batch_size) if "experts" in g else 1.0 for g in linear}
+    total = sum(g["count"] * g["weights"] * g.get("experts", 1) for g in linear)
+    active = sum(g["count"] * g["weights"] * g.get("top_k", 1) for g in linear)
+    gdn = next(g for g in rows if g["kind"] == "gdn")
+    att = next(g for g in rows if g["kind"] == "attention")
+    flops = 2 * active + 6 * gdn["count"] * gdn["cells"] + 4 * att["count"] * att["heads"] * att["head_dim"] * seq_len
+    fixed = gdn["count"] * gdn["cells"] * 8 + att["count"] * 4 * att["kv_heads"] * att["head_dim"] * seq_len
+    embed = int(spec["vocab_size"]) * int(spec["hidden_size"])
+    return {
+        "total_params": total + embed, "active_params": active, "total_linear_params": total + embed,
+        "active_linear_params": sum(g["count"] * g["weights"] * used[id(g)] for g in linear), "non_linear_params": 0,
+        "active_flops": batch_size * flops, "fixed_dram_bytes": fixed, "effective_seq_len": seq_len,
+        "checkpoint_weight_bytes": sum(g["count"] * g["weights"] * used[id(g)] * g["bpw"] / 8 for g in linear),
+    }
+
+
 def _compute_model_metrics(spec: dict[str, Any], batch_size: int, seq_len: int | None) -> dict[str, Any]:
     arch = spec["architecture"]
+    if arch == "hybrid_deltanet_moe_transformer":
+        return _compute_grouped(spec, batch_size, seq_len or 1)
     if arch == "hybrid_deltanet_transformer":
         return _compute_hybrid_deltanet(spec, batch_size, seq_len or 1)
     if arch == "vision_transformer":
@@ -1009,6 +1236,32 @@ def _recommend_plan(
     }
 
 
+def _recommend_prefill(spec: dict[str, Any], gpu_prof: dict[str, Any], prefill: dict[str, Any]) -> dict[str, Any]:
+    """Next step for prefill, from the layer kind with the largest floor."""
+    worst = max(prefill["layers"], key=lambda r: max(r["bandwidth_ms"], r["compute_ms_fp32acc"]))
+    topics = ["ladder", gpu_prof["guidance_topic"], "patterns/prefill/gemm", "patterns/flash/attention", "referee"]
+    if any(r["name"] == "gdn_recurrence" for r in prefill["layers"]):
+        topics.insert(3, "patterns/gated/deltanet")
+    here = next(r for r in prefill["by_chunk"] if r["chunk"] == prefill["chunk"])
+    best = min(prefill["by_chunk"], key=lambda r: r["floor_ms_fp32acc"])
+    if best["floor_ms_fp32acc"] < 0.9 * here["floor_ms_fp32acc"]:
+        title = f"Larger prefill chunks ({prefill['chunk']} -> {best['chunk']} tokens)"
+        why = (f"{worst['name']} is {worst['bound']}-bound at chunk {prefill['chunk']}: every chunk reads its weights again. "
+               f"The floor falls from {here['floor_ms_fp32acc']:.1f} to {best['floor_ms_fp32acc']:.1f} ms.")
+    else:
+        title = "Tensor-core GEMMs with FP16 accumulation where the contract allows it"
+        why = (f"{worst['name']} has the largest floor ({max(worst['bandwidth_ms'], worst['compute_ms_fp32acc']):.1f} ms, "
+               f"{worst['bound']}-bound). A larger chunk no longer helps.")
+    return {
+        "rung": "R0p" if title.startswith("Larger") else "R5", "rung_title": title, "why": why,
+        "maximal_design": "Whole-prompt layer passes: grouped expert GEMMs, blocked GDN recurrence, causal FlashAttention, LM head on the last token only.",
+        "primitives": ["anything_assembly.primitives.ptx_mma"], "guidance_topics": topics,
+        "next_steps": ["aasm hw probe  # measure this GPU's ceilings at the power limit you will use",
+                       "aasm guidance patterns/prefill/gemm  # GEMM shapes, accumulation and chunking",
+                       "aasm eval ... --hot --require-power-limit W  # time it under sustained load"],
+    }
+
+
 def list_presets() -> list[dict[str, Any]]:
     """Return metadata for all built-in canonical model presets."""
     out: list[dict[str, Any]] = []
@@ -1033,6 +1286,9 @@ def analyze_model(
     *,
     batch_size: int = 1,
     seq_len: int | None = None,
+    mode: str = "decode",
+    chunk: int | None = None,
+    power_limit_w: float | None = None,
 ) -> dict[str, Any]:
     """Compute exact roofline model, DRAM traffic across BF16/BF12/W4A16, SOL ceilings, and aasm rung plan.
 
@@ -1042,7 +1298,10 @@ def analyze_model(
             or path to a custom JSON architecture spec.
         gpu: Target GPU profile (`rtx3060`, `rtx3090`, `rtx4090`, `a100-80g`, `cmp170hx`, `h100`).
         batch_size: Tokens per decode step (LLM) or images per batch (Vision). Default 1.
-        seq_len: Optional context length (LLM) or token count override (Vision).
+        seq_len: Optional context length (LLM) or token count override (Vision). Prompt length in prefill mode.
+        mode: `decode` (default) or `prefill`, which adds a `prefill` section with one row per layer kind.
+        chunk: Prompt tokens per prefill pass (default: the whole prompt).
+        power_limit_w: Adds an estimated compute range at this power limit (prefill mode).
 
     Returns:
         Structured dictionary with model parameters, GPU ceilings, BF16/BF12/W4A16 lane analysis,
@@ -1056,6 +1315,11 @@ def analyze_model(
     gpu_prof = resolve_gpu_profile(gpu)
     spec, source = _load_target_spec(target)
     metrics = _compute_model_metrics(spec, batch_size=batch_size, seq_len=seq_len)
+    if mode not in {"decode", "prefill"}:
+        raise ValueError(f"mode must be 'decode' or 'prefill', got {mode!r}")
+    if mode == "prefill" and seq_len is None:
+        raise ValueError("mode 'prefill' needs seq_len (the prompt length)")
+    prefill = analyze_prefill(spec, gpu_prof, seq_len or 1, chunk, power_limit_w) if mode == "prefill" else None
 
     lanes = {
         "bf16": _build_lane("BF16", BF16_BPW, metrics, gpu_prof, batch_size),
@@ -1085,6 +1349,20 @@ def analyze_model(
         )
 
     recommendation = _recommend_plan(spec, gpu_prof, lanes)
+    if "checkpoint_weight_bytes" in metrics:
+        bpw = 8.0 * metrics["checkpoint_weight_bytes"] / metrics["active_linear_params"]
+        lanes["checkpoint"] = _build_lane("Checkpoint (mixed)", round(bpw, 4), metrics, gpu_prof, batch_size)
+    if prefill:
+        recommendation = _recommend_prefill(spec, gpu_prof, prefill)
+        table = prefill["layers"]
+        heaviest = max(table, key=lambda r: max(r["bandwidth_ms"], r["compute_ms_fp32acc"]))
+        dominant = {"bandwidth": "memory-bound", "compute": "compute-bound", "power": "power-bound (estimate)"}.get(
+            heaviest["bound"], "memory- or power-bound (estimate)")
+        diag_summary = (
+            f"PREFILL on {gpu_prof['name']}: {prefill['lanes'][prefill['lane']]['floor_ms_fp32acc']:.1f} ms floor for "
+            f"{prefill['seq_len']} tokens in passes of {prefill['chunk']} (FP32-acc, lane {prefill['lane']}). "
+            f"Largest part: {heaviest['name']}, {heaviest['bound']}-bound."
+        )
 
     total_p = int(metrics["total_params"])
     active_p = int(metrics["active_params"])
@@ -1123,4 +1401,5 @@ def analyze_model(
             "summary": diag_summary,
         },
         "recommendation": recommendation,
+        **({"prefill": prefill} if prefill else {}),
     }

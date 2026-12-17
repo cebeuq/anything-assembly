@@ -23,6 +23,7 @@ from __future__ import annotations
 import array as _array
 import ast
 import bisect
+import functools
 import hashlib
 import inspect
 import json
@@ -979,9 +980,13 @@ class RunConfig:
     warmup: int
     trials: int
     checks: int
+    soak_ms: int = 0
+    window_ms: int = 0  # 0: no hot window
 
     def to_dict(self) -> dict[str, Any]:
+        hot = {"soak_ms": self.soak_ms, "window_ms": self.window_ms} if self.window_ms else {}
         return {
+            **hot,
             "device": self.device,
             "mode": self.mode,
             "graph": self.graph,
@@ -993,7 +998,10 @@ class RunConfig:
 
 
 def validate_run(obj: Any) -> RunConfig:
-    r = _require_keys(obj, ("device", "mode", "graph", "cache", "warmup", "trials", "checks"), "run")
+    r = _require_keys(obj, ("device", "mode", "graph", "cache", "warmup", "trials", "checks"), "run",
+                      ("soak_ms", "window_ms"))
+    if ("soak_ms" in r) != ("window_ms" in r):
+        raise ContractError("run soak_ms and window_ms go together", "invalid_run")
     if r["mode"] not in MODES:
         raise ContractError(f"run mode must be one of {MODES}, got {r['mode']!r}", "invalid_run")
     if r["cache"] not in CACHE_MODES:
@@ -1009,7 +1017,9 @@ def validate_run(obj: Any) -> RunConfig:
             f"publish must verify every measured trial: checks ({checks}) != trials ({trials})",
             "publish_requires_full_checks",
         )
-    return RunConfig(device, r["mode"], r["graph"], r["cache"], warmup, trials, checks)
+    soak = _uint(r["soak_ms"], 0, 60000, "run soak_ms", "invalid_run") if "soak_ms" in r else 0
+    window = _uint(r["window_ms"], 50, 60000, "run window_ms", "invalid_run") if "window_ms" in r else 0
+    return RunConfig(device, r["mode"], r["graph"], r["cache"], warmup, trials, checks, soak, window)
 
 
 @dataclass(frozen=True)
@@ -1272,16 +1282,20 @@ _ORACLE_HELPERS: tuple[Callable[..., Any], ...] = (
 )
 
 
+@functools.lru_cache(maxsize=None)
+def _source_bytes(obj: Any) -> bytes:
+    """Source of one class or function, right-stripped line by line. Read once per process."""
+    try:
+        src = inspect.getsource(obj)
+    except (OSError, TypeError) as exc:  # pragma: no cover - needs source files on disk
+        raise ContractError(f"cannot hash oracle source for {obj!r}: {exc}", "oracle_source_unavailable") from exc
+    return b"".join(line.rstrip().encode("utf-8") + b"\n" for line in src.splitlines())
+
+
 def _source_digest(objs: Iterable[Any]) -> str:
     h = hashlib.sha256()
     for obj in objs:
-        try:
-            src = inspect.getsource(obj)
-        except (OSError, TypeError) as exc:  # pragma: no cover - needs source files on disk
-            raise ContractError(f"cannot hash oracle source for {obj!r}: {exc}", "oracle_source_unavailable") from exc
-        for line in src.splitlines():
-            h.update(line.rstrip().encode("utf-8"))
-            h.update(b"\n")
+        h.update(_source_bytes(obj))
         h.update(b"\x00")
     return h.hexdigest()
 
@@ -1307,6 +1321,7 @@ class ContractInstance:
     oracle_mode: str = "fp64-cpu-full"
     _generate: Callable[[int], dict[str, TypedArray]] | None = None
     _reference: Callable[[dict[str, TypedArray]], dict[str, TypedArray]] | None = None
+    _compulsory: Callable[[dict[str, TypedArray]], int] | None = None
     _default_args: Callable[[], list[Any]] | None = None
     _default_grid: Callable[[tuple[int, int, int]], list[int] | None] | None = None
 
@@ -1326,8 +1341,10 @@ class ContractInstance:
     def steps(self) -> int:
         return self.contract.steps
 
-    def read_bytes(self) -> int:
-        """Bytes the region must read at least once (inputs, weights, prior state)."""
+    def read_bytes(self, inputs: dict[str, TypedArray] | None = None) -> int:
+        """Bytes the region must read at least once (inputs, weights, prior state) for these inputs."""
+        if inputs is not None and self._compulsory is not None:
+            return self._compulsory(inputs)
         return sum(b.total_bytes(self.steps) for b in self.contract.buffers if b.role in FIXTURE_ROLES)
 
     def write_bytes(self) -> int:
@@ -1397,6 +1414,7 @@ class ContractFamily:
     summary: str = ""
     flop_class: str = "simt_f32"
     params: dict[str, int] = {}
+    min_params: dict[str, int] = {}  # smallest legal value where it is not 1
     size_param: str = "n"
     domain: str = ""
     # Estimated seconds of CPU reference time above which a shape is refused.
@@ -1433,6 +1451,10 @@ class ContractFamily:
         """Multiply-adds the oracle performs inside vector dot products."""
         return 0.0
 
+    def compulsory_read_bytes(self, p: dict[str, int], x: dict[str, TypedArray]) -> int:
+        """Fixture bytes any correct implementation must read. Override when the inputs select what is read."""
+        return sum(a.nbytes for a in x.values())
+
     def scalars(self, p: dict[str, int]) -> dict[str, Any]:
         return {}
 
@@ -1463,7 +1485,7 @@ class ContractFamily:
         out: dict[str, int] = {}
         for key, default in self.params.items():
             value = given.get(key, default)
-            out[key] = _uint(value, 1, MAX_DIM, f"{self.name} parameter '{key}'", "invalid_params")
+            out[key] = _uint(value, self.min_params.get(key, 1), MAX_DIM, f"{self.name} parameter '{key}'", "invalid_params")
         self.check_params(out)
         return out
 
@@ -1536,6 +1558,7 @@ class ContractFamily:
             scalars=self.scalars(p),
             _generate=generate,
             _reference=reference,
+            _compulsory=lambda inputs: self.compulsory_read_bytes(p, inputs),
             _default_args=(lambda: self.args(p)) if self.args(p) is not None else None,
             _default_grid=lambda block: self.grid(p, block),
         )
@@ -2106,10 +2129,485 @@ class AccumStateF32(ContractFamily):
         return [{"n": n, "steps": primary["steps"]} for n in (1, 7, 33, 257, 1025)]
 
 
+# ---- fast-prefill contracts ---------------------------------------------------------------
+# Quantised weights are row-major, one row per output. `w` in NVFP4 is packed u8: the low nibble
+# is the even column (E2M1), one E4M3 scale per 16 columns, one binary32 scale per tensor.
+
+_E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+_E2M1_PAIRS = tuple(
+    tuple(-_E2M1[n & 7] if n & 8 else _E2M1[n & 7] for n in (byte & 15, byte >> 4)) for byte in range(256)
+)
+
+
+def _nvfp4_row(packed: Sequence[int], scales: Sequence[float], tensor_scale: float) -> list[float]:
+    """One dequantised weight row from K/2 packed bytes and K/16 block scales."""
+    out: list[float] = []
+    for g, scale in enumerate(scales):
+        t = scale * tensor_scale
+        for byte in packed[8 * g:8 * g + 8]:
+            lo, hi = _E2M1_PAIRS[byte]
+            out += (lo * t, hi * t)
+    return out
+
+
+def _nvfp4_fixture(rng: random.Random, rows: int, k: int) -> tuple[bytes, list[float]]:
+    """Random nibbles and block scales in [0.5, 1.375] (exact in E4M3)."""
+    return rng.randbytes(rows * k // 2), [0.5 + 0.125 * (b & 7) for b in rng.randbytes(rows * k // 16)]
+
+
+def _i8_fixture(rng: random.Random, n: int) -> _array.array:
+    raw = _array.array("b", rng.randbytes(n))
+    return _array.array("b", (max(-127, v) for v in raw))
+
+
+def _prefill_acts(rng: random.Random, m: int, k: int) -> list[float]:
+    """Unit-scale activations plus a zero row, a loud row and one outlier per 128 columns.
+
+    The outliers set the step of any int8 quantiser, so silently quantising activations
+    lands far outside the tolerance.
+    """
+    x = _normalish(rng, m * k)
+    for t in range(m):
+        for c in range((7 * t) % min(k, 128), k, 128):
+            x[t * k + c] = math.copysign(24.0, x[t * k + c])
+    if m >= 2:
+        x[k:2 * k] = [4.0 * v for v in x[k:2 * k]]
+    if m >= 3:
+        x[0:k] = [0.0] * k
+    return x
+
+
+class _PrefillFamily(ContractFamily):
+    """Hashes every class and helper the oracle uses, not only the leaf class."""
+
+    def source_digest(self) -> str:
+        bases = tuple(c for c in type(self).__mro__ if c not in (ContractFamily, object))
+        return _source_digest(bases + _ORACLE_HELPERS + (_nvfp4_row, _nvfp4_fixture, _i8_fixture, _prefill_acts))
+
+
+class _PrefillGemm(_PrefillFamily):
+    """y[m, n] = x[m, k] @ W[n, k]^T with binary16 output."""
+
+    size_param = "m"
+    flop_class = "tensor_f16_f16"  # fastest legal path: the lie detector needs the highest ceiling
+    params = {"m": 512, "n": 1024, "k": 2048}
+    k_multiple = 16
+    extra: tuple[str, ...] = ()
+
+    def check_params(self, p):
+        if p["k"] % self.k_multiple:
+            raise ContractError(f"{self.name}: k must be a multiple of {self.k_multiple}", "invalid_params")
+
+    def compare_policy(self, p):
+        # Admits binary16 accumulation inside 128-column groups; rejects int8 activations.
+        return {"*": {"atol": 0.03, "rtol": 4e-3, "nonfinite_policy": "forbid", "min_cosine": 0.99999}}
+
+    def weight_rows(self, p, x):
+        raise NotImplementedError
+
+    def compute(self, p, x):
+        rows = _linear_rows(_rows(x["x"], p["k"]), self.weight_rows(p, x))
+        return {"y": [v for row in rows for v in row]}
+
+    def flops(self, p):
+        return 2.0 * p["m"] * p["n"] * p["k"]
+
+    def dot_products(self, p):
+        return float(p["m"]) * p["n"] * p["k"]
+
+    def args(self, p):
+        return [["ptr", b] for b in ("y", "x", "w", "s") + self.extra] + [["u32", d] for d in ("m", "n", "k")]
+
+    def adversarial_params(self, primary):
+        g = self.k_multiple
+        return [{"m": 1, "n": 8, "k": g}, {"m": 7, "n": 8, "k": 128}, {"m": 33, "n": 24, "k": 256}, {"m": 129, "n": 40, "k": 128}]
+
+
+class W8A16GemmPrefillF16(_PrefillGemm):
+    name = "w8a16_gemm_prefill_f16"
+    summary = "y = x @ (w_i8 * s)^T: binary16 activations, int8 weights, one bf16 scale per 128 columns."
+    domain = "k % 128 == 0"
+    k_multiple = 128
+
+    def buffers(self, p):
+        m, n, k = p["m"], p["n"], p["k"]
+        return {
+            "y": _buf("out", "f16", [m, n]), "x": _buf("in", "f16", [m, k]),
+            "w": _buf("weight", "i8", [n, k]), "s": _buf("weight", "bf16", [n, k // 128]),
+        }
+
+    def generate(self, p, rng):
+        m, n, k = p["m"], p["n"], p["k"]
+        unit = 1.0 / (73.0 * math.sqrt(k))  # 73 is the standard deviation of a uniform int8
+        s = [unit * v for v in _uniform(rng, n * (k // 128), 0.5, 1.5)]
+        return {"x": _prefill_acts(rng, m, k), "w": _i8_fixture(rng, n * k), "s": s}
+
+    def weight_rows(self, p, x):
+        k = p["k"]
+        return [[v * s[i // 128] for i, v in enumerate(q)] for q, s in zip(_rows(x["w"], k), _rows(x["s"], k // 128))]
+
+
+class W4A16Nvfp4GemmPrefillF16(_PrefillGemm):
+    name = "w4a16_nvfp4_gemm_prefill_f16"
+    summary = "y = x @ W^T: binary16 activations, NVFP4 weights (E2M1 nibbles, E4M3 scale per 16, one f32 scale)."
+    domain = "k % 16 == 0"
+    extra = ("s2",)
+
+    def buffers(self, p):
+        m, n, k = p["m"], p["n"], p["k"]
+        return {
+            "y": _buf("out", "f16", [m, n]), "x": _buf("in", "f16", [m, k]), "w": _buf("weight", "u8", [n, k // 2]),
+            "s": _buf("weight", "e4m3fn", [n, k // 16]), "s2": _buf("weight", "f32", [1]),
+        }
+
+    def generate(self, p, rng):
+        w, s = _nvfp4_fixture(rng, p["n"], p["k"])
+        return {"x": _prefill_acts(rng, p["m"], p["k"]), "w": w, "s": s, "s2": [1.0 / (3.0 * math.sqrt(p["k"]))]}
+
+    def weight_rows(self, p, x):
+        k = p["k"]
+        return [_nvfp4_row(q, s, x["s2"][0]) for q, s in zip(_rows(x["w"], k // 2), _rows(x["s"], k // 16))]
+
+
+class W8A8Int8GemmPrefillF16(_PrefillGemm):
+    name = "w8a8_int8_gemm_prefill_f16"
+    summary = "y[i,j] = xs[i] * s[j] * sum_k x_i8[i,k] * w_i8[j,k]: exact int32 sum, binary16 result."
+    flop_class = "tensor_i8_i32"
+    domain = "k % 16 == 0, k <= 131072"
+    extra = ("xs",)
+
+    def check_params(self, p):
+        super().check_params(p)
+        if p["k"] > 131072:  # 127 * 127 * k must fit int32
+            raise ContractError(f"{self.name}: k above 131072 overflows int32", "invalid_params")
+
+    def buffers(self, p):
+        m, n, k = p["m"], p["n"], p["k"]
+        return {
+            "y": _buf("out", "f16", [m, n]), "x": _buf("in", "i8", [m, k]), "w": _buf("weight", "i8", [n, k]),
+            "s": _buf("weight", "f32", [n]), "xs": _buf("in", "f32", [m]),
+        }
+
+    def compare_policy(self, p):
+        # The integer sum is exact, so only the two scalings and one binary16 rounding are left.
+        return {"*": {"atol": 1e-6, "rtol": 1e-3, "nonfinite_policy": "forbid", "min_cosine": 0.999999}}
+
+    def generate(self, p, rng):
+        m, n, k = p["m"], p["n"], p["k"]
+        x, w = _i8_fixture(rng, m * k), _i8_fixture(rng, n * k)
+        x[0:k] = w[0:k] = _array.array("b", [127]) * k  # the largest sum: int16 and binary16 accumulators overflow
+        if n > 1:
+            w[k:2 * k] = _array.array("b", [-127]) * k
+        s = [v / math.sqrt(k) for v in _uniform(rng, n, 0.005, 0.02)]
+        return {"x": x, "w": w, "xs": _uniform(rng, m, 0.005, 0.02), "s": s}
+
+    def compute(self, p, x):
+        sums = _linear_rows(_rows(x["x"], p["k"]), _rows(x["w"], p["k"]))  # exact: |sum| < 2**53
+        return {"y": [v * xs * s for row, xs in zip(sums, x["xs"]) for v, s in zip(row, x["s"])]}
+
+
+class MoeGroupedNvfp4PrefillF16(_PrefillFamily):
+    name = "moe_grouped_nvfp4_prefill_f16"
+    summary = "y[t] = sum_r g[t,r] * down_e(silu(gate_e x[t]) * up_e x[t]), e = ids[t,r]; NVFP4 expert weights."
+    flop_class = "tensor_f16_f16"
+    size_param = "m"
+    domain = "topk <= experts; d % 16 == 0; inter % 16 == 0"
+    params = {"m": 256, "d": 1024, "inter": 256, "experts": 32, "topk": 4}
+
+    def check_params(self, p):
+        if p["topk"] > p["experts"] or p["d"] % 16 or p["inter"] % 16:
+            raise ContractError(f"{self.name}: needs {self.domain}", "invalid_params")
+
+    def buffers(self, p):
+        m, d, n, e, r = p["m"], p["d"], p["inter"], p["experts"], p["topk"]
+        return {
+            "y": _buf("out", "f16", [m, d]), "x": _buf("in", "f16", [m, d]),
+            "ids": _buf("in", "u32", [m, r]), "g": _buf("in", "f32", [m, r]),
+            "w13": _buf("weight", "u8", [e, 2 * n, d // 2]), "s13": _buf("weight", "e4m3fn", [e, 2 * n, d // 16]),
+            "w2": _buf("weight", "u8", [e, d, n // 2]), "s2": _buf("weight", "e4m3fn", [e, d, n // 16]),
+            "ts": _buf("weight", "f32", [e, 3]),  # tensor scales: gate, up, down (never shared)
+        }
+
+    def compare_policy(self, p):
+        return {"*": {"atol": 0.05, "rtol": 1e-2, "nonfinite_policy": "forbid", "min_cosine": 0.9999}}
+
+    def generate(self, p, rng):
+        m, d, n, e, r = p["m"], p["d"], p["inter"], p["experts"], p["topk"]
+        pool = rng.sample(range(e), max(r, min(m * r, (3 * e + 3) // 4)))  # a hidden quarter of the experts is never routed
+        ids: list[int] = []
+        for t in range(m):
+            want = ([pool[0]] if t % 2 == 0 else []) + [pool[(t * r + j) % len(pool)] for j in range(r)] + pool
+            row = list(dict.fromkeys(want))[:r]  # pool[0] is hot: group sizes are badly skewed
+            rng.shuffle(row)
+            ids += row
+        g: list[float] = []
+        for _ in range(m):
+            u = _uniform(rng, r, 0.1, 1.0)
+            total = math.fsum(u)
+            g += [v / total for v in u]
+        (w13, s13), (w2, s2) = _nvfp4_fixture(rng, e * 2 * n, d), _nvfp4_fixture(rng, e * d, n)
+        wide, down = 0.5 / (3.0 * math.sqrt(d)), 1.0 / (3.0 * math.sqrt(n))
+        ts = [v * u for v, u in zip((wide, wide, down) * e, _uniform(rng, 3 * e, 0.5, 1.5))]
+        return {"x": _prefill_acts(rng, m, d), "ids": ids, "g": g, "w13": w13, "s13": s13, "w2": w2, "s2": s2, "ts": ts}
+
+    def compute(self, p, x):
+        m, d, n, r = p["m"], p["d"], p["inter"], p["topk"]
+        tokens, out = _rows(x["x"], d), [[0.0] * d for _ in range(m)]
+        hits: dict[int, list[tuple[int, float]]] = {}
+        for i, eid in enumerate(x["ids"]):
+            hits.setdefault(int(eid), []).append((i // r, x["g"][i]))
+
+        def weights(w: str, s: str, first: int, count: int, k: int, scale: float) -> list[list[float]]:
+            return [_nvfp4_row(x[w][i * k // 2:(i + 1) * k // 2], x[s][i * k // 16:(i + 1) * k // 16], scale)
+                    for i in range(first, first + count)]
+
+        for eid, users in sorted(hits.items()):
+            t_gate, t_up, t_down = x["ts"][3 * eid:3 * eid + 3]
+            rows = [tokens[t] for t, _ in users]
+            gate = _linear_rows(rows, weights("w13", "s13", 2 * n * eid, n, d, t_gate))
+            up = _linear_rows(rows, weights("w13", "s13", 2 * n * eid + n, n, d, t_up))
+            hidden = [[a * _sigmoid(a) * b for a, b in zip(ga, ub)] for ga, ub in zip(gate, up)]
+            for (t, share), row in zip(users, _linear_rows(hidden, weights("w2", "s2", d * eid, d, n, t_down))):
+                out[t] = [o + share * v for o, v in zip(out[t], row)]
+        return {"y": [v for row in out for v in row]}
+
+    def flops(self, p):
+        return 6.0 * p["m"] * p["topk"] * p["d"] * p["inter"]
+
+    def dot_products(self, p):
+        return 3.0 * p["m"] * p["topk"] * p["d"] * p["inter"]
+
+    def compulsory_read_bytes(self, p, x):
+        routed = len(set(x["ids"].values()))
+        return sum(a.nbytes * routed // p["experts"] if n in ("w13", "s13", "w2", "s2", "ts") else a.nbytes for n, a in x.items())
+
+    def args(self, p):
+        return [["ptr", b] for b in ("y", "x", "ids", "g", "w13", "s13", "w2", "s2", "ts")] + [["u32", "m"]]
+
+    def adversarial_params(self, primary):
+        shapes = ((1, 16, 16, 4, 2), (7, 32, 16, 8, 2), (33, 64, 32, 16, 4), (65, 32, 32, 8, 8))
+        return [dict(zip(("m", "d", "inter", "experts", "topk"), s)) for s in shapes]
+
+
+class FlashAttnCausalPrefillF16(_PrefillFamily):
+    name = "flash_attn_causal_prefill_f16"
+    summary = "out[h,i] = sum_{j <= past+i} softmax(q[h,i].k[j] / sqrt(d)) v[j]; grouped K/V heads."
+    flop_class = "tensor_f16_f16"
+    size_param = "seq"
+    domain = "heads % kv_heads == 0; past >= 0"
+    params = {"heads": 8, "kv_heads": 2, "past": 0, "seq": 512, "head_dim": 64}
+    min_params = {"past": 0}
+
+    def check_params(self, p):
+        if p["heads"] % p["kv_heads"]:
+            raise ContractError(f"{self.name}: needs heads % kv_heads == 0", "invalid_params")
+
+    def policy_doc(self, p):
+        return {**super().policy_doc(p), "mask": "j <= past + i"}
+
+    def buffers(self, p):
+        h, g, s, d, t = p["heads"], p["kv_heads"], p["seq"], p["head_dim"], p["past"] + p["seq"]
+        return {
+            "out": _buf("out", "f16", [h, s, d]), "q": _buf("in", "f16", [h, s, d]),
+            "k": _buf("in", "f16", [g, t, d]), "v": _buf("in", "f16", [g, t, d]),
+        }
+
+    def compare_policy(self, p):
+        return {"*": {"atol": 4e-3, "rtol": 4e-3, "nonfinite_policy": "forbid", "min_cosine": 0.9999}}
+
+    def generate(self, p, rng):
+        h, g, s, d, past = p["heads"], p["kv_heads"], p["seq"], p["head_dim"], p["past"]
+        t, share = past + s, h // g
+        base = [_rows(_normalish(rng, (t + 1) * d), d) for _ in range(g)]
+        gain = 3.0 / math.sqrt(d)
+        k = [gain * b + e for group in base for row in group[:t] for b, e in zip(row, _normalish(rng, d, 0.5))]
+        q: list[float] = []
+        loud = min(16000.0, 2e5 / (d * gain))
+        for hi in range(h):
+            own = base[hi // share]
+            for i in range(s):
+                if i == 3:  # a visible score above 65504: binary16 scores overflow unless q is scaled first
+                    q += [loud * b for b in own[past + 1]]
+                else:  # aligned with the first masked key: reading one token too far changes every row
+                    q += [b + e for b, e in zip(own[past + i + 1], _normalish(rng, d, 0.3))]
+        return {"q": q, "k": k, "v": _normalish(rng, g * t * d)}
+
+    def compute(self, p, x):
+        h, g, s, d, past = p["heads"], p["kv_heads"], p["seq"], p["head_dim"], p["past"]
+        t, share, scale = past + s, h // g, 1.0 / math.sqrt(d)
+        out: list[float] = []
+        np = _np()
+        if np is not None and h * s * t * d > 200_000:
+            q, k, v = (np.asarray(x[n], dtype=np.float64).reshape(-1, r, d) for n, r in (("q", s), ("k", t), ("v", t)))
+            hidden = np.arange(t)[None, :] > past + np.arange(s)[:, None]
+            for hi in range(h):
+                z = np.where(hidden, -np.inf, q[hi] @ k[hi // share].T * scale)
+                w = np.exp(z - z.max(axis=1, keepdims=True))
+                out += (w / w.sum(axis=1, keepdims=True) @ v[hi // share]).ravel().tolist()
+            return {"out": out}
+        q_rows, k_rows, v_rows = (_rows(x[n], d) for n in ("q", "k", "v"))
+        for hi in range(h):
+            first = hi // share * t
+            keys, v_cols = k_rows[first:first + t], list(zip(*v_rows[first:first + t]))
+            for i in range(s):
+                seen = past + i + 1
+                w = _softmax([_dot(q_rows[hi * s + i], key) * scale for key in keys[:seen]])
+                out += [_dot(w, col[:seen]) for col in v_cols]
+        return {"out": out}
+
+    def _pairs(self, p: dict[str, int]) -> int:
+        return p["heads"] * (p["seq"] * p["past"] + p["seq"] * (p["seq"] + 1) // 2)
+
+    def flops(self, p):
+        return 4.0 * self._pairs(p) * p["head_dim"]  # masked pairs are not work
+
+    def dot_products(self, p):
+        return 2.0 * self._pairs(p) * p["head_dim"]
+
+    def oracle_cost(self, p):
+        return super().oracle_cost(p) + self._pairs(p) * (1e-8 if _np() is not None else 1.5e-7)
+
+    def args(self, p):
+        return [["ptr", b] for b in ("out", "q", "k", "v")] + [["u32", d] for d in ("past", "seq")]
+
+    def adversarial_params(self, primary):
+        shapes = ((1, 1, 0, 1, 8), (2, 1, 0, 7, 16), (4, 2, 5, 33, 16), (2, 2, 64, 17, 32), (2, 1, 0, 65, 32))
+        return [dict(zip(("heads", "kv_heads", "past", "seq", "head_dim"), s)) for s in shapes]
+
+
+class GdnChunkPrefillF32(_PrefillFamily):
+    name = "gdn_chunk_prefill_f32"
+    summary = "Gated DeltaNet prefill: `chunks` launches, each advancing the state by `tokens` ordered updates."
+    flop_class = "tensor_f16_f16"  # a blocked solver may use tensor cores within tolerance
+    size_param = "tokens"
+    domain = "chunks >= 2"
+    params = {"heads": 4, "tokens": 64, "k_dim": 128, "v_dim": 128, "chunks": 2}
+    EPS = 1e-6
+
+    def check_params(self, p):
+        if p["chunks"] < 2:
+            raise ContractError(f"{self.name}: needs chunks >= 2 to expose stale state", "invalid_params")
+
+    def steps(self, p):
+        return p["chunks"]
+
+    def buffers(self, p):
+        h, t, k, v = p["heads"], p["tokens"], p["k_dim"], p["v_dim"]
+        per_chunk = {"q": [t, h, k], "k": [t, h, k], "v": [t, h, v], "g": [t, h], "beta": [t, h]}
+        return {
+            "out": _buf("out", "f32", [t, h, v], axis="step"), "state": _buf("state", "f32", [h, k, v]),
+            **{n: _buf("in", "f32", shape, axis="step") for n, shape in per_chunk.items()},
+        }
+
+    def compare_policy(self, p):
+        return {"*": {"atol": 1e-3, "rtol": 1e-3, "nonfinite_policy": "forbid", "min_cosine": 0.99999}}
+
+    def scalars(self, p):
+        return {"scale_q": _f32_round(1.0 / math.sqrt(p["k_dim"])), "eps": _f32_round(self.EPS)}
+
+    def generate(self, p, rng):
+        h, k, v = p["heads"], p["k_dim"], p["v_dim"]
+        n = p["chunks"] * p["tokens"] * h
+        key = _normalish(rng, n * k)
+        for r in range(h, n):  # consecutive keys overlap, so dropping the order inside a chunk is loud
+            prev = key[(r - h) * k:(r - h + 1) * k]
+            key[r * k:(r + 1) * k] = [0.6 * a + 0.8 * b for a, b in zip(prev, key[r * k:(r + 1) * k])]
+        return {
+            "state": _normalish(rng, h * k * v, 0.1), "k": key, "v": _normalish(rng, n * v),
+            "q": [a + b for a, b in zip(key, _normalish(rng, n * k, 0.5))],
+            "g": [-u for u in _uniform(rng, n, 0.0, 0.25)], "beta": [_sigmoid(u) for u in _normalish(rng, n)],
+        }
+
+    def compute(self, p, x):
+        h, kd, vd, n = p["heads"], p["k_dim"], p["v_dim"], p["chunks"] * p["tokens"]
+        sc = self.scalars(p)
+        state = [_rows(x["state"][i * kd * vd:(i + 1) * kd * vd], vd) for i in range(h)]
+        out: list[float] = []
+        for r in range(n * h):
+            q, key, val = x["q"][r * kd:(r + 1) * kd], x["k"][r * kd:(r + 1) * kd], x["v"][r * vd:(r + 1) * vd]
+            q_gain = sc["scale_q"] / math.sqrt(_dot(q, q) + sc["eps"])
+            k_gain = 1.0 / math.sqrt(_dot(key, key) + sc["eps"])
+            q, key = [e * q_gain for e in q], [e * k_gain for e in key]
+            decay, beta = math.exp(x["g"][r]), x["beta"][r]
+            st = [[e * decay for e in row] for row in state[r % h]]
+            delta = [(a - _dot(key, col)) * beta for a, col in zip(val, zip(*st))]
+            st = [[e + kk * d for e, d in zip(row, delta)] for row, kk in zip(st, key)]
+            out += [_dot(q, col) for col in zip(*st)]
+            state[r % h] = st
+        return {"out": out, "state": [e for st in state for row in st for e in row]}
+
+    def flops(self, p):
+        # k^T S, q^T S and the state update: 2 k v each. Blocking cannot remove any of the three.
+        return 6.0 * p["heads"] * p["k_dim"] * p["v_dim"] * p["tokens"] * p["chunks"]
+
+    def oracle_cost(self, p):
+        return 1.2e-7 * self.flops(p)
+
+    def args(self, p):
+        sc = self.scalars(p)
+        return [["ptr", b] for b in ("out", "state", "q", "k", "v", "g", "beta")] + [
+            ["u32", "tokens"], ["f32", sc["scale_q"]], ["f32", sc["eps"]]]
+
+    def adversarial_params(self, primary):
+        shapes = ((1, 1, 8, 8), (2, 7, 16, 8), (3, 33, 16, 16), (1, 65, 32, 32))
+        return [dict(zip(("heads", "tokens", "k_dim", "v_dim"), s), chunks=2) for s in shapes]
+
+
+class DeterministicSplitKReduceF32(_PrefillFamily):
+    name = "deterministic_splitk_reduce_f32"
+    summary = "out = ((parts[0] + parts[1]) + parts[2]) + ... in binary32, in split order (bit-exact)."
+    size_param = "m"
+    domain = "splits >= 2"
+    params = {"splits": 4, "m": 256, "n": 1024}
+
+    def check_params(self, p):
+        if p["splits"] < 2:
+            raise ContractError(f"{self.name}: needs splits >= 2", "invalid_params")
+
+    def policy_doc(self, p):
+        return {**super().policy_doc(p), "order": "left fold over the split index, nearest-even binary32"}
+
+    def buffers(self, p):
+        return {"out": _buf("out", "f32", [p["m"], p["n"]]), "parts": _buf("in", "f32", [p["splits"], p["m"], p["n"]])}
+
+    def compare_policy(self, p):
+        return {"*": {"atol": 0.0, "rtol": 0.0, "nonfinite_policy": "forbid"}}
+
+    def generate(self, p, rng):
+        s, n = p["splits"], p["m"] * p["n"]
+        x = _normalish(rng, s * n)
+        for i in range(0, n, 4):  # a large cancelling pair: any other order rounds differently
+            a, b = rng.sample(range(s), 2)
+            x[a * n + i] = 2.0 ** rng.randint(18, 30)
+            x[b * n + i] = -x[a * n + i]
+        return {"parts": x}
+
+    def compute(self, p, x):
+        n = p["m"] * p["n"]
+        acc: Sequence[float] = x["parts"][0:n]
+        for s in range(1, p["splits"]):
+            acc = _f32_add_exact(acc, x["parts"][s * n:(s + 1) * n])
+        return {"out": acc}
+
+    def flops(self, p):
+        return float((p["splits"] - 1) * p["m"] * p["n"])
+
+    def args(self, p):
+        return [["ptr", "out"], ["ptr", "parts"], ["u32", "splits"], ["u32", "m*n"]]
+
+    def grid(self, p, block):
+        return [max(1, _ceildiv(p["m"] * p["n"], block[0])), 1, 1]
+
+    def adversarial_params(self, primary):
+        return [{"splits": s, "m": m, "n": n} for s, m, n in ((2, 1, 1), (3, 7, 5), (4, 33, 17), (16, 5, 129))]
+
+
 _FAMILIES: tuple[ContractFamily, ...] = (
     VecAddF32(), FusedSiluMulF32(), RmsNormF32(), GemmF16F32(),
     DitAdaLNF16(), DitAdaLNF32(), VaeGroupNormSiluF16(), VaeGroupNormSiluF32(),
     Qwen35GdnStepF32(), Dinov2BlockF16(), AccumStateF32(),
+    W8A16GemmPrefillF16(), W8A8Int8GemmPrefillF16(), W4A16Nvfp4GemmPrefillF16(), MoeGroupedNvfp4PrefillF16(),
+    FlashAttnCausalPrefillF16(), GdnChunkPrefillF32(), DeterministicSplitKReduceF32(),
 )
 REGISTRY: dict[str, ContractFamily] = {f.name: f for f in _FAMILIES}
 # Names accepted for backward compatibility with aasm <= 0.3.

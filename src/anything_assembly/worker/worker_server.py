@@ -191,7 +191,7 @@ def claim_verify(body: dict[str, Any]) -> dict[str, Any]:
     if res["ok"] and isinstance(claim, dict):
         res["claim_summary"] = {k: claim.get(k) for k in (
             "contract", "params", "mode", "passed", "publishable", "trust_tier", "stage_verdicts", "gpu_uuid", "driver",
-            "median_ms", "sol_pct")}
+            "median_ms", "sol_pct", "power", "hot", "repeat_checks")}
     return res
 
 

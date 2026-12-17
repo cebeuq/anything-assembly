@@ -9,7 +9,7 @@ import shutil
 import sys
 from typing import Any
 
-from anything_assembly.client import connect_worker
+from anything_assembly.client import confirm_measurement_policy, connect_worker
 from anything_assembly.evidence import list_runs, read_run, save_run
 from anything_assembly.ingest import PRESET_NAMES, analyze_model, list_gpus, list_presets
 
@@ -19,6 +19,15 @@ SERVER_VERSION = "0.5.0"
 PROTOCOL_VERSION = "2024-11-05"
 GUIDANCE_DIR = Path(__file__).parent / "guidance"
 
+
+POWER_PROPERTIES: dict[str, Any] = {
+    "require_power_limit_w": {"type": "number", "description": "Refuse to measure unless the driver enforces a limit of at most this many watts."},
+    "set_power_limit_w": {"type": "number", "description": "Set this limit first (needs root on the worker) and restore the old one afterwards."},
+    "hot": {"type": "boolean", "default": False, "description": "Also time back-to-back calls after a soak, with power, energy and clocks."},
+    "soak_ms": {"type": "integer", "default": 350, "description": "Soak before the hot window; implies hot."},
+    "window_ms": {"type": "integer", "description": "Length of the hot window (default 500, or 1500 if the driver only reports averaged power)."},
+    "repeat_checks": {"type": "integer", "default": 8, "description": "Runs compared bit for bit in the determinism stage (minimum 8)."},
+}
 
 TOOLS: list[dict[str, Any]] = [
     # ---- Remote / GPU Worker Tools ----
@@ -90,6 +99,10 @@ TOOLS: list[dict[str, Any]] = [
                 "sanitizer": {"type": "boolean", "default": True},
                 "bench": {"type": "boolean", "default": True},
                 "l2_flush": {"type": "boolean", "default": True},
+                "params": {"type": "object", "description": "Contract parameters (replaces bench_n), e.g. {\"m\":512,\"n\":2048,\"k\":2048}."},
+                "launches": {"type": "array", "items": {"type": "object"}, "description": "Full launch list (entry, grid, block, smem, args)."},
+                "mode": {"type": "string", "enum": ["verify", "bench", "publish"]},
+                **POWER_PROPERTIES,
                 "save": {"type": "boolean", "default": True, "description": "Persist signed Claim Card as an Evidence Page under .aasm/runs/."},
             },
         },
@@ -108,6 +121,8 @@ TOOLS: list[dict[str, Any]] = [
                 "gpus": {"type": "array", "items": {"type": "integer"}, "description": "Optional GPU list; omit to auto-discover."},
                 "gold_gpu": {"type": "integer", "description": "Optional judge GPU for interleaved ABAB promotion."},
                 "candidates": {"type": "array", "items": {"type": "object"}},
+                "params": {"type": "object", "description": "Contract parameters (replaces bench_n)."},
+                **POWER_PROPERTIES,
                 "save": {"type": "boolean", "default": True},
             },
         },
@@ -171,6 +186,7 @@ TOOLS: list[dict[str, Any]] = [
                 "params": {"type": "object", "description": "Optional parameters for the registered contract family."},
                 "device": {"type": "integer", "default": 0, "description": "GPU index (default 0)."},
                 "mode": {"type": "string", "default": "verify", "description": "Referee mode: verify or publish."},
+                **POWER_PROPERTIES,
                 "save": {"type": "boolean", "default": True, "description": "Persist result as an Evidence Page under .aasm/runs/."},
             },
         },
@@ -207,7 +223,10 @@ TOOLS: list[dict[str, Any]] = [
                     "description": "Target GPU profile (rtx3060, rtx3090, rtx4090, a100-80g, cmp170hx, h100).",
                 },
                 "batch_size": {"type": "integer", "default": 1},
-                "seq_len": {"type": "integer"},
+                "seq_len": {"type": "integer", "description": "Context length; the prompt length in prefill mode."},
+                "mode": {"type": "string", "enum": ["decode", "prefill"], "default": "decode"},
+                "chunk": {"type": "integer", "description": "Prompt tokens per prefill pass (default: whole prompt)."},
+                "power_limit_w": {"type": "number", "description": "Also estimate the compute floor at this power limit."},
                 "list_presets": {"type": "boolean", "default": False},
                 "save": {"type": "boolean", "default": False, "description": "Optionally save roofline plan to .aasm/runs/."},
                 "root": {"type": "string", "description": "Optional workspace root for Evidence Store."},
@@ -373,7 +392,11 @@ def _handle_ingest_model(args: dict[str, Any]) -> dict[str, Any]:
     gpu = str(args.get("gpu", "rtx3060"))
     batch_size = int(args.get("batch_size", 1))
     seq_len = int(args["seq_len"]) if args.get("seq_len") is not None else None
-    result = analyze_model(target, gpu=gpu, batch_size=batch_size, seq_len=seq_len)
+    result = analyze_model(
+        target, gpu=gpu, batch_size=batch_size, seq_len=seq_len, mode=str(args.get("mode", "decode")),
+        chunk=int(args["chunk"]) if args.get("chunk") is not None else None,
+        power_limit_w=float(args["power_limit_w"]) if args.get("power_limit_w") is not None else None,
+    )
     if args.get("save"):
         _try_save_evidence("ingest", result, root=args.get("root"), label=f"{result['model']['id']}-{result['gpu']['id']}")
     return result
@@ -585,14 +608,14 @@ def handle_call(name: str, args: dict[str, Any] | None = None) -> dict[str, Any]
                 raise ValueError("Provide either 'ptx' or 'cubin_b64'.")
             if not params.get("contract") and not params.get("contract_code"):
                 raise ValueError("Provide either a built-in 'contract' or custom 'contract_code'.")
-            res = client.post("/referee/eval", params)
+            res = confirm_measurement_policy(params, client.post("/referee/eval", params))
             if should_save:
                 _try_save_evidence("eval", res, root=root, label=params.get("entry"))
             return res
         if name == "aasm_eval_batch":
             if "candidates" not in params:
                 raise ValueError("Missing required argument 'candidates'.")
-            res = client.post("/eval-batch", params)
+            res = confirm_measurement_policy(params, client.post("/eval-batch", params))
             if should_save:
                 _try_save_evidence("eval_batch", res, root=root, label=params.get("contract"))
             return res
@@ -604,7 +627,7 @@ def handle_call(name: str, args: dict[str, Any] | None = None) -> dict[str, Any]
         if name == "aasm_exec":
             if "spec" not in params:
                 raise ValueError("Missing required argument 'spec'.")
-            res = client.post("/exec", params)
+            res = confirm_measurement_policy(params, client.post("/exec", params))
             if should_save:
                 _try_save_evidence("exec", res, root=root, label=params.get("contract") or "exec")
             return res

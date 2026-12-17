@@ -240,6 +240,30 @@ class WorkerClient:
             return False
 
 
+def confirm_measurement_policy(request: dict[str, Any], response: dict[str, Any]) -> dict[str, Any]:
+    """Fail a passing result whose signed claim does not show the power limit or hot window asked for.
+
+    A worker older than these fields ignores them without an error, so the claim has to prove them.
+    """
+    claims = [response] if "claim" in response else [e for e in response.get("evaluations") or [] if e.get("passed")]
+    watts = [float(request[k]) for k in ("require_power_limit_w", "set_power_limit_w") if request.get(k) is not None]
+    hot = bool(request.get("hot", request.get("soak_ms") is not None or request.get("window_ms") is not None))
+    if not response.get("ok") or not (watts or hot):
+        return response
+    for item in claims:
+        claim = item.get("claim") or {}
+        enforced = (claim.get("power") or {}).get("enforced_max_w") or (claim.get("power") or {}).get("enforced_w")
+        if watts and (enforced is None or enforced > min(watts) + 0.5):
+            reason = "power_limit_not_proven"
+        elif hot and claim.get("mode") != "verify" and not claim.get("hot"):
+            reason = "hot_window_not_proven"
+        else:
+            continue
+        return {**response, "ok": False, "passed": False, "failure_reason": reason,
+                "error": f"{reason}: the worker's signed claim does not show it. Update the worker and run again."}
+    return response
+
+
 class WorkerConnection:
     """Context manager opening a worker connection across direct, SSH tunnel, or local modes."""
 

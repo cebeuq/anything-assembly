@@ -344,14 +344,41 @@ class TestExecEngine(unittest.TestCase):
         obj["run"]["checks"] = 5
         self.assertEqual(self.execute(obj)[0]["stage"], "spec")
 
+    def hot(self, fault="", **over):
+        obj = spec()
+        obj["run"].update(cache="deployment", soak_ms=30, window_ms=50, **over)
+        return self.execute(obj, fault)[0]
+
+    def test_hot_window(self):
+        for graph in (True, False):
+            result = self.hot(graph=graph)
+            self.assertTrue(result["ok"], result)
+            hot = result["hot"]
+            self.assertGreaterEqual(hot["window_ms"], 50)
+            self.assertGreaterEqual(hot["calls"], 16)
+            self.assertLess(hot["begin_unix"], hot["end_unix"])
+        # a call that trusts what the previous one left behind is caught by the scrub
+        for fault, stage in (("skip_late", "determinism"), ("mutate_late", "input_immutability"), ("over_late", "canary")):
+            with self.subTest(fault=fault):
+                self.assertTrue(self.execute(spec(), fault)[0]["ok"])  # cold trials alone do not see it
+                self.assertEqual(self.hot(fault)["stage"], stage)
+        obj = spec()
+        obj["run"]["soak_ms"] = 30  # only valid together with window_ms
+        self.parse(obj, False)
+        self.assertNotIn("hot", self.execute(spec())[0])
+
     def test_guard_poison_immutability_and_legacy_verdicts(self):
         for fault, stage in (("tail", "determinism"), ("under", "canary"), ("over", "canary"),
                              ("mutate", "input_immutability"), ("weight", "input_immutability"),
                              ("scratch", "canary"), ("state", "canary"), ("io", "canary"),
                              ("late", "determinism")):
             with self.subTest(fault=fault):
-                result, _ = self.execute(spec(), fault)
+                result, files = self.execute(spec(), fault)
                 self.assertEqual((result["verdict"], result["stage"]), ("FAIL", stage), result)
+                pairs = [n for n in files if n.endswith(".drift_a.bin")]
+                self.assertEqual(bool(pairs), stage == "determinism")  # both versions are kept for the referee
+                for n in pairs:
+                    self.assertNotEqual(files[n], files[n.replace("drift_a", "drift_b")])
         for cmd in ("eval", "run"):
             self.assertTrue(self.execute(None, legacy=cmd)[0]["ok"])
             for fault in ("tail", "mutate", "over"):
@@ -459,6 +486,10 @@ static int cuMemsetD32(CUdeviceptr p, unsigned x, size_t n) {
     for (size_t i = 0; i < n; i++) ((unsigned *)(uintptr_t)p)[i] = x;
     return 0;
 }
+static int cuMemsetD32Async(CUdeviceptr p, unsigned x, size_t n, CUstream st) { assert(st == (CUstream)42); return cuMemsetD32(p, x, n); }
+static int cuMemcpyDtoDAsync(CUdeviceptr d, CUdeviceptr p, size_t n, CUstream st) {
+    assert(st == (CUstream)42 && !running); memcpy((void *)(uintptr_t)d, (const void *)(uintptr_t)p, n); return 0;
+}
 static int cuStreamGetCtx(CUstream st, CUcontext *ctx) {
     *ctx = st == (CUstream)42 ? CTX : NULL; return 0;
 }
@@ -486,11 +517,14 @@ static int run(call c) {
     unsigned char *y = c.p[0], *x = c.p[1];
     assert(loaded && !mapped && x != shared && !shared[0]);
     if (fault("launch")) return 700;
+    static unsigned total;
+    int late = ++total > 400;  /* only the hot window launches this often */
+    if (fault("skip_late") && late) return 0;  /* trusts what the last call left behind */
     if (c.f == FINISH) { y[0]++; y[1]++; y[2]++; return 0; }
     for (int i = 0; i < (fault("tail") ? 2 : 3); i++) y[i] = x[i] + c.step;
     if (fault("under")) y[-1]++;
-    if (fault("over")) y[3]++;
-    if (fault("mutate")) x[0]++;
+    if (fault("over") || (fault("over_late") && late)) y[3]++;
+    if (fault("mutate") || (fault("mutate_late") && late)) x[0]++;
     if (fault("late") && measured == 2 && running) y[0]++;
     if (c.f == COMPUTE) {
         c.p[2][0]++; c.p[3][0]++;
