@@ -18,7 +18,8 @@ from gen_ptx_sm86 import PtxGen, write_and_assemble
 
 class OpsPtxGen(PtxGen):
     LM_VOCAB = 248320     # rows of the LM head
-    LM_SURV_CAP = 4096    # survivor ids lm_head_rescore_scan82_m1 can store
+    LM_SURV_CAP = 65536   # lm_head_rescore_scan82_multi_m1, also used by the multi-CTA exact pass
+    LM_LEGACY_SURV_CAP = 4096  # qwen4_engine.cpp allocates this many ids and reads the screen key
 
     # =========================================================================
     # Low-SMEM W4 GPTQ g=32 & W8 g=128 GEMVs (exact SMEM sizing for max occupancy!)
@@ -1682,10 +1683,20 @@ class OpsPtxGen(PtxGen):
             self.emit(f"    shfl.sync.bfly.b32 %f_sh, {out_f32_reg}, {off}, 31, 0xffffffff;")
             self.emit(f"    add.f32 {out_f32_reg}, {out_f32_reg}, %f_sh;")
 
-    def emit_lm_head_rescore_fast(self):
+    def _emit_exact_key(self, score, token):
+        """Pack numeric scores for unsigned max, matching emit_better even across signed zeros."""
+        self.emit(f"    add.rn.f32 %f_canon, {score}, 0f00000000; mov.b32 %r_bits, %f_canon;")
+        self.emit("    shr.s32 %r_sign, %r_bits, 31; or.b32 %r_sign, %r_sign, 0x80000000;")
+        self.emit(f"    xor.b32 %r_ord, %r_bits, %r_sign; not.b32 %r_inv, {token};")
+        self.emit("    mov.b64 %rd_key, {%r_inv, %r_ord};")
+
+    def emit_lm_head_rescore_fast(self, multi=False):
+        # Select all three entry points together. Only the multi variant owns BestKey after screen.
+        suffix = "_multi_m1" if multi else "_m1"
+        cap = self.LM_SURV_CAP if multi else self.LM_LEGACY_SURV_CAP
         # 12a: Compute exact tau for best_approx_id (1 CTA x 32 threads)
         self.begin_kernel([
-            ".visible .entry lm_head_rescore_tau_m1(",
+            f".visible .entry lm_head_rescore_tau{suffix}(",
             "    .param .u64 p_Hi4,",
             "    .param .u64 p_Lo4,",
             "    .param .u64 p_S,",
@@ -1702,6 +1713,13 @@ class OpsPtxGen(PtxGen):
         self.emit("    mov.b64 {%r_b0, %r_b1}, %rd_bk;")
         self._emit_score_one_row_helper("%r_b0", "%f_tau")
         self.emit("    setp.eq.u32 %p_l0, %r_lane, 0;")
+        if multi:
+            # Replace the approximate key before any exact CTA can issue atom.max.
+            # A NaN tau cannot prune anything and must not win the reduction.
+            self._emit_exact_key("%f_tau", "%r_b0")
+            self.emit("    setp.nan.f32 %p_nan, %f_tau, %f_tau;")
+            self.emit("    @%p_nan mov.u64 %rd_key, 0; @%p_nan mov.f32 %f_tau, 0fFF800000;")
+            self.emit("    @%p_l0 st.global.u64 [%rd_BK], %rd_key;")
         self.emit("    @%p_l0 st.global.f32 [%rd_TO], %f_tau;")
         self.emit("    @%p_l0 st.global.u32 [%rd_TO+4], %r_b0;")
         self.emit("    ret;")
@@ -1709,13 +1727,13 @@ class OpsPtxGen(PtxGen):
 
         # 12b: 82-CTA parallel scan of approx + rl2*hn >= tau (2.5 us!)
         self.begin_kernel([
-            ".visible .entry lm_head_rescore_scan82_m1(",
+            f".visible .entry lm_head_rescore_scan82{suffix}(",
             "    .param .u64 p_Approx,",
             "    .param .u64 p_RL2,",
             "    .param .u64 p_HNorm,",
             "    .param .u64 p_TauOut,",
-            "    .param .u64 p_SurvIds,",  # [4096] u32
-            "    .param .u64 p_SurvCnt,",  # [1] u32: all survivors, also those past the 4096 stored ids
+            "    .param .u64 p_SurvIds,",  # [cap] u32
+            "    .param .u64 p_SurvCnt,",  # [1] u32: uncapped count
             "    .param .u32 p_N",
             ") {",
         ])
@@ -1750,7 +1768,7 @@ class OpsPtxGen(PtxGen):
         l_ns = self.lbl("ns")
         self.emit(f"    @!%p_ge bra {l_ns};")
         self.emit("    atom.global.add.u32 %r_pos, [%rd_SC], 1;")
-        self.emit(f"    setp.lt.u32 %p_ok, %r_pos, {self.LM_SURV_CAP};")
+        self.emit(f"    setp.lt.u32 %p_ok, %r_pos, {cap};")
         self.emit(f"    @!%p_ok bra {l_ns};")
         self.emit("    mul.wide.u32 %rd_po, %r_pos, 4; add.u64 %rd_sp, %rd_SI, %rd_po;")
         self.emit("    st.global.u32 [%rd_sp], %r_i;")
@@ -1761,11 +1779,11 @@ class OpsPtxGen(PtxGen):
         self.emit("    ret;")
         self.end_kernel()
 
-        # 12c: Score ~15 survivors exactly (1 CTA x 256 threads, ~3 us!). SurvCnt is the uncapped total of
-        #      12b, which stores only the first 4096 ids: past that, every row is scored, so no candidate is
-        #      dropped (rare and slow: one CTA then reads the whole head). Exact ties: the lowest token id.
+        # 12c: On overflow score the entire vocabulary, ignoring the partial survivor list.
+        # The multi-CTA output is the same BestKey seeded by tau. TauOut stays in the ABI.
+        output = "p_BestKeyOut" if multi else "p_OutTok"
         self.begin_kernel([
-            ".visible .entry lm_head_rescore_exact_m1(",
+            f".visible .entry lm_head_rescore_exact{suffix}(",
             "    .param .u64 p_Hi4,",
             "    .param .u64 p_Lo4,",
             "    .param .u64 p_S,",
@@ -1773,18 +1791,32 @@ class OpsPtxGen(PtxGen):
             "    .param .u64 p_TauOut,",
             "    .param .u64 p_SurvIds,",
             "    .param .u64 p_SurvCnt,",
-            "    .param .u64 p_OutTok",
-            ") {",
+            f"    .param .u64 {output}",
+            ")\n.reqntid 256, 1, 1\n{" if multi else ") {",
         ], smem_bytes=64)
+        if multi:
+            self.emit("    ld.param.u64 %rd_SC, [p_SurvCnt]; ld.global.u32 %r_scnt, [%rd_SC];")
+            self.emit(f"    setp.gt.u32 %p_ovf, %r_scnt, {cap};")
+            self.emit(f"    selp.u32 %r_scnt, {self.LM_VOCAB}, %r_scnt, %p_ovf;")
+            self.emit("    mov.u32 %r_cta, %ctaid.x; add.u32 %r_live, %r_scnt, 7; shr.u32 %r_live, %r_live, 3;")
+            self.emit("    setp.ge.u32 %p_empty, %r_cta, %r_live; @%p_empty ret;")
         self.emit("    ld.param.u64 %rd_Hi, [p_Hi4]; ld.param.u64 %rd_Lo, [p_Lo4]; ld.param.u64 %rd_S, [p_S];")
-        self.emit("    ld.param.u64 %rd_X, [p_X]; ld.param.u64 %rd_TO, [p_TauOut];")
-        self.emit("    ld.param.u64 %rd_SI, [p_SurvIds]; ld.param.u64 %rd_SC, [p_SurvCnt]; ld.param.u64 %rd_Out, [p_OutTok];")
+        if multi:
+            self.emit("    ld.param.u64 %rd_X, [p_X]; ld.param.u64 %rd_SI, [p_SurvIds]; ld.param.u64 %rd_Out, [p_BestKeyOut];")
+        else:
+            self.emit("    ld.param.u64 %rd_X, [p_X]; ld.param.u64 %rd_TO, [p_TauOut];")
+            self.emit("    ld.param.u64 %rd_SI, [p_SurvIds]; ld.param.u64 %rd_SC, [p_SurvCnt]; ld.param.u64 %rd_Out, [p_OutTok];")
         self.emit("    mov.u32 %r_tid, %tid.x; shr.u32 %r_wid, %r_tid, 5; and.b32 %r_lane, %r_tid, 31;")
         self.emit("    mov.b32 %r_c6400, 0x64006400; mov.b32 %r_c16, 0x4C004C00; mov.b32 %r_c128, 0x58005800; mov.b32 %r_maskf, 0x000F000F;")
-        self.emit("    ld.global.f32 %f_bestval, [%rd_TO]; ld.global.u32 %r_bestid, [%rd_TO+4];")
-        self.emit(f"    ld.global.u32 %r_scnt, [%rd_SC]; setp.gt.u32 %p_ovf, %r_scnt, {self.LM_SURV_CAP};")
-        self.emit(f"    selp.u32 %r_scnt, {self.LM_VOCAB}, %r_scnt, %p_ovf;")
-        self.emit("    mov.u32 %r_si, %r_wid;")
+        if multi:
+            self.emit("    mov.f32 %f_bestval, 0fFF800000; mov.u32 %r_bestid, 0xFFFFFFFF;")
+            self.emit("    mov.u32 %r_grid, %nctaid.x; min.u32 %r_grid, %r_grid, %r_live;")
+            self.emit("    shl.b32 %r_stride, %r_grid, 3; mad.lo.u32 %r_si, %r_cta, 8, %r_wid;")
+        else:
+            self.emit("    ld.global.f32 %f_bestval, [%rd_TO]; ld.global.u32 %r_bestid, [%rd_TO+4];")
+            self.emit(f"    ld.global.u32 %r_scnt, [%rd_SC]; setp.gt.u32 %p_ovf, %r_scnt, {cap};")
+            self.emit(f"    selp.u32 %r_scnt, {self.LM_VOCAB}, %r_scnt, %p_ovf;")
+            self.emit("    mov.u32 %r_si, %r_wid;")
         l_lp = self.lbl("lp")
         l_dn = self.lbl("dn")
         self.emit(f"{l_lp}:")
@@ -1797,7 +1829,8 @@ class OpsPtxGen(PtxGen):
         self.emit_better("%p_gt", "%f_cval", "%r_crow", "%f_bestval", "%r_bestid")
         self.emit("    selp.f32 %f_bestval, %f_cval, %f_bestval, %p_gt;")
         self.emit("    selp.u32 %r_bestid, %r_crow, %r_bestid, %p_gt;")
-        self.emit("    add.u32 %r_si, %r_si, 8;")
+        stride = "%r_stride" if multi else "8"
+        self.emit(f"    add.u32 %r_si, %r_si, {stride};")
         self.emit(f"    bra {l_lp};")
         self.emit(f"{l_dn}:")
         self.emit("    setp.eq.u32 %p_l0, %r_lane, 0;")
@@ -1816,7 +1849,13 @@ class OpsPtxGen(PtxGen):
             self.emit_better("%p_gt", "%f_t", "%r_t", "%f_bestval", "%r_bestid")
             self.emit("    selp.f32 %f_bestval, %f_t, %f_bestval, %p_gt;")
             self.emit("    selp.u32 %r_bestid, %r_t, %r_bestid, %p_gt;")
-        self.emit("    st.global.u32 [%rd_Out], %r_bestid;")
+        if multi:
+            # emit_better ignores unordered candidates. All-NaN blocks retain the sentinel id.
+            self.emit("    setp.ne.u32 %p_valid, %r_bestid, 0xFFFFFFFF;")
+            self._emit_exact_key("%f_bestval", "%r_bestid")
+            self.emit("    @%p_valid atom.global.max.u64 %rd_old, [%rd_Out], %rd_key;")
+        else:
+            self.emit("    st.global.u32 [%rd_Out], %r_bestid;")
         self.emit(f"{l_fin}:")
         self.emit("    ret;")
         self.end_kernel()
@@ -1971,6 +2010,7 @@ class OpsPtxGen(PtxGen):
         self.emit_lm_head_rescore_fast()
         self.emit_lm_head_full_logits_f32()
         self.emit_inc_pos()
+        self.emit_lm_head_rescore_fast(multi=True)
         return "\n".join(self.lines)
 
 

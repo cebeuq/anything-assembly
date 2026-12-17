@@ -5,9 +5,21 @@ Uses anything-assembly (`aasm`) PTX conventions: zero register spills, warp-shuf
 fused GroupedCausalConv + residual + RMSNorm, sliding-window GQA (16Q/2KV, head_dim=128,
 RoPE theta=1e7, partial=1.0), 2-stage top-16 extraction, and fused CandidateSelector greedy_path.
 """
-import os, shutil, struct, subprocess
+import importlib.util, os, shutil, struct, subprocess
 
-class PtxBuilder:
+_df_fast_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gen_ptx_dflash_fast.py")
+_df_fast_spec = importlib.util.spec_from_file_location("gen_ptx_dflash_fast", _df_fast_path)
+_df_fast_mod = importlib.util.module_from_spec(_df_fast_spec)
+_df_fast_spec.loader.exec_module(_df_fast_mod)
+DFlashFastMixin = _df_fast_mod.DFlashFastMixin
+
+_df_opt8_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gen_ptx_dflash_opt8.py")
+_df_opt8_spec = importlib.util.spec_from_file_location("gen_ptx_dflash_opt8", _df_opt8_path)
+_df_opt8_mod = importlib.util.module_from_spec(_df_opt8_spec)
+_df_opt8_spec.loader.exec_module(_df_opt8_mod)
+DFlashOpt8Mixin = _df_opt8_mod.DFlashOpt8Mixin
+
+class PtxBuilder(DFlashOpt8Mixin, DFlashFastMixin):
     def __init__(self):
         self.lines = [
             ".version 8.0",
@@ -1666,6 +1678,8 @@ def main():
     b.emit_qsa_flash_gqa8_batch()
     b.emit_router_gemv_bf16_v2()
     b.emit_qsa_flash_mma()
+    b.emit_all_dflash_fast()
+    b.emit_all_dflash_opt8()
 
     here = os.path.dirname(os.path.abspath(__file__))
     ptx_path = os.path.join(here, "kernels_dflash_sm86.ptx")

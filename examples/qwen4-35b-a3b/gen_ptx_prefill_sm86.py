@@ -97,7 +97,7 @@ def emit_e2m1_unpack_slice(b, hiL: str, hiH: str, sub: int, b0: str, b1: str):
     b.emit(f"    prmt.b32 {b0}, %r_ep, %r_zero, 0x1404; prmt.b32 {b1}, %r_ep, %r_zero, 0x3424;")
 
 
-class PTXBuilder:
+class _BasePTXBuilder:
     def __init__(self):
         self.out = [
             ".version 8.0",
@@ -2522,6 +2522,20 @@ class PTXBuilder:
         return "\n".join(self.out) + "\n"
 
 
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+from gen_ptx_prefill_fast import PrefillFastMixin  # noqa: E402
+from gen_ptx_prefill_gdn import PrefillGdnMixin  # noqa: E402
+from gen_ptx_prefill_gemm import PrefillGemmMixin  # noqa: E402
+from gen_ptx_prefill_qsa import PrefillQsaMixin  # noqa: E402
+
+
+class PTXBuilder(PrefillQsaMixin, PrefillGdnMixin, PrefillFastMixin, PrefillGemmMixin, _BasePTXBuilder):
+    """SM86 prefill PTX builder composed with OPT-1..4 fast mixins."""
+
+
 def main():
     # Sanity check XOR swizzle helper across pitches 4, 8, 16, 32
     assert xor_swizzle_offset(3, 1, 4) == 16 * (3 * 4 + (1 ^ ((3 >> 1) & 3)))
@@ -2547,13 +2561,17 @@ def main():
         b.emit_pf_moe_w2(bm, True)
         b.emit_pf_moe_w2(bm, False)
     b.emit_pf_moe_reduce_top8_hc_cn()
+    b.emit_pf_router_gemm_bf16()
     b.emit_pf_ple_gate_conv_add()
+    b.emit_pf_ple_gate_conv_add_fast()
     b.emit_pf_gdn_conv_gate_pre()
     b.emit_pf_gdn_wy_intra_c64()
     b.emit_pf_gdn_carry_out_c64()
     b.emit_pf_qsa_fa2()
+    b.emit_pf_qsa_fa2_sparse()
     b.emit_qsa_idx_prepare_compress()
     b.emit_qsa_idx_topk512()
+    b.emit_qsa_idx_topk512_fast()
     b.emit_pf_f32_to_f16()
 
     ptx = b.build()

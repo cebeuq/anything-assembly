@@ -36,7 +36,7 @@ Kernels:
 """
 import re, shutil, subprocess, sys
 
-class PTXBuilder:
+class _BasePTXBuilder:
     def __init__(self):
         self.out = [".version 8.0", ".target sm_86", ".address_size 64", ""]
         self._lbl = 0
@@ -2907,6 +2907,20 @@ class PTXBuilder:
     def build(self):
         return "\n".join(self.out)
 
+
+import os as _os_bf
+_THIS_DIR_BF = _os_bf.path.dirname(_os_bf.path.abspath(__file__))
+if _THIS_DIR_BF not in sys.path:
+    sys.path.insert(0, _THIS_DIR_BF)
+from gen_ptx_batch_fast import BatchFastMixin as _BatchFastMixin
+from gen_ptx_tree_spec import TreeSpecMixin as _TreeSpecMixin
+from gen_ptx_batch_opt8 import BatchOpt8Mixin as _BatchOpt8Mixin
+from gen_ptx_moe_opt8 import MoeOpt8Mixin as _MoeOpt8Mixin
+
+
+class PTXBuilder(_MoeOpt8Mixin, _BatchOpt8Mixin, _TreeSpecMixin, _BatchFastMixin, _BasePTXBuilder):
+    pass
+
 if __name__ == "__main__":
     b = PTXBuilder()
     b.emit_gemm_w8_mma()
@@ -2925,6 +2939,10 @@ if __name__ == "__main__":
     b.emit_moe_reduce_slots9_f32()
     b.emit_lm_head_batch()
     b.emit_support_batch()
+    b.emit_all_batch_fast()
+    b.emit_all_tree_spec()
+    b.emit_all_batch_opt8()
+    b.emit_all_moe_opt8()
     ptx = b.build()
     import os as _os
     _here = _os.path.dirname(_os.path.abspath(__file__))
