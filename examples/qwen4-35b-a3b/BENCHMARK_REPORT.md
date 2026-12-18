@@ -16,10 +16,12 @@ All 40 layers of `Qwen4-35B-A3B` (`10,240` NVFP4 experts, 30 GDN linear-attentio
 | :--- | :--- | :---: | :---: | :---: | :---: |
 | `kernels_core_sm86.cubin` | [`gen_ptx_sm86.py`](gen_ptx_sm86.py) | 23 | 42 (`moe_w13_silu_fused_m1`) | **0 / 23** | 8,120 |
 | `kernels_ops_sm86.cubin` | [`gen_ptx_ops_sm86.py`](gen_ptx_ops_sm86.py) | 26 | 48 (`lm_head_full_logits_f32`) | **0 / 26** | 7,376 |
-| `kernels_batch_sm86.cubin` | [`gen_ptx_batch_sm86.py`](gen_ptx_batch_sm86.py) (+ `batch_fast`, `tree_spec`, `batch_opt8`, `moe_opt8`) | 75 | 82 (`gdn_delta_recur_multi_fast_f32`) | **0 / 75** | 24,688 |
+| `kernels_batch_sm86.cubin` | [`gen_ptx_batch_sm86.py`](gen_ptx_batch_sm86.py) (+ `batch_fast`, `tree_spec`, `batch_opt8`, `moe_opt8`, `batch_opt9`, `batch_opt9b`, `lm_opt9`, `tree_opt9`) | 98 | 128 (`OPT-9` fused kernels) | **0 / 98** | 41,392 |
 | `kernels_dflash_sm86.cubin` | [`gen_ptx_dflash_sm86.py`](gen_ptx_dflash_sm86.py) (+ `dflash_fast`, `dflash_opt8`) | 25 | 126 (`df_gqa_attn_mma_part`) | **0 / 25** | 10,112 |
 | `kernels_prefill_sm86.cubin` | [`gen_ptx_prefill_sm86.py`](gen_ptx_prefill_sm86.py) (+ `prefill_gemm`, `prefill_gdn`, `prefill_qsa`, `prefill_fast`) | 37 | 166 (`pf_qsa_fa2_sparse`) | **0 / 37** | 30,056 |
-| **Total** | **5 modules (15 generator files)** | **186** | **166** | **0 / 186** | **80,352** |
+| **Total (`v0.7`)** | **5 modules (19 generator files)** | **209** | **166** | **0 / 209** | **97,056** |
+
+*(Sections 2–5 below preserve the locked exact `270 W` `v0.4` baseline, which used `186` kernels / `80,352` SASS instructions; see Section 6 for `v0.7` / `v0.7b` results on a stock `350 W` RTX 3090.)*
 
 ### Key Optimizations (`v0.4` vs. legacy `v0.1`)
 
@@ -173,3 +175,94 @@ Sampled continuously by `run_full_bench.py` across the full `2,762.7 s` benchmar
    - Standalone 1,024-token parity checks during `OPT-6..8C` verification with `gdn_fp32=1` produced zero diffs between tree and chain modes (note: `AASM_GDN_FP32=0` BF16 state can drift at tight rounding boundaries when tree and chain commit different chunk sizes).
 6. **Downstream suites:** `HumanEval-164` **`152 / 164` (92.68%)** DFlash2 / `151 / 164` MTP (sandboxed `process_rlimit_only`); `GSM8K-200` **`194 / 200` (97.0%)** in both modes.
 7. **`compute-sanitizer --tool memcheck --error-exitcode=1 --report-api-errors=no`:** **`ERROR SUMMARY: 0 errors`** across `mode=0`, `mode=1`, `mode=3` tree (`br=2` default `0x2FF5F`, `br=4` `0x3FF5F` with `AASM_DF_W4=2` and lookup), `mode=3` chain, and sparse `Prefill-2100 + decode`.
+
+---
+
+## 6. `v0.7` (`OPT-9`) & `v0.7b` (Opt-In `W4_G32` Dense) Update (Stock 350 W RTX 3090)
+
+Added 4 batch/tree/LM-head mixin generators ([`gen_ptx_batch_opt9.py`](gen_ptx_batch_opt9.py), [`gen_ptx_batch_opt9b.py`](gen_ptx_batch_opt9b.py), [`gen_ptx_lm_opt9.py`](gen_ptx_lm_opt9.py), [`gen_ptx_tree_opt9.py`](gen_ptx_tree_opt9.py)), bringing the engine to **209 / 209 SM 8.6 kernels with 0 register spills (`97,056` SASS instructions)** across 19 generator files (`ptxas 12.8.93 -O3`). Raw scrubbed JSON outputs live in [`bench_v07_350w.json`](bench_v07_350w.json), [`bench_v07b_350w.json`](bench_v07b_350w.json), [`lmx_v07_results.json`](lmx_v07_results.json), and [`nll_v07b_ab.json`](nll_v07b_ab.json).
+
+> **Power & Thermal Caveat:** This session ran on a rented stock `350 W` RTX 3090 (`enforced.power.limit = 350.0 W` locked, stock `9,501 MHz` GDDR6X, driver `595.112.07`, probed `832.8 GB/s` DRAM BW, `81.33 TF` FP16→FP32, `161.11 TF` FP16→FP16, `321.12 TOPS` INT8, `fp32_to_fp16_ratio = 0.505`, `2.78 hr` / `$0.65`). Under sustained load, the card entered **software thermal slowdown on 80.4–99.4% of decode samples** (and `1.1%` hardware thermal slowdown during `copy`), throttling SM clocks from `1,920–1,965 MHz` (cool) down to `1,515–1,644 MHz` (`~274–310 W`). Because the cap is `350 W` (not `270 W`) and the card throttled, these numbers are **not** apples-to-apples with the locked `270 W` `v0.4` run above or HyperQwen's `270 W` cap; `BASE 0x0` (`v0.4` path) is also benchmarked on the exact same card below for direct `v0.7` isolation.
+
+### A. Single Unified Default (`v0.7`, `AASM_OPT9_MASK=0x7D25`) & Ablated-Off Features
+
+**Enabled by default (100% lossless `NVFP4 + W8`, `AASM_GDN_FP32=1`, `AASM_DF_W4=0`, `AASM_DENSE_W4=0`, `AASM_DF_SHORT_K=98304`, `AASM_VERIFY_PF_MIN=96`):**
+- `0x0001` — Single-launch 30-layer GDN tree commit (`gdn_tree_commit_all30_{bf16,f32}`, 1 launch vs. 60).
+- `0x0004` — Fused router GEMV + top-8 + expert grouping (`router_gemv_topk_group_m16`, 1 launch vs. 2 × 40).
+- `0x0020` — Ordered zero-float-atomic fused `W4` split-K (`gemm_w4_mma_sk_det_fused`).
+- `0x0100` — `98,304`-token frequency-shortlisted DFlash2 LM-head screen (`0..98,271` + 32 specials `248,044..248,075`), automatically falling back to the full 248K graph whenever any of the last 16 tokens falls in `[98,272..248,043]` (`95–100%` hit rate on English/code; target verification remains 100% exact 248K).
+- `0x0400` — Contiguous `2.90 MiB` `M <= 16` scratch (`d_l2_hot`) pinned in L2 (`hitRatio = 1.0`, gated on `run_lm_head` so short prefills and NLL write directly to `db_mixed`; unpinned during prefill/NLL).
+- `0x0800` — Disjoint pinned host DMA staging (`PinnedHostStage`) + `CU_CTX_SCHED_SPIN` (`AASM_CTX_SPIN=1`).
+- `0x1000` — Lazy `skip_qsa_idx` when `prompt_len + max_new + reserve < 2,052`.
+- `0x2000` — Calibrated `df_lattice_build_m16_cal` (19-config sweep confirmed `beta_log=1.0, beta_bilin=1.0, c_base=6.8, c_tok=0.50, M_max=12, br=2` optimal).
+- `0x4000` — Merged-lookup guard (`lk_from_followed || k_merge >= 4`).
+- `AASM_VERIFY_PF_MIN=96` — Raised from `64` after `verify_ms` crossover showed batch kernels beat prefill by `~2.0–2.5 ms` at `M=64` (`31.5` vs. `34.0 ms`), with prefill winning at `M >= 96`.
+
+**Tested live and kept OFF by default:**
+- `0x0200` (`lm_head_hi2_*`, `AASM_LM_HI2_PREALLOC=0`): Bit-exact, but the 2-bit Cauchy-Schwarz radius is `4×` wider than `hi4`, overflowing 91–100% of rows (`1.35M–1.99M` survivors vs. `65` for `hi4`).
+- `0x0008` / `0x0010` (cooperative `hc_cn_down` / `hc_cn_down_up`): `+0.111 ms` / `+0.683 ms` slower (72/82 CTAs forced to `.maxnreg 96` + global DRAM barriers × 81 layers).
+- `0x0002` (32-CTA fused `gdn_delta_recur_gnorm_tree2`): `+0.249 ms` slower (leaves 50/82 SMs idle vs. 256-CTA `gdn_delta_recur_tree2`).
+- `0x0080` (`gemm_w4/w8_mma_cs_m16`): `+0.435 ms` slower than double-buffered `_db` kernels.
+- `0x0040` / `0x8000` (`moe_w13/w2_*_f16_cs`): Slightly slower end-to-end (`8.90/9.05` vs. `8.73/8.74 ms`) with a tie-break difference.
+- **Automated SASS control-word tuning (`aasm.primitives.sass_tune`, 27 ABAB trials on 8 hot kernels):** Kept the stock `ptxas 12.8.93` cubin — best single policy (`gemm_w4_mma_db` `ldgsts_yield0`) was `+0.25%` (4/7 wins, noise floor) and the 4-policy combo was `−0.13%` (2/7 wins). Notably, `sass_tune`'s correctness gate caught a deterministic `diff=4` when flipping `yield=0→1` on a single `HMMA.16816.F32` at `stall=15` in `moe_w2_dedup_mma_slots_cs`. Inspecting all `97,056` `ptxas 12.8.93` instructions confirmed `0` occurrences of `yield=1` at `stall=0` or `stall >= 12`, so `sass_tune` now guards `yield1` to `1 <= stall <= 11`.
+- **Weight Shannon-entropy audit (`aasm.primitives.entropy`):** `NVFP4 E2M1` = `3.9415 / 4.000` bits (only `1.46%` slack — runtime Huffman decode skipped), `E4M3` scales = `4.7191 / 8.000` (`min=59, max=126, sign0=100%`), `W4 GDN` = `3.5144`, `W8` `HC/QSA/Shared` = `7.148 / 7.216 / 7.194` (high nibble `3.187–3.250`, low nibble `3.999`), `lm_head` `hi4/lo4` = `3.4819 / 3.9998`.
+
+### B. `v0.7` vs. `v0.7b` Single-Stream Suite (Stock 350 W, Thermally Throttled Host, `max_seq=8,712`)
+
+Cool graph-timed `tree_parts` (`~54–60 °C`, `~1,850 MHz`): `BASE 0x0000` `0.913 + 0.322 + 0.078 + 6.974 =` **`8.287 ms`** → `v0.7 0x7D25` (`KS=65536, df_w4=2`) `0.551 + 0.234 + 0.076 + 6.283 =` **`7.144 ms`** (`−13.8%`, `+16.0%` faster per step); at default `KS=98304`, draft is `0.710 ms` (`df_w4=0`) / `0.597 ms` (`df_w4=2`), and `BF16` GDN commit drops to `0.164 ms` (`−49.1%`).
+
+Cool `verify_ms` (`microbench`, `1,818 MHz`, `0% sw_thermal`): `M=1: 4.629`, `2: 5.107`, `4: 5.981`, `6: 6.341`, **`8: 6.751`**, `16: 8.949`, `32: 15.530`, **`64: 26.115`** (`−4.31 ms` vs. `v0.4` `30.429`), **`128: 44.063`** ms; chain DFlash2 draft `1.016–1.120 ms`.
+
+| Workload (DFlash2 `mode=3` unless noted) | `v0.7` Lossless (`350 W` throttled) | `v0.7` Mean SM / `sw_th` | `v0.7b` Opt-In (`W4_G32` + `DF_W4` + `BF16` GDN) |
+| :--- | :---: | :---: | :---: |
+| **Base `B=1`** (`tok/s` / `ms`) | **`230.3`** (`4.343 ms`, `61.9%` SOL) | `1,820 MHz` / `34.8%` | **`235.1`** (`4.253 ms`) |
+| **Prefill-2048** real (`base` / `dflash`) | **`8,674.4`** / **`8,045.6`** | `1,499 MHz` / `63.8%` | — |
+| **Prefill-8192** real (`base` / `dflash` / syn) | `6,681.2` / `7,123.2` / `7,875.5` *(cool `8,521` in `test_spec`)* | `1,528 MHz` / `60.6%` | — |
+| **`al_eval`** Prose / Math / Code | **`251.2`** / **`588.5`** / **`501.1`** | `1,644 MHz` / `97.1%` | `258.6` MTP (`221.5` DF) / **`646.4`** / **`555.9`** |
+| **`board` non-think** Prose / Code / JSON / Edit | **`332.6`** / **`489.7`** / **`518.5`** / `719.0` MTP (`686.0` DF) | `1,622 MHz` / `99.4%` | `321.0` / **`553.6`** / **`540.3`** / `705.8` |
+| **`board` thinking** Prose / Code / JSON / Edit | **`395.4`** / **`434.9`** / **`421.4`** / **`640.7`** | `1,622 MHz` / `99.4%` | `382.4` / **`599.3`** / **`453.7`** / **`720.5`** |
+| **`copy_bench`** `insert` / `repeat` / `rename` / `json:40` | `2,217.0` / `2,181.4` / `1,495.2` MTP / `899.3` | `1,574 MHz` / `95.2%` | — |
+| **`qa_eval`** (65 arithmetic) | **`65 / 65`** (`329.2 tok/s`, 0 cross-mode diffs) | `1,515 MHz` / `91.7%` | **`64 / 65`** (`344.5 tok/s`, 0 cross-mode diffs) |
+| **`GSM8K-200`** mean / pooled (`acc`, peak) | **`613.6`** / `562.0` (**`194/200`**, `858.8`) | `1,592 MHz` / `89.1%` | **`616.6`** / `584.2` (**`196/200`**, `897.8`) |
+| **`HumanEval-164`** mean / pooled (`pass@1`, peak) | **`791.6`** / `767.6` (**`151/164`**, `1,279.5`)* | `1,599 MHz` / `80.4%` | `768.1` / `746.9` (**`147/164`**, `1,094.3`) |
+
+*\*`v0.7` flipped 3 HumanEval problems vs. `v0.4` DFlash2 (`+75, −89, −108` → `151/164`, matching `v0.4` MTP's `151/164`) from raising `AASM_VERIFY_PF_MIN` from `64` to `96` (`M=64..95` lookup verify switches from `HMMA.F16` prefill to `HMMA.F32` batch).*
+
+### C. LocalMaxxing RTX 3090 (7-Iter Odd-Median, Same 7 Deterministic Nonces, Stock 350 W Host)
+
+All runs below use stock `9,501 MHz` GDDR6X (no OC) and identical SHA-256 128-bit `[LocalMaxxing cache-bust nonce: ...]` prompts across configs (`max_seq=4,096`). For context, the `#1` overall `1× RTX 3090` LocalMaxxing entries (`qwen4_fast v0.4.0` `465.3` / `seppia v0.7.0` `433.8 tok/s`) ran `IQ4_XS` on a `350 W` overclocked rig (`+120 MHz` SM, `+2,200 MHz` GDDR6X).
+
+| Case (`o=1024` unless noted) | Config | Median `tok/s` (`[min..max]`) | `AL` | `ms/step` | Prefill `tok/s` | Med SM / `sw_th` |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| `robotics` (`t=1, lk=1`) | `BASE 0x0` (`v0.4`) | `346.3` `[336.1..408.0]` | `3.20` | `9.08` | `5,714.0` | `1,815 MHz` / `4.5/20.9s` |
+| `robotics` (`t=1, lk=1`) | **`v0.7` default** | **`375.0`** `[356.8..436.5]` | `3.20` | **`8.53`** | `5,691.6` | `1,815 MHz` / `4.0/19.3s` |
+| `robotics` (`t=1, lk=0`) | **`v0.7` default** | **`379.3`** `[349.7..427.2]` | `3.28` | `8.72` | `5,477.9` | `1,635 MHz` / `18.5/19.3s` |
+| `robotics` (`t=1, lk=1`) | `v0.7` + `df_w4=2` | **`407.8`** `[286.4..422.5]` | `3.40` | **`8.31`** | `5,698.1` | `1,845 MHz` / `0.0/21.3s` |
+| `robotics` (`t=1, lk=1`) | `v0.7b` (`W4` + `BF16` GDN) | **`413.4`** `[247.0..466.1]` | `3.55` | `8.41` | **`5,718.8`** | `1,845 MHz` / `0.0/21.5s` |
+| `robotics` (`t=1, lk=0`) | `v0.7b` (`W4` + `BF16` GDN) | **`428.1`** `[340.6..509.1]` | `3.53` | **`8.24`** | `5,570.7` | `1,770 MHz` / `10.3/19.9s` |
+| `logtally` (`t=1, lk=1`) | `BASE 0x0` (`v0.4`) | `377.9` `[359.2..468.3]` | `3.31` | `8.84` | `4,922.3` | `1,755 MHz` / `6.4/23.5s` |
+| `logtally` (`t=1, lk=1`) | **`v0.7` default** | `376.2` `[364.0..486.9]` | `3.31` | **`8.66`** | `4,778.7` | `1,605 MHz` / `18.6/20.8s` |
+| `logtally` (`t=1, lk=0`) | **`v0.7` default** | **`402.6`** `[370.3..505.9]` | `3.32` | **`8.39`** | `4,911.3` | `1,920 MHz` / `4.7/27.0s` |
+| `logtally` (`t=1, lk=1`) | `v0.7` + `df_w4=2` | `390.3` `[368.3..521.3]` | `3.31` | `8.48` | `4,878.0` | `1,905 MHz` / `13.0/21.5s` |
+| `logtally` (`t=1, lk=1`) | `v0.7b` (`W4` + `BF16` GDN) | **`403.5`** `[377.3..420.9]` | `3.37` | **`8.35`** | `4,832.3` | `1,665 MHz` / `16.5/19.5s` |
+| `logtally` (`t=1, lk=0`) | `v0.7b` (`W4` + `BF16` GDN) | **`409.8`** `[370.2..419.5]` | `3.33` | `8.42` | `4,826.3` | `1,680 MHz` / `13.8/20.1s` |
+| `robotics` (`t=0, lk=0`) | `v0.7` / `v0.7b` | `358.7` / `350.6` | `3.10` / `3.02` | `8.65` / `8.61` | `5,614.2` | `1,920` / `1,680 MHz` |
+| `logtally` (`t=0, lk=0`) | `v0.7` / `v0.7b` | `531.7` / **`556.0`** | `4.92` / `5.14` | `9.07` / `9.23` | `4,849.3` | `1,755` / `1,635 MHz` |
+| `robotics` (`t=1, o=320, lk=1`) | **`v0.7` default** | **`709.2`** `[630.3..717.9]` | `6.38` | `8.95` | `5,702.6` | `1,815 MHz` / `0.0/4.0s` |
+| `robotics` (`t=1, o=320, lk=0`) | `v0.7` default | `686.1` `[622.2..711.9]` | `6.13` | `8.94` | `5,637.4` | `1,935 MHz` / `0.0/18.6s` |
+| Fixed non-nonce (`robo` / `log`) | `v0.7` / `v0.7b` | `412.9` / `417.2` · **`501.1`** / `411.5` | `3.61`/`3.55` · `4.85`/`3.43` | `8.76`/`8.51` · `9.68`/`8.34` | — | `1,710` · `1,590–1,635 MHz` |
+
+### D. `v0.7` / `v0.7b` Verification & NLL A/B (`nll_v07b_ab.json`)
+
+- **Memory safety:** `compute-sanitizer --tool memcheck --error-exitcode=1 --report-api-errors=no` exited with **`0 errors`** on both `v0.7` (covering `mode=0/1/3`, `eval_nll`, and sparse `L=2,100`) and `v0.7b` (covering `mode=3` and `M<=16` `W4_G32` `eval_nll`).
+- **Parity & determinism (`v0.7`):** `1,024 / 1,024` bit-exact parity vs. `BASE 0x0` (`diff = -1`) on both fixed and nonce-0 `robotics` and `logtally`; `test_spec.py --skip-board` passed (`max_seq=8,712`, `1,663.1 MiB` free VRAM); `repeat_check` **`7 / 7`** prompts `distinct=1` across `base`, `mtp`, `dflash`, and 16-step full-head paths with **0 diffs vs. full-head** on all 7 prompts (including `select` at `2,863` tokens); `board` (`7/8` `mtp==dflash`) and `copy_bench` (`4/4` `mtp==dflash`) match `v0.4` token-for-token.
+- **16 × 2,048-token NLL A/B (`32,752` predicted tokens: 8 C++ + 8 HumanEval windows; `q4s_prefill_eval_nll` uses `M<=16` batch verify when `dense_w4 > 0` so the actual `W4_G32` weights are measured):**
+
+| Config | Mean NLL | `Δ` vs. `W8 FP32` | C++ NLL | HumanEval NLL | End-of-Window Top-1 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `v0.7` (`W8`, `prefill_fp32=1`) | `0.559421` | `0.000000` | `0.906299` | `0.212543` | `16 / 16` |
+| `v0.7` (`W8`, `prefill_fp32=0`, default) | `0.560782` | **`+0.001361`** *(≤ 0.002)* | `0.908788` | `0.212776` | `16 / 16` |
+| `v0.7b` (`W4_G32`, `gdn_fp32=1`) | `0.612051` | `+0.052630` | `0.959464` | `0.264638` | `16 / 16` |
+| `v0.7b` (`W4_G32`, `gdn_fp32=0`) | `0.613047` | `+0.053626` | `0.960962` | `0.265132` | `16 / 16` |
+
+*Because round-to-nearest `W8 → W4_G32` on 183 dense `HC/QSA/PLE` matrices adds `+0.0526` nats/tok (while `BF16` GDN adds `+0.0010`), drops `HumanEval-164` from `151/164` to `147/164` and `qa_eval` from `65/65` to `64/65`, and causes `mode=1/3` (`W4_G32`) to diverge from `mode=0` `B=1` (`W8`) at tokens 4–30 on `board`, `v0.7b` remains strictly opt-in (`AASM_DENSE_W4=2 AASM_DF_W4=2 AASM_GDN_FP32=0`) and `v0.7` lossless stays the sole default.*

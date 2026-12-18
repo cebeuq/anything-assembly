@@ -1,0 +1,1810 @@
+{
+  "complete": true,
+  "phases_completed": [
+    "base_b1",
+    "al_eval",
+    "board",
+    "qa_eval",
+    "humaneval",
+    "gsm8k"
+  ],
+  "success": false,
+  "valid": null,
+  "void_reasons": [],
+  "failures": [],
+  "warnings": [
+    "no --require-power-limit: the power limit is recorded, not checked",
+    "no probe phase: nothing shows that the card is stock, or that nvidia-smi and CUDA number the GPUs alike",
+    "no measured DRAM bandwidth (run the probe phase): no speed-of-light figures",
+    "base_b1: clocks were cut by sw_thermal 2.6% of the samples",
+    "al_eval: clocks were cut by sw_thermal 92.4% of the samples",
+    "board: clocks were cut by sw_thermal 97.9% of the samples",
+    "qa_eval: clocks were cut by sw_thermal 98.5% of the samples",
+    "humaneval: clocks were cut by sw_thermal 76.3% of the samples",
+    "gsm8k: clocks were cut by sw_thermal 94.0% of the samples"
+  ],
+  "config": {
+    "quick": false,
+    "max_seq": 8712,
+    "phases": [
+      "base_b1",
+      "al_eval",
+      "board",
+      "qa_eval",
+      "humaneval",
+      "gsm8k"
+    ],
+    "modes": {
+      "base": {
+        "mode": 0,
+        "max_k": 1,
+        "enable_lookup": 0,
+        "mtp_vocab_nt": 16384
+      },
+      "mtp": {
+        "mode": 1,
+        "max_k": 8,
+        "enable_lookup": 1,
+        "mtp_vocab_nt": 16384
+      },
+      "dflash": {
+        "mode": 3,
+        "max_k": 7,
+        "enable_lookup": 1,
+        "mtp_vocab_nt": 16384
+      }
+    },
+    "suite_modes": [
+      "dflash"
+    ],
+    "required_power_limit_w": null,
+    "exact_power_limit": false,
+    "soak_ms": 350,
+    "arena_sha256": "2920bcdf350946ac4a2f69b8eb724b29203fb629e475cbdc1ad1a7ed38f90eb2",
+    "vram_free_mib_after_load": 1191
+  },
+  "hardware": {
+    "b1_weight_mb": 2238.8
+  },
+  "telemetry": {
+    "load": {
+      "seconds": 36.1,
+      "samples": 276,
+      "mean_power_instant_w": 115.5,
+      "max_power_instant_w": 352.5,
+      "mean_power_averaged_w": 110.9,
+      "max_power_averaged_w": 339.3,
+      "min_enforced_limit_w": 350.0,
+      "max_enforced_limit_w": 350.0,
+      "mean_sm_mhz": 1414.5,
+      "min_sm_mhz": 210.0,
+      "max_sm_mhz": 1950.0,
+      "min_mem_mhz": 405.0,
+      "max_mem_mhz": 9751.0,
+      "max_temp_c": 58.0,
+      "mean_util_pct": 10.2,
+      "pct_power_capped": 15.2,
+      "pct_hw_slowdown": 0.0,
+      "pct_sw_thermal": 0.0,
+      "pct_hw_thermal": 0.0,
+      "pct_power_brake": 0.0
+    },
+    "base_b1": {
+      "seconds": 13.3,
+      "samples": 115,
+      "mean_power_instant_w": 342.0,
+      "max_power_instant_w": 357.6,
+      "mean_power_averaged_w": 339.2,
+      "max_power_averaged_w": 345.8,
+      "min_enforced_limit_w": 350.0,
+      "max_enforced_limit_w": 350.0,
+      "mean_sm_mhz": 1870.4,
+      "min_sm_mhz": 1815.0,
+      "max_sm_mhz": 1905.0,
+      "min_mem_mhz": 9501.0,
+      "max_mem_mhz": 9501.0,
+      "max_temp_c": 76.0,
+      "mean_util_pct": 99.6,
+      "pct_power_capped": 97.4,
+      "pct_hw_slowdown": 0.0,
+      "pct_sw_thermal": 2.6,
+      "pct_hw_thermal": 0.0,
+      "pct_power_brake": 0.0
+    },
+    "al_eval": {
+      "seconds": 20.8,
+      "samples": 171,
+      "mean_power_instant_w": 308.1,
+      "max_power_instant_w": 357.6,
+      "mean_power_averaged_w": 308.3,
+      "max_power_averaged_w": 340.7,
+      "min_enforced_limit_w": 350.0,
+      "max_enforced_limit_w": 350.0,
+      "mean_sm_mhz": 1677.9,
+      "min_sm_mhz": 1530.0,
+      "max_sm_mhz": 1830.0,
+      "min_mem_mhz": 9501.0,
+      "max_mem_mhz": 9501.0,
+      "max_temp_c": 77.0,
+      "mean_util_pct": 95.1,
+      "pct_power_capped": 7.0,
+      "pct_hw_slowdown": 0.0,
+      "pct_sw_thermal": 92.4,
+      "pct_hw_thermal": 0.0,
+      "pct_power_brake": 0.0
+    },
+    "board": {
+      "seconds": 74.9,
+      "samples": 606,
+      "mean_power_instant_w": 299.5,
+      "max_power_instant_w": 357.7,
+      "mean_power_averaged_w": 298.2,
+      "max_power_averaged_w": 330.9,
+      "min_enforced_limit_w": 350.0,
+      "max_enforced_limit_w": 350.0,
+      "mean_sm_mhz": 1632.0,
+      "min_sm_mhz": 1425.0,
+      "max_sm_mhz": 1905.0,
+      "min_mem_mhz": 9501.0,
+      "max_mem_mhz": 9501.0,
+      "max_temp_c": 78.0,
+      "mean_util_pct": 98.7,
+      "pct_power_capped": 3.1,
+      "pct_hw_slowdown": 0.0,
+      "pct_sw_thermal": 97.9,
+      "pct_hw_thermal": 0.0,
+      "pct_power_brake": 0.0
+    },
+    "qa_eval": {
+      "seconds": 7.0,
+      "samples": 66,
+      "mean_power_instant_w": 295.1,
+      "max_power_instant_w": 307.2,
+      "mean_power_averaged_w": 297.0,
+      "max_power_averaged_w": 304.5,
+      "min_enforced_limit_w": 350.0,
+      "max_enforced_limit_w": 350.0,
+      "mean_sm_mhz": 1514.5,
+      "min_sm_mhz": 975.0,
+      "max_sm_mhz": 1620.0,
+      "min_mem_mhz": 9501.0,
+      "max_mem_mhz": 9501.0,
+      "max_temp_c": 77.0,
+      "mean_util_pct": 96.6,
+      "pct_power_capped": 0.0,
+      "pct_hw_slowdown": 0.0,
+      "pct_sw_thermal": 98.5,
+      "pct_hw_thermal": 0.0,
+      "pct_power_brake": 0.0
+    },
+    "humaneval": {
+      "seconds": 39.9,
+      "samples": 317,
+      "mean_power_instant_w": 272.7,
+      "max_power_instant_w": 363.1,
+      "mean_power_averaged_w": 274.0,
+      "max_power_averaged_w": 343.2,
+      "min_enforced_limit_w": 350.0,
+      "max_enforced_limit_w": 350.0,
+      "mean_sm_mhz": 1620.4,
+      "min_sm_mhz": 1365.0,
+      "max_sm_mhz": 1920.0,
+      "min_mem_mhz": 9501.0,
+      "max_mem_mhz": 9501.0,
+      "max_temp_c": 78.0,
+      "mean_util_pct": 79.8,
+      "pct_power_capped": 8.2,
+      "pct_hw_slowdown": 0.0,
+      "pct_sw_thermal": 76.3,
+      "pct_hw_thermal": 0.0,
+      "pct_power_brake": 0.0
+    },
+    "gsm8k": {
+      "seconds": 64.1,
+      "samples": 499,
+      "mean_power_instant_w": 299.2,
+      "max_power_instant_w": 358.9,
+      "mean_power_averaged_w": 296.1,
+      "max_power_averaged_w": 349.4,
+      "min_enforced_limit_w": 350.0,
+      "max_enforced_limit_w": 350.0,
+      "mean_sm_mhz": 1594.2,
+      "min_sm_mhz": 1485.0,
+      "max_sm_mhz": 1815.0,
+      "min_mem_mhz": 9501.0,
+      "max_mem_mhz": 9501.0,
+      "max_temp_c": 77.0,
+      "mean_util_pct": 99.0,
+      "pct_power_capped": 4.8,
+      "pct_hw_slowdown": 0.0,
+      "pct_sw_thermal": 94.0,
+      "pct_hw_thermal": 0.0,
+      "pct_power_brake": 0.0
+    },
+    "full_suite": {
+      "seconds": 258.4,
+      "samples": 2056,
+      "mean_power_instant_w": 273.4,
+      "max_power_instant_w": 363.1,
+      "mean_power_averaged_w": 271.8,
+      "max_power_averaged_w": 349.4,
+      "min_enforced_limit_w": 350.0,
+      "max_enforced_limit_w": 350.0,
+      "mean_sm_mhz": 1605.5,
+      "min_sm_mhz": 210.0,
+      "max_sm_mhz": 1950.0,
+      "min_mem_mhz": 405.0,
+      "max_mem_mhz": 9751.0,
+      "max_temp_c": 78.0,
+      "mean_util_pct": 83.5,
+      "pct_power_capped": 11.5,
+      "pct_hw_slowdown": 0.0,
+      "pct_sw_thermal": 74.6,
+      "pct_hw_thermal": 0.0,
+      "pct_power_brake": 0.0
+    }
+  },
+  "total_wall_s": 265.9,
+  "base_b1": {
+    "prompts": {
+      "prose": {
+        "best_tps": 238.3,
+        "median_tps": 238.0,
+        "best_run": 0,
+        "best": {
+          "decode_tps": 238.3,
+          "wall_decode_tps": 238.2,
+          "whole_tps": 235.3,
+          "al": 1.0,
+          "al_hq": 1.0,
+          "ms_per_step": 4.196,
+          "tokens": 256,
+          "verify_steps": 255,
+          "lookup_steps": 0,
+          "lookup_accepted": 0
+        },
+        "all_runs": {
+          "decode_tps": 234.5,
+          "wall_decode_tps": 234.5,
+          "whole_tps": 231.7,
+          "al": 1.0,
+          "al_hq": 1.0,
+          "ms_per_step": 4.264,
+          "tokens": 768,
+          "verify_steps": 765,
+          "lookup_steps": 0,
+          "lookup_accepted": 0
+        },
+        "run_tps": [
+          238.3,
+          238.0,
+          227.6
+        ],
+        "prefill_ms": 17.31,
+        "finish": "length",
+        "distinct_answers": 1,
+        "sample": "# Transformer Attention: The Mechanism Behind Modern Language Models\n\n## The Problem Attention Solves\n\nBefore the transformer architecture arrived in 2017, sequence-to-sequence models relied on recurrent neural networks (RNNs) to process"
+      },
+      "code": {
+        "best_tps": 237.0,
+        "median_tps": 234.6,
+        "best_run": 0,
+        "best": {
+          "decode_tps": 237.0,
+          "wall_decode_tps": 236.9,
+          "whole_tps": 234.0,
+          "al": 1.0,
+          "al_hq": 1.0,
+          "ms_per_step": 4.219,
+          "tokens": 256,
+          "verify_steps": 255,
+          "lookup_steps": 0,
+          "lookup_accepted": 0
+        },
+        "all_runs": {
+          "decode_tps": 234.7,
+          "wall_decode_tps": 234.6,
+          "whole_tps": 231.7,
+          "al": 1.0,
+          "al_hq": 1.0,
+          "ms_per_step": 4.261,
+          "tokens": 768,
+          "verify_steps": 765,
+          "lookup_steps": 0,
+          "lookup_accepted": 0
+        },
+        "run_tps": [
+          237.0,
+          234.6,
+          232.4
+        ],
+        "prefill_ms": 17.69,
+        "finish": "length",
+        "distinct_answers": 1,
+        "sample": "# Quicksort Implementation in Python\n\n```python\ndef quicksort(arr, low, high):\n    \"\"\"\n    Main quicksort function that recursively sorts the array in-place.\n    \n    Parameters:\n        arr  : the"
+      },
+      "json": {
+        "best_tps": 236.0,
+        "median_tps": 232.9,
+        "best_run": 0,
+        "best": {
+          "decode_tps": 236.0,
+          "wall_decode_tps": 235.9,
+          "whole_tps": 229.3,
+          "al": 1.0,
+          "al_hq": 1.0,
+          "ms_per_step": 4.237,
+          "tokens": 256,
+          "verify_steps": 255,
+          "lookup_steps": 0,
+          "lookup_accepted": 0
+        },
+        "all_runs": {
+          "decode_tps": 233.8,
+          "wall_decode_tps": 233.7,
+          "whole_tps": 225.6,
+          "al": 1.0,
+          "al_hq": 1.0,
+          "ms_per_step": 4.277,
+          "tokens": 768,
+          "verify_steps": 765,
+          "lookup_steps": 0,
+          "lookup_accepted": 0
+        },
+        "run_tps": [
+          236.0,
+          232.6,
+          232.9
+        ],
+        "prefill_ms": 35.5,
+        "finish": "length",
+        "distinct_answers": 1,
+        "sample": "```json\n[\n  {\n    \"host\": \"web-prod-01\",\n    \"region\": \"us-east-1\",\n    \"cpu_pct\": 72.4,\n    \"mem_gb"
+      }
+    },
+    "ms_per_token": 4.253,
+    "decode_tps": 235.1,
+    "dram_sol_pct": null
+  },
+  "al_eval": {
+    "mtp": {
+      "prose": {
+        "decode_tps": 258.6,
+        "wall_decode_tps": 258.6,
+        "whole_tps": 256.1,
+        "al": 1.63,
+        "al_hq": 1.62,
+        "ms_per_step": 6.288,
+        "tokens": 1200,
+        "verify_steps": 736,
+        "lookup_steps": 0,
+        "lookup_accepted": 0
+      },
+      "math": {
+        "decode_tps": 510.8,
+        "wall_decode_tps": 510.3,
+        "whole_tps": 466.7,
+        "al": 4.78,
+        "al_hq": 4.68,
+        "ms_per_step": 9.351,
+        "tokens": 538,
+        "verify_steps": 112,
+        "lookup_steps": 1,
+        "lookup_accepted": 1
+      },
+      "code": {
+        "decode_tps": 474.3,
+        "wall_decode_tps": 474.1,
+        "whole_tps": 463.7,
+        "al": 4.56,
+        "al_hq": 4.52,
+        "ms_per_step": 9.614,
+        "tokens": 800,
+        "verify_steps": 175,
+        "lookup_steps": 12,
+        "lookup_accepted": 47
+      }
+    },
+    "dflash": {
+      "prose": {
+        "decode_tps": 221.5,
+        "wall_decode_tps": 221.4,
+        "whole_tps": 219.6,
+        "al": 2.01,
+        "al_hq": 2.0,
+        "ms_per_step": 9.068,
+        "tokens": 1200,
+        "verify_steps": 596,
+        "lookup_steps": 0,
+        "lookup_accepted": 0
+      },
+      "math": {
+        "decode_tps": 646.4,
+        "wall_decode_tps": 645.6,
+        "whole_tps": 584.7,
+        "al": 5.71,
+        "al_hq": 5.56,
+        "ms_per_step": 8.828,
+        "tokens": 528,
+        "verify_steps": 92,
+        "lookup_steps": 1,
+        "lookup_accepted": 1
+      },
+      "code": {
+        "decode_tps": 555.9,
+        "wall_decode_tps": 555.6,
+        "whole_tps": 541.1,
+        "al": 5.02,
+        "al_hq": 4.97,
+        "ms_per_step": 9.028,
+        "tokens": 800,
+        "verify_steps": 159,
+        "lookup_steps": 9,
+        "lookup_accepted": 59
+      }
+    }
+  },
+  "board": {
+    "non_thinking": {
+      "base": {
+        "prose": {
+          "best_tps": 231.0,
+          "median_tps": 224.4,
+          "best_run": 0,
+          "best": {
+            "decode_tps": 231.0,
+            "wall_decode_tps": 231.0,
+            "whole_tps": 228.1,
+            "al": 1.0,
+            "al_hq": 1.0,
+            "ms_per_step": 4.328,
+            "tokens": 256,
+            "verify_steps": 255,
+            "lookup_steps": 0,
+            "lookup_accepted": 0
+          },
+          "all_runs": {
+            "decode_tps": 226.6,
+            "wall_decode_tps": 226.5,
+            "whole_tps": 223.8,
+            "al": 1.0,
+            "al_hq": 1.0,
+            "ms_per_step": 4.414,
+            "tokens": 768,
+            "verify_steps": 765,
+            "lookup_steps": 0,
+            "lookup_accepted": 0
+          },
+          "run_tps": [
+            231.0,
+            224.4,
+            224.4
+          ],
+          "prefill_ms": 18.07,
+          "finish": "length",
+          "distinct_answers": 1,
+          "sample": "# Transformer Attention: The Mechanism Behind Modern Language Models\n\n## The Problem Attention Solves\n\nBefore the transformer architecture arrived in 2017, sequence-to-sequence models relied on recurrent neural networks (RNNs) to process"
+        },
+        "code": {
+          "best_tps": 230.9,
+          "median_tps": 230.8,
+          "best_run": 0,
+          "best": {
+            "decode_tps": 230.9,
+            "wall_decode_tps": 230.8,
+            "whole_tps": 227.9,
+            "al": 1.0,
+            "al_hq": 1.0,
+            "ms_per_step": 4.332,
+            "tokens": 256,
+            "verify_steps": 255,
+            "lookup_steps": 0,
+            "lookup_accepted": 0
+          },
+          "all_runs": {
+            "decode_tps": 229.9,
+            "wall_decode_tps": 229.8,
+            "whole_tps": 226.9,
+            "al": 1.0,
+            "al_hq": 1.0,
+            "ms_per_step": 4.35,
+            "tokens": 768,
+            "verify_steps": 765,
+            "lookup_steps": 0,
+            "lookup_accepted": 0
+          },
+          "run_tps": [
+            230.9,
+            230.8,
+            227.9
+          ],
+          "prefill_ms": 18.44,
+          "finish": "length",
+          "distinct_answers": 1,
+          "sample": "# Quicksort Implementation in Python\n\n```python\ndef quicksort(arr, low, high):\n    \"\"\"\n    Main quicksort function that recursively sorts the array in-place.\n    \n    Parameters:\n        arr  : the"
+        },
+        "json": {
+          "best_tps": 228.6,
+          "median_tps": 225.4,
+          "best_run": 1,
+          "best": {
+            "decode_tps": 228.6,
+            "wall_decode_tps": 228.5,
+            "whole_tps": 221.9,
+            "al": 1.0,
+            "al_hq": 1.0,
+            "ms_per_step": 4.374,
+            "tokens": 256,
+            "verify_steps": 255,
+            "lookup_steps": 0,
+            "lookup_accepted": 0
+          },
+          "all_runs": {
+            "decode_tps": 226.4,
+            "wall_decode_tps": 226.4,
+            "whole_tps": 219.9,
+            "al": 1.0,
+            "al_hq": 1.0,
+            "ms_per_step": 4.416,
+            "tokens": 768,
+            "verify_steps": 765,
+            "lookup_steps": 0,
+            "lookup_accepted": 0
+          },
+          "run_tps": [
+            225.3,
+            228.6,
+            225.4
+          ],
+          "prefill_ms": 37.62,
+          "finish": "length",
+          "distinct_answers": 1,
+          "sample": "```json\n[\n  {\n    \"host\": \"web-prod-01\",\n    \"region\": \"us-east-1\",\n    \"cpu_pct\": 72.4,\n    \"mem_gb"
+        },
+        "edit": {
+          "best_tps": 222.1,
+          "median_tps": 219.6,
+          "best_run": 0,
+          "best": {
+            "decode_tps": 222.1,
+            "wall_decode_tps": 222.0,
+            "whole_tps": 210.6,
+            "al": 1.0,
+            "al_hq": 1.0,
+            "ms_per_step": 4.502,
+            "tokens": 212,
+            "verify_steps": 211,
+            "lookup_steps": 0,
+            "lookup_accepted": 0
+          },
+          "all_runs": {
+            "decode_tps": 220.2,
+            "wall_decode_tps": 220.1,
+            "whole_tps": 208.8,
+            "al": 1.0,
+            "al_hq": 1.0,
+            "ms_per_step": 4.541,
+            "tokens": 636,
+            "verify_steps": 633,
+            "lookup_steps": 0,
+            "lookup_accepted": 0
+          },
+          "run_tps": [
+            222.1,
+            218.9,
+            219.6
+          ],
+          "prefill_ms": 56.72,
+          "finish": "eos",
+          "distinct_answers": 1,
+          "sample": "```python\nclass MonitorSoak:\n    def __init__(self, timeout_s: float = 30.0):\n        self.timeout_s = timeout_s\n        self.failed_requests = 0\n        self.successes"
+        }
+      },
+      "mtp": {
+        "prose": {
+          "best_tps": 320.1,
+          "median_tps": 318.6,
+          "best_run": 1,
+          "best": {
+            "decode_tps": 320.1,
+            "wall_decode_tps": 319.9,
+            "whole_tps": 313.7,
+            "al": 2.22,
+            "al_hq": 2.21,
+            "ms_per_step": 6.927,
+            "tokens": 256,
+            "verify_steps": 115,
+            "lookup_steps": 1,
+            "lookup_accepted": 1
+          },
+          "all_runs": {
+            "decode_tps": 315.7,
+            "wall_decode_tps": 315.6,
+            "whole_tps": 309.5,
+            "al": 2.22,
+            "al_hq": 2.21,
+            "ms_per_step": 7.024,
+            "tokens": 768,
+            "verify_steps": 345,
+            "lookup_steps": 3,
+            "lookup_accepted": 3
+          },
+          "run_tps": [
+            318.6,
+            320.1,
+            308.7
+          ],
+          "prefill_ms": 19.07,
+          "finish": "length",
+          "distinct_answers": 1,
+          "sample": "# Transformer Attention: The Mechanism That Revolutionized Sequence Modeling\n\n## The Problem Attention Solves\n\nBefore the transformer architecture emerged in 2017, processing sequential data like text relied heavily on recurrent neural networks (RNNs)"
+        },
+        "code": {
+          "best_tps": 441.7,
+          "median_tps": 436.8,
+          "best_run": 0,
+          "best": {
+            "decode_tps": 441.7,
+            "wall_decode_tps": 441.4,
+            "whole_tps": 428.8,
+            "al": 3.98,
+            "al_hq": 3.94,
+            "ms_per_step": 9.021,
+            "tokens": 256,
+            "verify_steps": 64,
+            "lookup_steps": 0,
+            "lookup_accepted": 0
+          },
+          "all_runs": {
+            "decode_tps": 432.9,
+            "wall_decode_tps": 432.6,
+            "whole_tps": 420.4,
+            "al": 3.98,
+            "al_hq": 3.94,
+            "ms_per_step": 9.205,
+            "tokens": 768,
+            "verify_steps": 192,
+            "lookup_steps": 0,
+            "lookup_accepted": 0
+          },
+          "run_tps": [
+            441.7,
+            436.8,
+            420.7
+          ],
+          "prefill_ms": 19.49,
+          "finish": "length",
+          "distinct_answers": 1,
+          "sample": "# Quicksort Implementation in Python\n\n```python\ndef quicksort(arr):\n    \"\"\"\n    Main function to initiate the quicksort algorithm.\n    Returns a new sorted list without modifying the original.\n    \"\"\"\n    #"
+        },
+        "json": {
+          "best_tps": 476.1,
+          "median_tps": 463.3,
+          "best_run": 1,
+          "best": {
+            "decode_tps": 476.1,
+            "wall_decode_tps": 475.8,
+            "whole_tps": 444.6,
+            "al": 5.54,
+            "al_hq": 5.45,
+            "ms_per_step": 11.643,
+            "tokens": 256,
+            "verify_steps": 46,
+            "lookup_steps": 12,
+            "lookup_accepted": 48
+          },
+          "all_runs": {
+            "decode_tps": 464.8,
+            "wall_decode_tps": 464.5,
+            "whole_tps": 434.9,
+            "al": 5.54,
+            "al_hq": 5.45,
+            "ms_per_step": 11.926,
+            "tokens": 768,
+            "verify_steps": 138,
+            "lookup_steps": 36,
+            "lookup_accepted": 144
+          },
+          "run_tps": [
+            455.6,
+            476.1,
+            463.3
+          ],
+          "prefill_ms": 39.81,
+          "finish": "length",
+          "distinct_answers": 1,
+          "sample": "```json\n[\n  {\"host\": \"web-prod-us-east-1a\", \"region\": \"us-east-1\", \"cpu_pct\": 72.4, \"mem_gb\": 28.6,"
+        },
+        "edit": {
+          "best_tps": 704.1,
+          "median_tps": 704.1,
+          "best_run": 2,
+          "best": {
+            "decode_tps": 704.1,
+            "wall_decode_tps": 701.6,
+            "whole_tps": 586.4,
+            "al": 14.07,
+            "al_hq": 13.25,
+            "ms_per_step": 19.977,
+            "tokens": 212,
+            "verify_steps": 15,
+            "lookup_steps": 10,
+            "lookup_accepted": 160
+          },
+          "all_runs": {
+            "decode_tps": 690.9,
+            "wall_decode_tps": 688.5,
+            "whole_tps": 577.1,
+            "al": 14.07,
+            "al_hq": 13.25,
+            "ms_per_step": 20.36,
+            "tokens": 636,
+            "verify_steps": 45,
+            "lookup_steps": 30,
+            "lookup_accepted": 480
+          },
+          "run_tps": [
+            704.1,
+            665.9,
+            704.1
+          ],
+          "prefill_ms": 60.93,
+          "finish": "eos",
+          "distinct_answers": 1,
+          "sample": "```python\nclass MonitorSoak:\n    def __init__(self, timeout_s: float = 30.0):\n        self.timeout_s = timeout_s\n        self.failed_requests = 0\n        self.successes"
+        }
+      },
+      "dflash": {
+        "prose": {
+          "best_tps": 321.0,
+          "median_tps": 319.4,
+          "best_run": 2,
+          "best": {
+            "decode_tps": 321.0,
+            "wall_decode_tps": 320.8,
+            "whole_tps": 314.6,
+            "al": 2.48,
+            "al_hq": 2.46,
+            "ms_per_step": 7.712,
+            "tokens": 256,
+            "verify_steps": 103,
+            "lookup_steps": 0,
+            "lookup_accepted": 0
+          },
+          "all_runs": {
+            "decode_tps": 318.7,
+            "wall_decode_tps": 318.5,
+            "whole_tps": 312.4,
+            "al": 2.48,
+            "al_hq": 2.46,
+            "ms_per_step": 7.768,
+            "tokens": 768,
+            "verify_steps": 309,
+            "lookup_steps": 0,
+            "lookup_accepted": 0
+          },
+          "run_tps": [
+            319.4,
+            315.8,
+            321.0
+          ],
+          "prefill_ms": 19.08,
+          "finish": "length",
+          "distinct_answers": 1,
+          "sample": "# Transformer Attention: The Mechanism That Revolutionized Natural Language Processing\n\n## The Problem Attention Solves\n\nBefore the transformer architecture emerged in 2017, processing sequential data like text relied heavily on recurrent neural networks (RNNs"
+        },
+        "code": {
+          "best_tps": 553.6,
+          "median_tps": 548.1,
+          "best_run": 0,
+          "best": {
+            "decode_tps": 553.6,
+            "wall_decode_tps": 553.0,
+            "whole_tps": 532.6,
+            "al": 4.9,
+            "al_hq": 4.83,
+            "ms_per_step": 8.859,
+            "tokens": 256,
+            "verify_steps": 52,
+            "lookup_steps": 0,
+            "lookup_accepted": 0
+          },
+          "all_runs": {
+            "decode_tps": 549.2,
+            "wall_decode_tps": 548.7,
+            "whole_tps": 528.4,
+            "al": 4.9,
+            "al_hq": 4.83,
+            "ms_per_step": 8.929,
+            "tokens": 768,
+            "verify_steps": 156,
+            "lookup_steps": 0,
+            "lookup_accepted": 0
+          },
+          "run_tps": [
+            553.6,
+            546.0,
+            548.1
+          ],
+          "prefill_ms": 19.84,
+          "finish": "length",
+          "distinct_answers": 1,
+          "sample": "# Quicksort Implementation in Python\n\n```python\ndef quicksort(arr):\n    \"\"\"\n    Main function to initiate the quicksort algorithm.\n    Returns a new sorted list without modifying the original.\n    \"\"\"\n    #"
+        },
+        "json": {
+          "best_tps": 540.3,
+          "median_tps": 540.0,
+          "best_run": 0,
+          "best": {
+            "decode_tps": 540.3,
+            "wall_decode_tps": 539.9,
+            "whole_tps": 499.8,
+            "al": 5.43,
+            "al_hq": 5.33,
+            "ms_per_step": 10.041,
+            "tokens": 256,
+            "verify_steps": 47,
+            "lookup_steps": 7,
+            "lookup_accepted": 39
+          },
+          "all_runs": {
+            "decode_tps": 539.9,
+            "wall_decode_tps": 539.5,
+            "whole_tps": 499.3,
+            "al": 5.43,
+            "al_hq": 5.33,
+            "ms_per_step": 10.049,
+            "tokens": 768,
+            "verify_steps": 141,
+            "lookup_steps": 21,
+            "lookup_accepted": 117
+          },
+          "run_tps": [
+            540.3,
+            540.0,
+            539.4
+          ],
+          "prefill_ms": 40.07,
+          "finish": "length",
+          "distinct_answers": 1,
+          "sample": "```json\n[\n  {\"host\": \"web-prod-us-east-1a\", \"region\": \"us-east-1\", \"cpu_pct\": 72.4, \"mem_gb\": 14.2,"
+        },
+        "edit": {
+          "best_tps": 705.8,
+          "median_tps": 703.9,
+          "best_run": 2,
+          "best": {
+            "decode_tps": 705.8,
+            "wall_decode_tps": 703.9,
+            "whole_tps": 588.7,
+            "al": 15.07,
+            "al_hq": 14.13,
+            "ms_per_step": 21.355,
+            "tokens": 212,
+            "verify_steps": 14,
+            "lookup_steps": 11,
+            "lookup_accepted": 160
+          },
+          "all_runs": {
+            "decode_tps": 704.4,
+            "wall_decode_tps": 702.6,
+            "whole_tps": 589.1,
+            "al": 15.07,
+            "al_hq": 14.13,
+            "ms_per_step": 21.396,
+            "tokens": 636,
+            "verify_steps": 42,
+            "lookup_steps": 33,
+            "lookup_accepted": 480
+          },
+          "run_tps": [
+            703.9,
+            703.6,
+            705.8
+          ],
+          "prefill_ms": 60.34,
+          "finish": "eos",
+          "distinct_answers": 1,
+          "sample": "```python\nclass MonitorSoak:\n    def __init__(self, timeout_s: float = 30.0):\n        self.timeout_s = timeout_s\n        self.failed_requests = 0\n        self.successes"
+        }
+      }
+    },
+    "thinking": {
+      "base": {
+        "prose": {
+          "best_tps": 229.1,
+          "median_tps": 227.8,
+          "best_run": 1,
+          "best": {
+            "decode_tps": 229.1,
+            "wall_decode_tps": 229.1,
+            "whole_tps": 226.3,
+            "al": 1.0,
+            "al_hq": 1.0,
+            "ms_per_step": 4.364,
+            "tokens": 256,
+            "verify_steps": 255,
+            "lookup_steps": 0,
+            "lookup_accepted": 0
+          },
+          "all_runs": {
+            "decode_tps": 227.9,
+            "wall_decode_tps": 227.8,
+            "whole_tps": 225.0,
+            "al": 1.0,
+            "al_hq": 1.0,
+            "ms_per_step": 4.388,
+            "tokens": 768,
+            "verify_steps": 765,
+            "lookup_steps": 0,
+            "lookup_accepted": 0
+          },
+          "run_tps": [
+            227.8,
+            229.1,
+            226.6
+          ],
+          "prefill_ms": 18.19,
+          "finish": "length",
+          "distinct_answers": 1,
+          "sample": "The user wants a detailed 800-word essay explaining transformer attention. Let me write a well-structured, technically accurate essay covering: the problem attention solves, the core mechanism (queries, keys, values), scaled dot-product attention,"
+        },
+        "code": {
+          "best_tps": 229.0,
+          "median_tps": 228.1,
+          "best_run": 0,
+          "best": {
+            "decode_tps": 229.0,
+            "wall_decode_tps": 228.9,
+            "whole_tps": 226.1,
+            "al": 1.0,
+            "al_hq": 1.0,
+            "ms_per_step": 4.367,
+            "tokens": 256,
+            "verify_steps": 255,
+            "lookup_steps": 0,
+            "lookup_accepted": 0
+          },
+          "all_runs": {
+            "decode_tps": 226.7,
+            "wall_decode_tps": 226.6,
+            "whole_tps": 223.8,
+            "al": 1.0,
+            "al_hq": 1.0,
+            "ms_per_step": 4.412,
+            "tokens": 768,
+            "verify_steps": 765,
+            "lookup_steps": 0,
+            "lookup_accepted": 0
+          },
+          "run_tps": [
+            229.0,
+            228.1,
+            223.1
+          ],
+          "prefill_ms": 18.39,
+          "finish": "length",
+          "distinct_answers": 1,
+          "sample": "The user wants a Python implementation of quicksort with comments explaining each step. Let me write a clean, well-commented implementation. I should probably provide both a simple/educational version (Lomuto partition scheme) and maybe mention the"
+        },
+        "json": {
+          "best_tps": 228.1,
+          "median_tps": 227.4,
+          "best_run": 1,
+          "best": {
+            "decode_tps": 228.1,
+            "wall_decode_tps": 228.0,
+            "whole_tps": 221.4,
+            "al": 1.0,
+            "al_hq": 1.0,
+            "ms_per_step": 4.384,
+            "tokens": 256,
+            "verify_steps": 255,
+            "lookup_steps": 0,
+            "lookup_accepted": 0
+          },
+          "all_runs": {
+            "decode_tps": 226.9,
+            "wall_decode_tps": 226.8,
+            "whole_tps": 220.2,
+            "al": 1.0,
+            "al_hq": 1.0,
+            "ms_per_step": 4.408,
+            "tokens": 768,
+            "verify_steps": 765,
+            "lookup_steps": 0,
+            "lookup_accepted": 0
+          },
+          "run_tps": [
+            225.1,
+            228.1,
+            227.4
+          ],
+          "prefill_ms": 37.94,
+          "finish": "length",
+          "distinct_answers": 1,
+          "sample": "The user wants a JSON array of 20 records with those keys. Output only JSON. Let me make realistic synthetic data.\n\nKeys: host, region, cpu_pct, mem_gb, p99_ms, status, alerts."
+        },
+        "edit": {
+          "best_tps": 220.3,
+          "median_tps": 219.6,
+          "best_run": 2,
+          "best": {
+            "decode_tps": 220.3,
+            "wall_decode_tps": 220.2,
+            "whole_tps": 210.6,
+            "al": 1.0,
+            "al_hq": 1.0,
+            "ms_per_step": 4.54,
+            "tokens": 256,
+            "verify_steps": 255,
+            "lookup_steps": 0,
+            "lookup_accepted": 0
+          },
+          "all_runs": {
+            "decode_tps": 219.2,
+            "wall_decode_tps": 219.1,
+            "whole_tps": 209.7,
+            "al": 1.0,
+            "al_hq": 1.0,
+            "ms_per_step": 4.562,
+            "tokens": 768,
+            "verify_steps": 765,
+            "lookup_steps": 0,
+            "lookup_accepted": 0
+          },
+          "run_tps": [
+            219.6,
+            217.8,
+            220.3
+          ],
+          "prefill_ms": 57.23,
+          "finish": "length",
+          "distinct_answers": 1,
+          "sample": "The user wants to rename the attribute `failures` to `failed_requests` everywhere it's used, including dict keys. So the dict key \"failures\" becomes \"failed_requests\". Change nothing else.\n\nNote: `self.lat"
+        }
+      },
+      "mtp": {
+        "prose": {
+          "best_tps": 319.0,
+          "median_tps": 316.2,
+          "best_run": 2,
+          "best": {
+            "decode_tps": 319.0,
+            "wall_decode_tps": 318.8,
+            "whole_tps": 312.8,
+            "al": 2.36,
+            "al_hq": 2.35,
+            "ms_per_step": 7.403,
+            "tokens": 256,
+            "verify_steps": 108,
+            "lookup_steps": 1,
+            "lookup_accepted": 4
+          },
+          "all_runs": {
+            "decode_tps": 316.7,
+            "wall_decode_tps": 316.5,
+            "whole_tps": 310.6,
+            "al": 2.36,
+            "al_hq": 2.35,
+            "ms_per_step": 7.455,
+            "tokens": 768,
+            "verify_steps": 324,
+            "lookup_steps": 3,
+            "lookup_accepted": 12
+          },
+          "run_tps": [
+            315.0,
+            316.2,
+            319.0
+          ],
+          "prefill_ms": 18.63,
+          "finish": "length",
+          "distinct_answers": 1,
+          "sample": "The user wants a detailed 800-word essay explaining transformer attention. Let me write a well-structured, technically accurate essay covering: the motivation (why attention over recurrence), the core mechanism (queries, keys, values), scaled dot"
+        },
+        "code": {
+          "best_tps": 403.5,
+          "median_tps": 400.3,
+          "best_run": 2,
+          "best": {
+            "decode_tps": 403.5,
+            "wall_decode_tps": 403.3,
+            "whole_tps": 392.8,
+            "al": 3.7,
+            "al_hq": 3.66,
+            "ms_per_step": 9.158,
+            "tokens": 256,
+            "verify_steps": 69,
+            "lookup_steps": 0,
+            "lookup_accepted": 0
+          },
+          "all_runs": {
+            "decode_tps": 390.4,
+            "wall_decode_tps": 390.2,
+            "whole_tps": 380.3,
+            "al": 3.7,
+            "al_hq": 3.66,
+            "ms_per_step": 9.466,
+            "tokens": 768,
+            "verify_steps": 207,
+            "lookup_steps": 0,
+            "lookup_accepted": 0
+          },
+          "run_tps": [
+            400.3,
+            369.2,
+            403.5
+          ],
+          "prefill_ms": 19.6,
+          "finish": "length",
+          "distinct_answers": 1,
+          "sample": "The user wants a Python implementation of quicksort with comments explaining each step. Let me write a clean, well-commented implementation. I should probably provide the classic in-place Lomuto or Hoare partition scheme, explain the steps, and"
+        },
+        "json": {
+          "best_tps": 414.1,
+          "median_tps": 410.0,
+          "best_run": 1,
+          "best": {
+            "decode_tps": 414.1,
+            "wall_decode_tps": 413.9,
+            "whole_tps": 389.4,
+            "al": 3.86,
+            "al_hq": 3.82,
+            "ms_per_step": 9.329,
+            "tokens": 256,
+            "verify_steps": 66,
+            "lookup_steps": 0,
+            "lookup_accepted": 0
+          },
+          "all_runs": {
+            "decode_tps": 409.5,
+            "wall_decode_tps": 409.3,
+            "whole_tps": 386.1,
+            "al": 3.86,
+            "al_hq": 3.82,
+            "ms_per_step": 9.434,
+            "tokens": 768,
+            "verify_steps": 198,
+            "lookup_steps": 0,
+            "lookup_accepted": 0
+          },
+          "run_tps": [
+            410.0,
+            414.1,
+            404.5
+          ],
+          "prefill_ms": 39.57,
+          "finish": "length",
+          "distinct_answers": 1,
+          "sample": "The user wants a valid JSON array of 20 records with those keys. Output only JSON. Let me generate realistic synthetic data.\n\nKeys: host, region, cpu_pct, mem_gb, p99_ms, status, alerts"
+        },
+        "edit": {
+          "best_tps": 587.5,
+          "median_tps": 567.1,
+          "best_run": 0,
+          "best": {
+            "decode_tps": 587.5,
+            "wall_decode_tps": 587.0,
+            "whole_tps": 521.6,
+            "al": 5.67,
+            "al_hq": 5.57,
+            "ms_per_step": 9.645,
+            "tokens": 256,
+            "verify_steps": 45,
+            "lookup_steps": 10,
+            "lookup_accepted": 134
+          },
+          "all_runs": {
+            "decode_tps": 566.8,
+            "wall_decode_tps": 566.3,
+            "whole_tps": 504.2,
+            "al": 5.67,
+            "al_hq": 5.57,
+            "ms_per_step": 9.998,
+            "tokens": 768,
+            "verify_steps": 135,
+            "lookup_steps": 30,
+            "lookup_accepted": 402
+          },
+          "run_tps": [
+            587.5,
+            567.1,
+            547.2
+          ],
+          "prefill_ms": 57.98,
+          "finish": "length",
+          "distinct_answers": 1,
+          "sample": "The user wants to rename the attribute `failures` to `failed_requests` everywhere it's used, including dict keys. So the dict key \"failures\" becomes \"failed_requests\". Change nothing else.\n\nNote: `self.lat"
+        }
+      },
+      "dflash": {
+        "prose": {
+          "best_tps": 382.4,
+          "median_tps": 381.8,
+          "best_run": 1,
+          "best": {
+            "decode_tps": 382.4,
+            "wall_decode_tps": 382.2,
+            "whole_tps": 367.6,
+            "al": 3.15,
+            "al_hq": 3.12,
+            "ms_per_step": 8.232,
+            "tokens": 256,
+            "verify_steps": 81,
+            "lookup_steps": 0,
+            "lookup_accepted": 0
+          },
+          "all_runs": {
+            "decode_tps": 380.4,
+            "wall_decode_tps": 380.2,
+            "whole_tps": 369.3,
+            "al": 3.15,
+            "al_hq": 3.12,
+            "ms_per_step": 8.276,
+            "tokens": 768,
+            "verify_steps": 243,
+            "lookup_steps": 0,
+            "lookup_accepted": 0
+          },
+          "run_tps": [
+            377.0,
+            382.4,
+            381.8
+          ],
+          "prefill_ms": 19.2,
+          "finish": "length",
+          "distinct_answers": 1,
+          "sample": "The user wants a detailed 800-word essay explaining transformer attention. Let me write a well-structured, technically accurate essay covering: the motivation (why attention over recurrence), the core mechanism (queries, keys, values), scaled dot"
+        },
+        "code": {
+          "best_tps": 599.3,
+          "median_tps": 596.0,
+          "best_run": 0,
+          "best": {
+            "decode_tps": 599.3,
+            "wall_decode_tps": 598.7,
+            "whole_tps": 574.6,
+            "al": 5.2,
+            "al_hq": 5.12,
+            "ms_per_step": 8.683,
+            "tokens": 256,
+            "verify_steps": 49,
+            "lookup_steps": 0,
+            "lookup_accepted": 0
+          },
+          "all_runs": {
+            "decode_tps": 595.6,
+            "wall_decode_tps": 595.0,
+            "whole_tps": 571.1,
+            "al": 5.2,
+            "al_hq": 5.12,
+            "ms_per_step": 8.737,
+            "tokens": 768,
+            "verify_steps": 147,
+            "lookup_steps": 0,
+            "lookup_accepted": 0
+          },
+          "run_tps": [
+            599.3,
+            596.0,
+            591.5
+          ],
+          "prefill_ms": 19.66,
+          "finish": "length",
+          "distinct_answers": 1,
+          "sample": "The user wants a Python implementation of quicksort with comments explaining each step. Let me write a clean, well-commented implementation. I should probably provide the classic in-place Lomuto or Hoare partition version, plus maybe a simpler functional"
+        },
+        "json": {
+          "best_tps": 453.7,
+          "median_tps": 445.9,
+          "best_run": 2,
+          "best": {
+            "decode_tps": 453.7,
+            "wall_decode_tps": 453.4,
+            "whole_tps": 422.1,
+            "al": 3.81,
+            "al_hq": 3.76,
+            "ms_per_step": 8.388,
+            "tokens": 256,
+            "verify_steps": 67,
+            "lookup_steps": 0,
+            "lookup_accepted": 0
+          },
+          "all_runs": {
+            "decode_tps": 445.7,
+            "wall_decode_tps": 445.4,
+            "whole_tps": 417.1,
+            "al": 3.81,
+            "al_hq": 3.76,
+            "ms_per_step": 8.54,
+            "tokens": 768,
+            "verify_steps": 201,
+            "lookup_steps": 0,
+            "lookup_accepted": 0
+          },
+          "run_tps": [
+            437.7,
+            445.9,
+            453.7
+          ],
+          "prefill_ms": 40.74,
+          "finish": "length",
+          "distinct_answers": 1,
+          "sample": "The user wants a valid JSON array of 20 records with those keys. Output only JSON. Let me generate realistic synthetic data.\n\nKeys: host, region, cpu_pct, mem_gb, p99_ms, status, alerts"
+        },
+        "edit": {
+          "best_tps": 720.5,
+          "median_tps": 720.3,
+          "best_run": 1,
+          "best": {
+            "decode_tps": 720.5,
+            "wall_decode_tps": 719.7,
+            "whole_tps": 618.8,
+            "al": 10.2,
+            "al_hq": 9.85,
+            "ms_per_step": 14.157,
+            "tokens": 256,
+            "verify_steps": 25,
+            "lookup_steps": 12,
+            "lookup_accepted": 164
+          },
+          "all_runs": {
+            "decode_tps": 720.3,
+            "wall_decode_tps": 719.5,
+            "whole_tps": 618.6,
+            "al": 10.2,
+            "al_hq": 9.85,
+            "ms_per_step": 14.161,
+            "tokens": 768,
+            "verify_steps": 75,
+            "lookup_steps": 36,
+            "lookup_accepted": 492
+          },
+          "run_tps": [
+            720.3,
+            720.5,
+            720.1
+          ],
+          "prefill_ms": 59.35,
+          "finish": "length",
+          "distinct_answers": 1,
+          "sample": "The user wants to rename the attribute `failures` to `failed_requests` everywhere it's used, including dict keys. So the dict key \"failures\" becomes \"failed_requests\". Change nothing else.\n\nSo:\n\n```python"
+        }
+      }
+    }
+  },
+  "greedy_parity": {
+    "board/non_thinking/prose": {
+      "base_vs_mtp": {
+        "same": false,
+        "first_diff": 7,
+        "tokens": [
+          256,
+          256
+        ]
+      },
+      "base_vs_dflash": {
+        "same": false,
+        "first_diff": 7,
+        "tokens": [
+          256,
+          256
+        ]
+      },
+      "mtp_vs_dflash": {
+        "same": false,
+        "first_diff": 10,
+        "tokens": [
+          256,
+          256
+        ]
+      }
+    },
+    "board/non_thinking/code": {
+      "base_vs_mtp": {
+        "same": false,
+        "first_diff": 15,
+        "tokens": [
+          256,
+          256
+        ]
+      },
+      "base_vs_dflash": {
+        "same": false,
+        "first_diff": 15,
+        "tokens": [
+          256,
+          256
+        ]
+      },
+      "mtp_vs_dflash": {
+        "same": true,
+        "first_diff": null,
+        "tokens": [
+          256,
+          256
+        ]
+      }
+    },
+    "board/non_thinking/json": {
+      "base_vs_mtp": {
+        "same": false,
+        "first_diff": 6,
+        "tokens": [
+          256,
+          256
+        ]
+      },
+      "base_vs_dflash": {
+        "same": false,
+        "first_diff": 6,
+        "tokens": [
+          256,
+          256
+        ]
+      },
+      "mtp_vs_dflash": {
+        "same": false,
+        "first_diff": 43,
+        "tokens": [
+          256,
+          256
+        ]
+      }
+    },
+    "board/non_thinking/edit": {
+      "base_vs_mtp": {
+        "same": true,
+        "first_diff": null,
+        "tokens": [
+          212,
+          212
+        ]
+      },
+      "base_vs_dflash": {
+        "same": true,
+        "first_diff": null,
+        "tokens": [
+          212,
+          212
+        ]
+      },
+      "mtp_vs_dflash": {
+        "same": true,
+        "first_diff": null,
+        "tokens": [
+          212,
+          212
+        ]
+      }
+    },
+    "board/thinking/prose": {
+      "base_vs_mtp": {
+        "same": false,
+        "first_diff": 29,
+        "tokens": [
+          256,
+          256
+        ]
+      },
+      "base_vs_dflash": {
+        "same": false,
+        "first_diff": 29,
+        "tokens": [
+          256,
+          256
+        ]
+      },
+      "mtp_vs_dflash": {
+        "same": false,
+        "first_diff": 93,
+        "tokens": [
+          256,
+          256
+        ]
+      }
+    },
+    "board/thinking/code": {
+      "base_vs_mtp": {
+        "same": false,
+        "first_diff": 30,
+        "tokens": [
+          256,
+          256
+        ]
+      },
+      "base_vs_dflash": {
+        "same": false,
+        "first_diff": 30,
+        "tokens": [
+          256,
+          256
+        ]
+      },
+      "mtp_vs_dflash": {
+        "same": false,
+        "first_diff": 41,
+        "tokens": [
+          256,
+          256
+        ]
+      }
+    },
+    "board/thinking/json": {
+      "base_vs_mtp": {
+        "same": false,
+        "first_diff": 4,
+        "tokens": [
+          256,
+          256
+        ]
+      },
+      "base_vs_dflash": {
+        "same": false,
+        "first_diff": 4,
+        "tokens": [
+          256,
+          256
+        ]
+      },
+      "mtp_vs_dflash": {
+        "same": false,
+        "first_diff": 54,
+        "tokens": [
+          256,
+          256
+        ]
+      }
+    },
+    "board/thinking/edit": {
+      "base_vs_mtp": {
+        "same": false,
+        "first_diff": 52,
+        "tokens": [
+          256,
+          256
+        ]
+      },
+      "base_vs_dflash": {
+        "same": false,
+        "first_diff": 43,
+        "tokens": [
+          256,
+          256
+        ]
+      },
+      "mtp_vs_dflash": {
+        "same": false,
+        "first_diff": 43,
+        "tokens": [
+          256,
+          256
+        ]
+      }
+    }
+  },
+  "qa_eval": {
+    "base": {
+      "right": 64,
+      "total": 65,
+      "wrong": [
+        {
+          "question": "A train leaves at 15:05 and arrives at 20:55. How many minutes is the trip? Answer with just the number.",
+          "want": "350",
+          "got": "310"
+        }
+      ],
+      "decode_tps": 226.5,
+      "wall_decode_tps": 221.9,
+      "whole_tps": 115.5,
+      "al": 1.0,
+      "al_hq": 1.0,
+      "ms_per_step": 4.415,
+      "tokens": 283,
+      "verify_steps": 218,
+      "lookup_steps": 0,
+      "lookup_accepted": 0
+    },
+    "mtp": {
+      "right": 64,
+      "total": 65,
+      "wrong": [
+        {
+          "question": "A train leaves at 15:05 and arrives at 20:55. How many minutes is the trip? Answer with just the number.",
+          "want": "350",
+          "got": "310"
+        }
+      ],
+      "decode_tps": 290.3,
+      "wall_decode_tps": 282.8,
+      "whole_tps": 123.6,
+      "al": 2.29,
+      "al_hq": 1.77,
+      "ms_per_step": 7.904,
+      "tokens": 283,
+      "verify_steps": 95,
+      "lookup_steps": 0,
+      "lookup_accepted": 0
+    },
+    "dflash": {
+      "right": 64,
+      "total": 65,
+      "wrong": [
+        {
+          "question": "A train leaves at 15:05 and arrives at 20:55. How many minutes is the trip? Answer with just the number.",
+          "want": "350",
+          "got": "310"
+        }
+      ],
+      "decode_tps": 344.5,
+      "wall_decode_tps": 334.4,
+      "whole_tps": 128.8,
+      "al": 2.63,
+      "al_hq": 1.91,
+      "ms_per_step": 7.625,
+      "tokens": 283,
+      "verify_steps": 83,
+      "lookup_steps": 0,
+      "lookup_accepted": 0
+    },
+    "answers_that_differ": {
+      "base_vs_mtp": 0,
+      "base_vs_dflash": 0,
+      "mtp_vs_dflash": 0
+    }
+  },
+  "humaneval_164": {
+    "dflash": {
+      "suite": "humaneval",
+      "sandbox": "process_rlimit_only",
+      "n": 164,
+      "right": 147,
+      "pct": 89.63,
+      "mean_of_rates": 768.1,
+      "peak_rate": 1094.3,
+      "pooled_decode_tps": 746.9,
+      "pooled_whole_tps": 562.6,
+      "al": 8.772,
+      "mean_al": 8.773,
+      "step_ms": 12.59,
+      "tokens": 19096,
+      "mean_tokens": 116.4,
+      "wall_s": 33.9,
+      "answers": "bench_v07b_350w_humaneval_dflash.json",
+      "cut_at_512_tokens": 1,
+      "pooled": {
+        "decode_tps": 746.9,
+        "wall_decode_tps": 745.0,
+        "whole_tps": 562.6,
+        "al": 9.4,
+        "al_hq": 8.77,
+        "ms_per_step": 12.593,
+        "tokens": 19096,
+        "verify_steps": 2013,
+        "lookup_steps": 428,
+        "lookup_accepted": 8162
+      },
+      "wrong": [
+        {
+          "i": 9,
+          "err": "IndexError: list index out of range"
+        },
+        {
+          "i": 20,
+          "err": "IndentationError: unexpected indent"
+        },
+        {
+          "i": 63,
+          "err": "AssertionError"
+        },
+        {
+          "i": 91,
+          "err": "AssertionError: Test 2"
+        },
+        {
+          "i": 95,
+          "err": "AssertionError: Second test error: True"
+        },
+        {
+          "i": 97,
+          "err": "AssertionError: First test error: 6"
+        },
+        {
+          "i": 102,
+          "err": "AssertionError"
+        },
+        {
+          "i": 118,
+          "err": "IndexError: string index out of range"
+        },
+        {
+          "i": 120,
+          "err": "AssertionError"
+        },
+        {
+          "i": 125,
+          "err": "AssertionError"
+        },
+        {
+          "i": 127,
+          "err": "AssertionError"
+        },
+        {
+          "i": 130,
+          "err": "SyntaxError: invalid syntax"
+        },
+        {
+          "i": 132,
+          "err": "AssertionError"
+        },
+        {
+          "i": 140,
+          "err": "AssertionError: This prints if this assert fails 4 (good for debugging!)"
+        },
+        {
+          "i": 145,
+          "err": "AssertionError"
+        },
+        {
+          "i": 154,
+          "err": "AssertionError: test #1"
+        },
+        {
+          "i": 157,
+          "err": "IndentationError: unexpected indent"
+        }
+      ]
+    }
+  },
+  "gsm8k_200": {
+    "dflash": {
+      "suite": "gsm8k",
+      "n": 200,
+      "right": 196,
+      "pct": 98.0,
+      "mean_of_rates": 616.6,
+      "peak_rate": 897.8,
+      "pooled_decode_tps": 584.2,
+      "pooled_whole_tps": 505.0,
+      "al": 5.146,
+      "mean_al": 5.306,
+      "step_ms": 9.04,
+      "tokens": 32171,
+      "mean_tokens": 160.9,
+      "wall_s": 63.7,
+      "answers": "bench_v07b_350w_gsm8k_dflash.json",
+      "cut_at_512_tokens": 1,
+      "pooled": {
+        "decode_tps": 584.2,
+        "wall_decode_tps": 583.4,
+        "whole_tps": 505.0,
+        "al": 5.28,
+        "al_hq": 5.15,
+        "ms_per_step": 9.042,
+        "tokens": 32171,
+        "verify_steps": 6052,
+        "lookup_steps": 154,
+        "lookup_accepted": 398
+      },
+      "wrong": [
+        {
+          "i": 87,
+          "err": "12960 / 9360"
+        },
+        {
+          "i": 93,
+          "err": "36.36 / 36"
+        },
+        {
+          "i": 119,
+          "err": "5600 / 95200"
+        },
+        {
+          "i": 163,
+          "err": "54 / 50"
+        }
+      ]
+    }
+  }
+}

@@ -46,11 +46,14 @@ output comparisons, and hardware measurements for each GPU.
 
 Using `aasm`, we built a standalone Qwen4-35B-A3B inference engine from scratch
 directly over the CUDA Driver API, with no PyTorch, vLLM, Triton, or cuBLAS in
-the hot path. The current build runs **186 custom SM 8.6 PTX kernels** with
-**zero register spills** across five `.cubin` modules. The initial engine took
-three hours on a rented RTX 3090 ($1.71); a second session ($0.85) added the
-prefill engine, tree speculative decoding, zero-atomic determinism, and
-matched-power verification.
+the hot path. The current `v0.7` build runs **209 custom SM 8.6 PTX kernels** with
+**zero register spills** (`97,056` SASS instructions) across five `.cubin` modules.
+The initial engine took three hours on a rented RTX 3090 ($1.71); a second session
+($0.85, `v0.4`, 186 kernels) added the prefill engine, tree speculative decoding,
+zero-atomic determinism, and matched-power verification; a third session ($0.65,
+2.78 hr) added `OPT-9` decode optimizations (`v0.7` / opt-in `v0.7b`) and six
+reusable zero-dependency toolkit modules (`megakernel`, `l2_pin`, `entropy`,
+`lm_head_hier`, `sass_tune`, and `roofline`).
 
 Both engines below are compared at a **270 W power cap** on a single 24 GB RTX
 3090 (stock `9,501 MHz` GDDR6X, no overclock, no `gpu-unlock`, verified across
@@ -88,7 +91,16 @@ weights), `aasm` reaches **358.4 tok/s** (`robotics`, `o=1024`, lookup on;
 fastest non-overclocked `1× RTX 3090` entries (`298.2` / `296.5 tok/s` at 330 W)
 and the fastest `1× RTX 3090` NVFP4 entry (`308.2` / `318.1 tok/s` at 350 W
 overclocked), while remaining behind `395.0–465.3 tok/s` `IQ4_XS` entries run on
-a 350 W overclocked card (`+2,200 MHz` GDDR6X).
+a 350 W overclocked card (`+2,200 MHz` GDDR6X). In the `v0.7` follow-up on a stock
+`350 W` RTX 3090 (`9,501 MHz` GDDR6X, no OC; host throttled by `sw_thermal` on
+80–99% of sustained decode samples), lossless `v0.7` reached **375.0 / 379.3 tok/s**
+(`robotics`, `lk=1/0`, `8.53 ms/step` vs. `346.3` / `9.08 ms` `v0.4` on the same
+card), **376.2 / 402.6 tok/s** (`logtally`, peak **505.9**), **709.2 tok/s**
+(`o=320`), **5,702.6 tok/s** (`robotics` prefill), **8,674.4 tok/s** (Prefill-2048),
+**613.6 tok/s** (`GSM8K-200`, `194/200`), and **791.6 tok/s** (`HumanEval-164`,
+`151/164`), while opt-in `v0.7b` (183 dense matrices requantized to `W4_G32` + `BF16`
+GDN) reached **413.4 / 428.1 tok/s** (`robotics`, peak **509.1**) and
+**403.5 / 409.8 tok/s** (`logtally`) at `+0.0536` nats/tok 16×2K NLL shift.
 
 [Browse the engine and PTX generators](examples/qwen4-35b-a3b/) or
 [read the benchmark report](examples/qwen4-35b-a3b/BENCHMARK_REPORT.md)
