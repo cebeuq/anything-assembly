@@ -260,7 +260,130 @@ $L_cr_nx:
     add.u32 %r_i, %r_i, 1;
     bra $L_cr_lp;
 }
+
+.visible .entry q4s_tree_seed_toks(
+    .param .u64 p_toks,
+    .param .u64 p_parent,
+    .param .u64 p_depth,
+    .param .u64 p_out_m,
+    .param .u64 p_cand_ids,
+    .param .u64 p_seed_out
+) {
+    .reg .pred %p_ge, %p_hasc, %p_par, %p_d7, %p_ok;
+    .reg .u32 %r_t, %r_m, %r_tn, %r_p, %r_d, %r_s, %r_idx;
+    .reg .u64 %rd_a, %rd_o;
+    mov.u32 %r_t, %tid.x;
+    ld.param.u64 %rd_a, [p_out_m];
+    ld.global.ca.u32 %r_m, [%rd_a];
+    mov.u32 %r_s, 0;
+    setp.ge.u32 %p_ge, %r_t, %r_m;
+    @%p_ge bra $L_ts_st;
+    add.u32 %r_tn, %r_t, 1;
+    setp.lt.u32 %p_hasc, %r_tn, %r_m;
+    @!%p_hasc bra $L_ts_leaf;
+    ld.param.u64 %rd_a, [p_parent];
+    mul.wide.u32 %rd_o, %r_tn, 4; add.u64 %rd_a, %rd_a, %rd_o;
+    ld.global.ca.u32 %r_p, [%rd_a];
+    setp.eq.u32 %p_par, %r_p, %r_t;
+    @!%p_par bra $L_ts_leaf;
+    ld.param.u64 %rd_a, [p_toks];
+    add.u64 %rd_a, %rd_a, %rd_o;
+    ld.global.ca.u32 %r_s, [%rd_a];
+    bra $L_ts_st;
+$L_ts_leaf:
+    ld.param.u64 %rd_a, [p_depth];
+    mul.wide.u32 %rd_o, %r_t, 4; add.u64 %rd_a, %rd_a, %rd_o;
+    ld.global.ca.u32 %r_d, [%rd_a];
+    setp.lt.u32 %p_d7, %r_d, 7;
+    @!%p_d7 bra $L_ts_st;
+    shl.b32 %r_idx, %r_d, 4;
+    mul.wide.u32 %rd_o, %r_idx, 4;
+    ld.param.u64 %rd_a, [p_cand_ids];
+    add.u64 %rd_a, %rd_a, %rd_o;
+    ld.global.ca.u32 %r_s, [%rd_a];
+    setp.lt.u32 %p_ok, %r_s, 248320;
+    selp.u32 %r_s, %r_s, 0, %p_ok;
+$L_ts_st:
+    ld.param.u64 %rd_a, [p_seed_out];
+    mul.wide.u32 %rd_o, %r_t, 4; add.u64 %rd_a, %rd_a, %rd_o;
+    st.global.u32 [%rd_a], %r_s;
+    ret;
+}
 )PTX";
+
+// Generated from anything_assembly.primitives.l2_pin.emit_cpp_l2_pin_snippet()
+static inline bool aasm_pin_l2_window(CUstream stream, CUdeviceptr base_ptr,
+                                      std::size_t persist_limit_bytes, std::size_t window_bytes,
+                                      float hit_ratio, std::size_t* out_prev_limit = nullptr) {
+#if CUDA_VERSION >= 11000
+    if (!base_ptr || !persist_limit_bytes || !window_bytes ||
+        !(hit_ratio > 0.0f && hit_ratio <= 1.0f)) return false;
+    int version = 0, capacity = 0, max_window = 0;
+    CUdevice device;
+    if (cuDriverGetVersion(&version) != CUDA_SUCCESS || version < 11000 ||
+        cuCtxGetDevice(&device) != CUDA_SUCCESS ||
+        cuDeviceGetAttribute(&capacity, CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE,
+                             device) != CUDA_SUCCESS || capacity <= 0 ||
+        cuDeviceGetAttribute(&max_window, CU_DEVICE_ATTRIBUTE_MAX_ACCESS_POLICY_WINDOW_SIZE,
+                             device) != CUDA_SUCCESS || max_window <= 0) return false;
+    if (window_bytes > std::size_t(max_window)) window_bytes = std::size_t(max_window);
+    if (persist_limit_bytes > std::size_t(capacity)) persist_limit_bytes = std::size_t(capacity);
+    if (persist_limit_bytes > window_bytes) persist_limit_bytes = window_bytes;
+    constexpr auto limit = CU_LIMIT_PERSISTING_L2_CACHE_SIZE;
+    std::size_t previous = 0, granted = 0;
+    if (cuCtxGetLimit(&previous, limit) != CUDA_SUCCESS ||
+        cuCtxSetLimit(limit, persist_limit_bytes) != CUDA_SUCCESS) return false;
+    if (cuCtxGetLimit(&granted, limit) == CUDA_SUCCESS && granted) {
+        CUstreamAttrValue attr{};
+        auto& w = attr.accessPolicyWindow;
+        w.base_ptr = reinterpret_cast<void*>(base_ptr);
+        w.num_bytes = window_bytes;
+        const float available = float(granted) / float(window_bytes);
+        w.hitRatio = available < hit_ratio ? available : hit_ratio;
+        w.hitProp = CU_ACCESS_PROPERTY_PERSISTING;
+        w.missProp = CU_ACCESS_PROPERTY_NORMAL;
+        if (cuStreamSetAttribute(stream, CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW,
+                                 &attr) == CUDA_SUCCESS) {
+            if (out_prev_limit) *out_prev_limit = previous;
+            return true;
+        }
+    }
+    (void)cuCtxSetLimit(limit, previous);
+#else
+    (void)stream; (void)base_ptr; (void)persist_limit_bytes;
+    (void)window_bytes; (void)hit_ratio; (void)out_prev_limit;
+#endif
+    return false;
+}
+
+static inline void aasm_clear_l2_window(CUstream stream) {
+#if CUDA_VERSION >= 11000
+    CUstreamAttrValue attr{};
+    attr.accessPolicyWindow.num_bytes = 0;
+    attr.accessPolicyWindow.hitRatio = 0.0f;
+    attr.accessPolicyWindow.hitProp = CU_ACCESS_PROPERTY_NORMAL;
+    attr.accessPolicyWindow.missProp = CU_ACCESS_PROPERTY_NORMAL;
+    (void)cuStreamSetAttribute(stream, CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW, &attr);
+#else
+    (void)stream;
+#endif
+}
+
+struct PinnedHostStage {
+    int32_t df_toks8[8];
+    uint32_t df_pos;
+    uint32_t df_pos_append;
+    uint32_t pos0_commit;
+    uint32_t pos0_verify;
+    uint32_t upos;
+    uint32_t h2[2];
+    uint32_t win_path[16];
+    uint32_t tree_meta[104];
+    float tree_ptail;
+    float tree_egain;
+    uint64_t bks[16];
+    int32_t batch_toks[MAX_M];
+};
 
 static inline bool is_eos_tok(int32_t tok) {
     return tok == (int32_t)EOS_TOK_0 || tok == (int32_t)EOS_TOK_1;
@@ -280,7 +403,8 @@ static inline int read_env_int(const char* name, int def_val) {
     const char* v = getenv(name);
     if (!v || !v[0]) return def_val;
     char* end = nullptr;
-    long x = strtol(v, &end, 10);
+    int base = (v[0] == '0' && (v[1] == 'x' || v[1] == 'X')) ? 16 : 10;
+    long x = strtol(v, &end, base);
     if (end == v || x < INT_MIN || x > INT_MAX) return def_val;
     return (int)x;
 }
@@ -309,9 +433,12 @@ struct LayerPtrs {
     int gdn_idx = -1, qsa_idx = -1;
     CUdeviceptr ahc_norm = 0, ahc_dw = 0, ahc_ds = 0, ahc_uw = 0, ahc_us = 0;
     CUdeviceptr mhc_norm = 0, mhc_dw = 0, mhc_ds = 0, mhc_uw = 0, mhc_us = 0;
+    CUdeviceptr ahc_dw4 = 0, ahc_ds4 = 0, ahc_uw4 = 0, ahc_us4 = 0;
+    CUdeviceptr mhc_dw4 = 0, mhc_ds4 = 0, mhc_uw4 = 0, mhc_us4 = 0;
     CUdeviceptr gdn_qkvz_w = 0, gdn_qkvz_s = 0, gdn_out_w = 0, gdn_out_s = 0;
     CUdeviceptr gdn_ab_w = 0, gdn_conv1d = 0, gdn_A_log = 0, gdn_dt_bias = 0, gdn_norm = 0;
     CUdeviceptr qsa_qkv_w = 0, qsa_qkv_s = 0, qsa_o_w = 0, qsa_o_s = 0, qsa_qn = 0, qsa_kn = 0;
+    CUdeviceptr qsa_qkv_w4 = 0, qsa_qkv_s4 = 0, qsa_o_w4 = 0, qsa_o_s4 = 0;
     CUdeviceptr qsa_idx_w = 0, qsa_idx_s = 0, qsa_idx_qn = 0, qsa_idx_kn = 0;
     CUdeviceptr router_w = 0, sh_gate_w = 0, sh_gu_w = 0, sh_gu_s = 0, sh_d_w = 0, sh_d_s = 0;
     CUdeviceptr w13_w = 0, w13_s = 0, w13_s2g = 0, w13_s2u = 0, w13_s2_pair = 0;
@@ -514,7 +641,7 @@ struct Qwen4SpecEngine {
     int use_sparse_qsa = 1;
     int profile_phases = 0;
     int verify_use_pf = 1;
-    int verify_pf_min = 64;
+    int verify_pf_min = 96;
     int df_trim_enabled = 1;
     float df_trim_c[4] = {7.63f, 8.91f, 10.17f, 10.77f};
     int batch_fast = 1;
@@ -531,6 +658,23 @@ struct Qwen4SpecEngine {
     int tree_max_branches = 2;
     float tree_c_base = 6.8f;
     float tree_c_tok = 0.50f;
+    float tree_beta_log = 1.0f;
+    float tree_beta_bilin = 1.0f;
+    float tree_c_tok_branch = 0.50f;
+    int opt9_mask = 0x7D25;
+    int dense_w4 = 0; // 0=lossless W8 (default), 1=qsa+hc_down+ple W4_G32, 2=+hc_up W4_G32 (opt-in v0.7b)
+    int df_short_k = 98304;
+    int df_short_g = 164;
+    int lm_hi2_noapprox = 1;
+    int lm_hi2_cap = 65536;
+    int stat_full7 = 0, stat_off_spine = 0, stat_short_steps = 0, stat_full_steps = 0;
+    bool skip_qsa_idx = false;
+    bool df_use_short_step = false;
+    bool can_coop_hc_all = false;
+    bool can_coop_hc_dn = false;
+    bool l2_pin_active = false;
+    bool l2_limit_saved = false;
+    std::size_t l2_prev_limit = 0;
 
     // Capability flags
     bool has_det_sk = false;
@@ -550,6 +694,7 @@ struct Qwen4SpecEngine {
     CUfunction u_unpack_bk_tok = nullptr;
     CUfunction u_df_trim_k = nullptr;
     CUfunction u_compact_rows_16b = nullptr;
+    CUfunction u_tree_seed_toks = nullptr;
 
     // B=1 functions
     CUfunction fn_hc_cn = nullptr, fn_hc_dn = nullptr, fn_hc_up = nullptr, fn_moe_w13 = nullptr, fn_moe_w2 = nullptr, fn_lm_screen = nullptr;
@@ -585,6 +730,20 @@ struct Qwen4SpecEngine {
     CUfunction t_gdn_recur_cm_bf16 = nullptr, t_gdn_recur_cm_f32 = nullptr;
     CUfunction t_qsa_pre = nullptr, t_qsa_attn = nullptr, t_qsa_kv_compact = nullptr;
     bool has_tree_spec = false;
+    // OPT-9 fused/hierarchical kernels (in mod_batch)
+    CUfunction o9_gdn_commit_bf16 = nullptr, o9_gdn_commit_f32 = nullptr;
+    CUfunction o9_gdn_rg2_bf16 = nullptr, o9_gdn_rg2_f32 = nullptr;
+    CUfunction o9_gdn_rg_bf16 = nullptr, o9_gdn_rg_f32 = nullptr;
+    CUfunction o9_router_fused = nullptr;
+    CUfunction o9_hc_cn_dn = nullptr, o9_hc_all = nullptr;
+    CUfunction o9_w4_sk_fused = nullptr, o9_w4_cs = nullptr, o9_w8_cs = nullptr, o9_hc_up_wave_w4 = nullptr;
+    CUfunction o9_moe_w13_f16 = nullptr, o9_moe_w2_f16 = nullptr;
+    CUfunction o9_pack_short = nullptr, o9_df_lm_short = nullptr;
+    CUfunction o9_pack_hi2 = nullptr, o9_lm_seed = nullptr, o9_lm_hi2_scan = nullptr;
+    CUfunction o9_lm_hi2_ref = nullptr, o9_lm_hi2_fb = nullptr;
+    CUfunction o9_df_lattice_cal = nullptr;
+    bool has_lm_hi2 = false;
+    bool has_df_short = false;
     CUfunction b_mtp_pre_norm = nullptr, b_mtp_combine = nullptr;
 
     // DFlash2 functions (mode == 3)
@@ -699,6 +858,24 @@ struct Qwen4SpecEngine {
     // Separate Aliased Prefill Workspace (MAX_M_PREFILL = 2048 default, up to 4096)
     CUdeviceptr d_prefill_arena = 0;
     CUdeviceptr d_df_w4_arena = 0;
+    CUdeviceptr d_dense_w4_arena = 0;
+    CUdeviceptr d_fhc_dw4 = 0, d_fhc_ds4 = 0, d_fhc_uw4 = 0, d_fhc_us4 = 0, d_ple_kv_w4 = 0, d_ple_kv_s4 = 0;
+    CUdeviceptr d_l2_hot = 0;
+    uint64_t l2_hot_bytes = 0;
+    CUdeviceptr d_lm_hi2_arena = 0, d_lm_hi2 = 0, d_lm_mid2 = 0, d_lm_rl2_6 = 0, d_lm_hi2_slist = 0;
+    CUdeviceptr d_lm_short_arena = 0, d_lm_short_hi4 = 0, d_lm_short_s = 0, d_lm_short_ids = 0;
+    uint32_t lm_short_k_alloc = 0, lm_short_nt_alloc = 0;
+    CUdeviceptr d_gdn_state_tbl[2] = {}, d_gdn_conv_tbl[2] = {};
+    CUdeviceptr d_sav_qkvz_tbl = 0, d_sav_q_tbl = 0, d_sav_k_tbl = 0, d_sav_v_tbl = 0, d_sav_dec_tbl = 0, d_sav_bet_tbl = 0;
+    CUdeviceptr d_const_u32 = 0, d_hc_cnt_cn = 0, d_hc_cnt_dn = 0, d_router_cnt = 0;
+    CUdeviceptr d_tree_seed_toks = 0, d_tree_ptail = 0, d_tree_egain = 0;
+    PinnedHostStage* h_stage = nullptr;
+    struct HotL2Ptrs {
+        CUdeviceptr x4, xn, hc_raw, inj, mixed, block_out, attn_f16;
+        CUdeviceptr router_log, sh_gate, topk_ids, topk_w;
+        CUdeviceptr chunk_eid, chunk_off, chunk_cnt, sorted_ms, num_chunks;
+        CUdeviceptr moe_inter, sh_inter, sk_partials, sk_cnt, moe_slots;
+    } hot_l2{};
     int max_m_prefill = 0;
     PrefillLayout pfl{};
     CUdeviceptr pf_x4 = 0, pf_inj = 0, pf_toks = 0, pf_df_taps = 0;
@@ -776,6 +953,27 @@ struct Qwen4SpecEngine {
         CU_CHECK(cuLaunchKernel(fn, gx, gy, gz, bx, 1, 1, smem_bytes, stream, args, nullptr));
     }
 
+    void launch_coop(CUfunction fn, uint32_t gx, uint32_t bx, void** args, uint32_t smem_bytes = 0) {
+        CU_CHECK(cuLaunchCooperativeKernel(fn, gx, 1, 1, bx, 1, 1, smem_bytes, stream, args));
+    }
+
+    void set_l2_pin(bool enable) {
+        if (!d_l2_hot || l2_hot_bytes == 0) return;
+        bool want = enable && ((opt9_mask & 0x400) != 0);
+        if (want == l2_pin_active) return;
+        if (want) {
+            std::size_t prev = 0;
+            if (aasm_pin_l2_window(stream, d_l2_hot, (std::size_t)l2_hot_bytes, (std::size_t)l2_hot_bytes, 1.0f,
+                                   l2_limit_saved ? nullptr : &prev)) {
+                if (!l2_limit_saved) { l2_prev_limit = prev; l2_limit_saved = true; }
+                l2_pin_active = true;
+            }
+        } else {
+            aasm_clear_l2_window(stream);
+            l2_pin_active = false;
+        }
+    }
+
     void invalidate_graphs() {
         for (int p = 0; p < 2; ++p) {
             if (graph_exec_p[p]) { cuGraphExecDestroy(graph_exec_p[p]); graph_exec_p[p] = nullptr; }
@@ -841,7 +1039,10 @@ struct Qwen4SpecEngine {
                             uint32_t M, uint32_t nt, uint32_t kt, uint32_t kps, uint32_t sk,
                             bool zero_if_legacy = true) {
         uint32_t m_blks = (M + 15u) / 16u;
-        if (has_det_sk) {
+        if ((opt9_mask & 0x020) && o9_w4_sk_fused && db_sk_cnt && m_blks * ((nt + 3u) / 4u) <= 4096u) {
+            void* a[] = {&W, &S, &X, &db_sk_partials, &Out, &db_sk_cnt, &M, &nt, &kt, &kps, &sk};
+            launch(o9_w4_sk_fused, (nt + 3u) / 4u, 128u, a, sk, m_blks);
+        } else if (has_det_sk) {
             void* a[] = {&W, &S, &X, &db_sk_partials, &M, &nt, &kt, &kps, &sk};
             launch(b_gemm_w4_sk_part, (nt + 3u) / 4u, 128u, a, sk, m_blks);
             uint32_t total = M * nt * 8u;
@@ -1149,10 +1350,36 @@ struct Qwen4SpecEngine {
     // comb_mode: 0=skip combine, 1=flat bo, 2=split-K partials (bo_sk splits), 3=9-slot MoE (db_moe_slots)
     void run_hc_batch(uint32_t M, CUdeviceptr x4, CUdeviceptr bo, CUdeviceptr inj,
                       CUdeviceptr norm_w, CUdeviceptr dw, CUdeviceptr ds, CUdeviceptr uw, CUdeviceptr us,
-                      CUdeviceptr mixed_out, uint32_t comb_mode, uint32_t nt_down, uint32_t bo_sk = 1u) {
+                      CUdeviceptr mixed_out, uint32_t comb_mode, uint32_t nt_down, uint32_t bo_sk = 1u,
+                      bool dw_is_w4 = false, bool uw_is_w4 = false) {
         uint32_t m_blks = (M + 15u) / 16u;
         uint32_t sk32 = (hc_sk == 8 || hc_sk == 16 || hc_sk == 32) ? (uint32_t)hc_sk : 32u;
         uint32_t kt64 = 64u, ks2 = kt64 / sk32, sn = nt_down * 8u;
+        if (!dw_is_w4 && !uw_is_w4 && M <= 16u && (nt_down == 32u || nt_down == 33u) && (opt9_mask & 0x010) && can_coop_hc_all && o9_hc_all) {
+            uint32_t fm = (comb_mode == 0u) ? 0u : ((comb_mode == 3u) ? 2u : 1u);
+            uint32_t fsk = (comb_mode == 2u) ? bo_sk : ((comb_mode == 3u) ? 9u : 1u);
+            uint32_t sk8 = 8u;
+            void* a[] = {&x4, &bo, &inj, &norm_w, &db_xn, &dw, &ds, &db_sk_partials, &db_hc_raw, &db_sk_cnt, &d_hc_cnt_cn,
+                         &fm, &fsk, &M, &nt_down, &sk8, &uw, &us, &mixed_out, &d_hc_cnt_dn, &sn};
+            launch_coop(o9_hc_all, 82u, 128u, a);
+            return;
+        }
+        if (!dw_is_w4 && !uw_is_w4 && M <= 16u && (nt_down == 32u || nt_down == 33u) && (opt9_mask & 0x008) && can_coop_hc_dn && o9_hc_cn_dn) {
+            uint32_t fm = (comb_mode == 0u) ? 0u : ((comb_mode == 3u) ? 2u : 1u);
+            uint32_t fsk = (comb_mode == 2u) ? bo_sk : ((comb_mode == 3u) ? 9u : 1u);
+            CUdeviceptr out_p = (has_det_sk && b_hc_up_sk) ? 0ULL : db_hc_raw;
+            void* ad[] = {&x4, &bo, &inj, &norm_w, &db_xn, &dw, &ds, &db_sk_partials, &out_p, &db_sk_cnt, &d_hc_cnt_cn,
+                          &fm, &fsk, &M, &nt_down, &sk32};
+            launch_coop(o9_hc_cn_dn, 72u, 128u, ad);
+            if (has_det_sk && b_hc_up_sk) {
+                void* au[] = {&uw, &us, &db_sk_partials, &db_xn, &mixed_out, &inj, &M, &sn, &sk32};
+                launch(b_hc_up_sk, 256u, 128u, au, m_blks);
+            } else {
+                void* a[] = {&uw, &us, &db_hc_raw, &db_xn, &mixed_out, &inj, &M, &sn};
+                launch(b_hc_up_wave ? b_hc_up_wave : b_hc_up_mix_mma, b_hc_up_wave ? (uint32_t)hc_up_gx : 256u, 128u, a, m_blks);
+            }
+            return;
+        }
         if (b_hc_cn_fused) {
             uint32_t fm = (comb_mode == 0u) ? 0u : ((comb_mode == 3u) ? 2u : 1u);
             uint32_t fsk = (comb_mode == 2u) ? bo_sk : ((comb_mode == 3u) ? 9u : 1u);
@@ -1163,15 +1390,20 @@ struct Qwen4SpecEngine {
             void* a[] = {&x4, &bo, &inj, &norm_w, &db_xn, &do_comb, &db_hc_raw};
             launch(b_hc_cn, 4u, 256u, a, M);
         }
-        if (has_det_sk && b_hc_up_sk) {
+        if (!dw_is_w4 && !uw_is_w4 && has_det_sk && b_hc_up_sk) {
             void* ad[] = {&dw, &ds, &db_xn, &db_sk_partials, &M, &nt_down, &kt64, &ks2, &sk32};
             launch(b_gemm_w8_sk_part, (nt_down + 3u) / 4u, 128u, ad, sk32, m_blks);
             void* au[] = {&uw, &us, &db_sk_partials, &db_xn, &mixed_out, &inj, &M, &sn, &sk32};
             launch(b_hc_up_sk, 256u, 128u, au, m_blks);
         } else {
-            run_gemm_w8_sk_det(dw, ds, db_xn, db_hc_raw, M, nt_down, kt64, ks2, sk32, /*zero_if_legacy=*/false);
+            if (dw_is_w4) run_gemm_w4_sk_det(dw, ds, db_xn, db_hc_raw, M, nt_down, kt64, ks2, sk32, /*zero_if_legacy=*/false);
+            else run_gemm_w8_sk_det(dw, ds, db_xn, db_hc_raw, M, nt_down, kt64, ks2, sk32, /*zero_if_legacy=*/false);
             void* a[] = {&uw, &us, &db_hc_raw, &db_xn, &mixed_out, &inj, &M, &sn};
-            launch(b_hc_up_wave ? b_hc_up_wave : b_hc_up_mix_mma, b_hc_up_wave ? (uint32_t)hc_up_gx : 256u, 128u, a, m_blks);
+            if (uw_is_w4 && o9_hc_up_wave_w4) {
+                launch(o9_hc_up_wave_w4, (uint32_t)hc_up_gx, 128u, a, m_blks);
+            } else {
+                launch(b_hc_up_wave ? b_hc_up_wave : b_hc_up_mix_mma, b_hc_up_wave ? (uint32_t)hc_up_gx : 256u, 128u, a, m_blks);
+            }
         }
     }
 
@@ -1183,6 +1415,11 @@ struct Qwen4SpecEngine {
         uint32_t m_blks = (M + 15u) / 16u;
         uint32_t m8_blks = (M + 7u) / 8u;
         uint32_t max_ch = std::min<uint32_t>(M * 8u, 256u + M);
+        if (M <= 16u && (opt9_mask & 0x004) && o9_router_fused && d_router_cnt) {
+            void* a[] = {&rw, &sgw, &mixed_in, &db_router_log, &db_sh_gate, &db_topk_ids, &db_topk_w,
+                         &db_chunk_eid, &db_chunk_off, &db_chunk_cnt, &db_sorted_ms, &db_num_chunks, &d_router_cnt, &M};
+            launch(o9_router_fused, 65u, 128u, a);
+        } else {
         if (M <= 16u && b_router_m16) {
             void* a[] = {&rw, &sgw, &mixed_in, &db_router_log, &db_sh_gate, &M};
             launch(b_router_m16, 65u, 128u, a);
@@ -1200,16 +1437,19 @@ struct Qwen4SpecEngine {
             { void* a[] = {&db_router_log, &db_topk_ids, &db_topk_w, &block_out}; launch(b_router_topk, M, 256u, a); }
             { void* a[] = {&db_topk_ids, &M, &db_chunk_eid, &db_chunk_off, &db_chunk_cnt, &db_sorted_ms, &db_num_chunks}; launch(b_moe_group, 1u, 256u, a); }
         }
+        }
+        CUfunction fn_w13 = ((opt9_mask & 0x040) && o9_moe_w13_f16) ? o9_moe_w13_f16 : b_moe_w13;
         {
             void* a[] = {&w13_w, &w13_s, &w13_s2g, &w13_s2u, &mixed_in, &db_chunk_eid, &db_chunk_off, &db_chunk_cnt, &db_sorted_ms, &db_num_chunks, &db_moe_inter, &sh_gu_w, &sh_gu_s, &db_sh_inter, &M, &max_ch};
-            launch(b_moe_w13, 16u, 128u, a, max_ch + m_blks);
+            launch(fn_w13, 16u, 128u, a, max_ch + m_blks);
         }
         if (has_det_moe) {
+            CUfunction fn_w2 = ((opt9_mask & 0x8000) && o9_moe_w2_f16) ? o9_moe_w2_f16 : b_moe_w2_slots;
             // Exact ABI arg order for moe_w2_dedup_mma_slots (qwen4-prefill-abi.md §2.4)
             void* a[] = {&w2_w, &w2_s, &w2_s2, &sh_d_w, &sh_d_s, &db_moe_inter, &db_sh_inter,
                          &db_chunk_eid, &db_chunk_off, &db_chunk_cnt, &db_sorted_ms, &db_num_chunks,
                          &db_topk_w, &db_sh_gate, &db_moe_slots, &M, &max_ch};
-            launch(b_moe_w2_slots, 64u, 128u, a, max_ch + m_blks);
+            launch(fn_w2, 64u, 128u, a, max_ch + m_blks);
             if (!skip_slot_reduce) {
                 void* ar[] = {&db_moe_slots, &block_out, &M};
                 launch(b_moe_red_slots9, M * 8u, 256u, ar);
@@ -1300,11 +1540,37 @@ struct Qwen4SpecEngine {
         bool use_pf_wide = (!is_tree) && (M >= (uint32_t)verify_pf_min) && prefill_ready && (verify_use_pf != 0);
         bool use_pf_out = (!is_tree) && (M >= (uint32_t)verify_pf_min) && prefill_ready && (verify_use_pf != 0);
         bool use_pf_moe = (!is_tree) && (M >= (uint32_t)verify_pf_min) && prefill_ready && (verify_use_pf != 0);
-        bool proj_idx = has_qsa_idx && fn_qsa_idx_prep != nullptr;
+        bool proj_idx = has_qsa_idx && (fn_qsa_idx_prep != nullptr) && !skip_qsa_idx;
         bool moe_combined = false;
         bool fuse_moe_red = has_det_moe && (b_hc_cn_fused != nullptr);
         bool fuse_out_sk = has_det_sk && (b_hc_cn_fused != nullptr);
         bool moe_in_slots = false;
+        bool use_cs = (M <= 16u) && ((opt9_mask & 0x080) != 0);
+        CUfunction fn_w4_cur = (use_cs && o9_w4_cs) ? o9_w4_cs : b_gemm_w4;
+        CUfunction fn_w8_cur = (use_cs && o9_w8_cs) ? o9_w8_cs : b_gemm_w8;
+        bool dw4_1 = (d_dense_w4_arena != 0) && (dense_w4 >= 1);
+        bool dw4_2 = dw4_1 && (dense_w4 >= 2) && (o9_hc_up_wave_w4 != nullptr);
+
+        struct ScopedHotL2 {
+            Qwen4SpecEngine* E;
+            bool active;
+            ScopedHotL2(Qwen4SpecEngine* e, bool on) : E(e), active(on) { if (active) flip(); }
+            ~ScopedHotL2() { if (active) flip(); }
+            void flip() {
+                std::swap(E->db_x4, E->hot_l2.x4); std::swap(E->db_xn, E->hot_l2.xn);
+                std::swap(E->db_hc_raw, E->hot_l2.hc_raw); std::swap(E->db_inj, E->hot_l2.inj);
+                std::swap(E->db_mixed, E->hot_l2.mixed); std::swap(E->db_block_out, E->hot_l2.block_out);
+                std::swap(E->db_attn_f16, E->hot_l2.attn_f16);
+                std::swap(E->db_router_log, E->hot_l2.router_log); std::swap(E->db_sh_gate, E->hot_l2.sh_gate);
+                std::swap(E->db_topk_ids, E->hot_l2.topk_ids); std::swap(E->db_topk_w, E->hot_l2.topk_w);
+                std::swap(E->db_chunk_eid, E->hot_l2.chunk_eid); std::swap(E->db_chunk_off, E->hot_l2.chunk_off);
+                std::swap(E->db_chunk_cnt, E->hot_l2.chunk_cnt); std::swap(E->db_sorted_ms, E->hot_l2.sorted_ms);
+                std::swap(E->db_num_chunks, E->hot_l2.num_chunks);
+                std::swap(E->db_moe_inter, E->hot_l2.moe_inter); std::swap(E->db_sh_inter, E->hot_l2.sh_inter);
+                std::swap(E->db_sk_partials, E->hot_l2.sk_partials); std::swap(E->db_sk_cnt, E->hot_l2.sk_cnt);
+                std::swap(E->db_moe_slots, E->hot_l2.moe_slots);
+            }
+        } hot_guard(this, (M <= 16u) && run_lm_head && (d_l2_hot != 0) && ((opt9_mask & 0x400) != 0));
 
         { CUdeviceptr tok_ptr = is_tree ? d_tree_toks : db_toks; void* a[] = {&d_embed_w, &d_embed_s, &d_embed_s2, &tok_ptr, &db_x4}; launch(b_embed, M, 256u, a); }
 
@@ -1336,6 +1602,9 @@ struct Qwen4SpecEngine {
                     CUdeviceptr sh = 0ULL;
                     CUdeviceptr px = maybe_pow2_shift(db_ple_emb, db_xshift, db_shift, M, 2048u, 128.0f, fp32, sh);
                     launch_pf_gemm_w8(d_ple_kv_w, d_ple_kv_s, px, pkv_dst, sh, M, 10240u, 2048u, 10240u, fp32);
+                } else if (dw4_1) {
+                    void* a[] = {&d_ple_kv_w4, &d_ple_kv_s4, &db_ple_emb, &pkv_dst, &M, &nt_ple, &kt16};
+                    launch(fn_w4_cur, 320u, 128u, a, m_blks);
                 } else {
                     void* a[] = {&d_ple_kv_w, &d_ple_kv_s, &db_ple_emb, &pkv_dst, &M, &nt_ple, &kt16, &u0};
                     launch(b_gemm_w8, 320u, 128u, a, m_blks);
@@ -1352,7 +1621,10 @@ struct Qwen4SpecEngine {
 
             uint32_t dc = (l == 0 || l == 1 || moe_combined) ? 0u : (moe_in_slots ? 3u : 1u);
             CUdeviceptr attn_hc_bo = (dc == 3u) ? db_moe_slots : db_block_out;
-            run_hc_batch(M, db_x4, attn_hc_bo, db_inj, L.ahc_norm, L.ahc_dw, L.ahc_ds, L.ahc_uw, L.ahc_us, db_mixed, dc, 33u);
+            run_hc_batch(M, db_x4, attn_hc_bo, db_inj, L.ahc_norm,
+                         dw4_1 ? L.ahc_dw4 : L.ahc_dw, dw4_1 ? L.ahc_ds4 : L.ahc_ds,
+                         dw4_2 ? L.ahc_uw4 : L.ahc_uw, dw4_2 ? L.ahc_us4 : L.ahc_us,
+                         db_mixed, dc, 33u, 1u, dw4_1, dw4_2);
 
             if (capture_df_taps && (l == 20 || l == 24 || l == 28 || l == 32 || l == 36)) {
                 uint32_t slot = (uint32_t)((l - 20) / 4);
@@ -1374,20 +1646,35 @@ struct Qwen4SpecEngine {
                     launch_pf_gemm_w4(L.gdn_qkvz_w, L.gdn_qkvz_s, mx, qkvz_buf, sh, M, 12288u, 2048u, fp32);
                 } else {
                     void* a[] = {&L.gdn_qkvz_w, &L.gdn_qkvz_s, &db_mixed, &qkvz_buf, &M, &nt_qkvz, &kt16};
-                    launch(b_gemm_w4, 384u, 128u, a, m_blks);
+                    launch(fn_w4_cur, 384u, 128u, a, m_blks);
                 }
+                bool gdn_rg_fused = false;
                 if (is_tree) {
                     void* a[] = {&db_mixed, &L.gdn_ab_w, &L.gdn_A_log, &L.gdn_dt_bias, &qkvz_buf, &L.gdn_conv1d,
                                  &d_gdn_conv[gi], &d_gdn_conv_end[gi], &q_buf, &k_buf, &v_buf, &dec_buf, &bet_buf, &M, &d_tree_parent};
                     launch(t_gdn_pre, 96u, 128u, a);
-                    run_gdn_recur_tree(d_gdn_state[gi], 0ULL, q_buf, k_buf, v_buf, dec_buf, bet_buf, db_gdn_core_o, d_tree_save_slot, d_tree_load_slot, 0ULL, M);
+                    CUfunction rg_fn = nullptr;
+                    if (M <= 16u && (opt9_mask & 0x002)) {
+                        if (tree_max_branches <= 2) rg_fn = use_fp32_gdn_state ? o9_gdn_rg2_f32 : o9_gdn_rg2_bf16;
+                        if (!rg_fn) rg_fn = use_fp32_gdn_state ? o9_gdn_rg_f32 : o9_gdn_rg_bf16;
+                    }
+                    if (rg_fn) {
+                        CUdeviceptr nullp = 0ULL;
+                        CUdeviceptr zbo = fuse_out_sk ? 0ULL : db_block_out;
+                        void* ar[] = {&d_gdn_state[gi], &nullp, &q_buf, &k_buf, &v_buf, &dec_buf, &bet_buf,
+                                      &qkvz_buf, &L.gdn_norm, &db_attn_f16, &zbo, &d_tree_save_slot, &d_tree_load_slot, &nullp, &M};
+                        launch(rg_fn, 32u, 512u, ar);
+                        gdn_rg_fused = true;
+                    } else {
+                        run_gdn_recur_tree(d_gdn_state[gi], 0ULL, q_buf, k_buf, v_buf, dec_buf, bet_buf, db_gdn_core_o, d_tree_save_slot, d_tree_load_slot, 0ULL, M);
+                    }
                 } else {
                     void* a[] = {&db_mixed, &L.gdn_ab_w, &L.gdn_A_log, &L.gdn_dt_bias, &qkvz_buf, &L.gdn_conv1d,
                                  &d_gdn_conv[gi], &d_gdn_conv_end[gi], &q_buf, &k_buf, &v_buf, &dec_buf, &bet_buf, &M};
                     launch(b_gdn_pre, 96u, 128u, a);
                     run_gdn_recur(d_gdn_state[gi], d_gdn_state_end[gi], q_buf, k_buf, v_buf, dec_buf, bet_buf, db_gdn_core_o, M);
                 }
-                { void* a[] = {&db_gdn_core_o, &qkvz_buf, &L.gdn_norm, &db_attn_f16, &db_block_out}; launch(b_gdn_gnorm, 32u, 128u, a, M); }
+                if (!gdn_rg_fused) { void* a[] = {&db_gdn_core_o, &qkvz_buf, &L.gdn_norm, &db_attn_f16, &db_block_out}; launch(b_gdn_gnorm, 32u, 128u, a, M); }
                 if (use_pf_out) {
                     CUdeviceptr sh = 0ULL;
                     CUdeviceptr ax = maybe_pow2_shift(db_attn_f16, db_attn_f16, db_shift, M, 4096u, 128.0f, fp32, sh);
@@ -1404,9 +1691,12 @@ struct Qwen4SpecEngine {
                     CUdeviceptr sh = 0ULL;
                     CUdeviceptr mx = maybe_pow2_shift(db_mixed, db_xshift, db_shift, M, 2048u, 128.0f, fp32, sh);
                     launch_pf_gemm_w8(L.qsa_qkv_w, L.qsa_qkv_s, mx, db_qkvz, sh, M, 9216u, 2048u, 9216u, fp32);
+                } else if (dw4_1) {
+                    void* a[] = {&L.qsa_qkv_w4, &L.qsa_qkv_s4, &db_mixed, &db_qkvz, &M, &nt_qsa_qkv, &kt16};
+                    launch(fn_w4_cur, 288u, 128u, a, m_blks);
                 } else {
                     void* a[] = {&L.qsa_qkv_w, &L.qsa_qkv_s, &db_mixed, &db_qkvz, &M, &nt_qsa_qkv, &kt16, &u0};
-                    launch(b_gemm_w8, 288u, 128u, a, m_blks);
+                    launch(fn_w8_cur, 288u, 128u, a, m_blks);
                 }
                 if (proj_idx) {
                     CUdeviceptr iraw = d_sav_idx_raw[qi];
@@ -1448,15 +1738,25 @@ struct Qwen4SpecEngine {
                     CUdeviceptr ax = maybe_pow2_shift(db_attn_f16, db_attn_f16, db_shift, M, 4096u, 128.0f, fp32, sh);
                     launch_pf_gemm_w8(L.qsa_o_w, L.qsa_o_s, ax, db_block_out, sh, M, 2048u, 4096u, 2048u, fp32);
                 } else if (fuse_out_sk) {
-                    void* a[] = {&L.qsa_o_w, &L.qsa_o_s, &db_attn_f16, &db_sk_partials, &M, &nt_out, &kt32, &ks8, &sk4};
-                    launch(b_gemm_w8_sk_part, (nt_out + 3u) / 4u, 128u, a, sk4, m_blks);
+                    if (dw4_1) {
+                        void* a[] = {&L.qsa_o_w4, &L.qsa_o_s4, &db_attn_f16, &db_sk_partials, &M, &nt_out, &kt32, &ks8, &sk4};
+                        launch(b_gemm_w4_sk_part, (nt_out + 3u) / 4u, 128u, a, sk4, m_blks);
+                    } else {
+                        void* a[] = {&L.qsa_o_w, &L.qsa_o_s, &db_attn_f16, &db_sk_partials, &M, &nt_out, &kt32, &ks8, &sk4};
+                        launch(b_gemm_w8_sk_part, (nt_out + 3u) / 4u, 128u, a, sk4, m_blks);
+                    }
+                } else if (dw4_1) {
+                    run_gemm_w4_sk_det(L.qsa_o_w4, L.qsa_o_s4, db_attn_f16, db_block_out, M, nt_out, kt32, ks8, sk4, /*zero_if_legacy=*/sparse_qsa_live);
                 } else {
                     run_gemm_w8_sk_det(L.qsa_o_w, L.qsa_o_s, db_attn_f16, db_block_out, M, nt_out, kt32, ks8, sk4, /*zero_if_legacy=*/sparse_qsa_live);
                 }
             }
 
             bool out_in_sk = (!use_pf_out) && fuse_out_sk;
-            run_hc_batch(M, db_x4, out_in_sk ? db_sk_partials : db_block_out, db_inj, L.mhc_norm, L.mhc_dw, L.mhc_ds, L.mhc_uw, L.mhc_us, db_mixed, out_in_sk ? 2u : 1u, 33u, out_in_sk ? sk4 : 1u);
+            run_hc_batch(M, db_x4, out_in_sk ? db_sk_partials : db_block_out, db_inj, L.mhc_norm,
+                         dw4_1 ? L.mhc_dw4 : L.mhc_dw, dw4_1 ? L.mhc_ds4 : L.mhc_ds,
+                         dw4_2 ? L.mhc_uw4 : L.mhc_uw, dw4_2 ? L.mhc_us4 : L.mhc_us,
+                         db_mixed, out_in_sk ? 2u : 1u, 33u, out_in_sk ? sk4 : 1u, dw4_1, dw4_2);
             if (use_pf_moe) {
                 run_moe_batch_pf(M, L, fp32);
                 moe_combined = true;
@@ -1471,6 +1771,13 @@ struct Qwen4SpecEngine {
 
         uint32_t fdc = moe_combined ? 0u : (moe_in_slots ? 3u : 1u);
         uint32_t nt32 = 32u, kt64 = 64u, sk32 = (hc_sk == 8 || hc_sk == 16 || hc_sk == 32) ? (uint32_t)hc_sk : 32u, ks2 = kt64 / sk32, sn256 = 256u;
+        if (!need_mtp_x4 && (dw4_1 || (M <= 16u && (opt9_mask & 0x018) && ((can_coop_hc_all && o9_hc_all && (opt9_mask & 0x010)) || (can_coop_hc_dn && o9_hc_cn_dn && (opt9_mask & 0x008)))))) {
+            CUdeviceptr fbo = (fdc == 3u) ? db_moe_slots : db_block_out;
+            run_hc_batch(M, db_x4, fbo, db_inj, d_fhc_norm,
+                         dw4_1 ? d_fhc_dw4 : d_fhc_dw, dw4_1 ? d_fhc_ds4 : d_fhc_ds,
+                         dw4_2 ? d_fhc_uw4 : d_fhc_uw, dw4_2 ? d_fhc_us4 : d_fhc_us,
+                         db_mixed, fdc, nt32, 1u, dw4_1, dw4_2);
+        } else {
         if (b_hc_cn_fused) {
             uint32_t fm = (fdc == 0u) ? 0u : ((fdc == 3u) ? 2u : 1u);
             uint32_t fsk = (fdc == 3u) ? 9u : 1u;
@@ -1495,8 +1802,19 @@ struct Qwen4SpecEngine {
             void* a3[] = {&d_fhc_uw, &d_fhc_us, &db_hc_raw, &db_xn, &db_mixed, &db_inj, &M, &sn256};
             launch(b_hc_up_wave ? b_hc_up_wave : b_hc_up_mix_mma, b_hc_up_wave ? (uint32_t)hc_up_gx : 256u, 128u, a3, m_blks);
         }
+        }
 
         if (run_lm_head) {
+            if (has_lm_hi2 && M <= 16u && (opt9_mask & 0x200)) {
+                uint32_t hi2_cap = (uint32_t)lm_hi2_cap;
+                CUdeviceptr seed_p = (is_tree && d_tree_seed_toks) ? d_tree_seed_toks : 0ULL;
+                CUdeviceptr approx_p = (lm_hi2_noapprox || !d_lm_mid2) ? 0ULL : db_lm_approx;
+                CUdeviceptr mid2_p = approx_p ? d_lm_mid2 : 0ULL;
+                { void* a1[] = {&d_lm_hi4, &d_lm_lo4, &d_lm_s, &db_mixed, &seed_p, &db_lm_sumx, &db_lm_hnorm, &db_lm_bestkey, &db_lm_tau, &db_lm_surv_cnt, &db_lm_surv_ids}; launch(o9_lm_seed, M, 256u, a1); }
+                { void* a2[] = {&d_lm_hi2, &d_lm_s, &db_mixed, &db_lm_sumx, &d_lm_rl2_6, &db_lm_hnorm, &db_lm_tau, &approx_p, &d_lm_hi2_slist, &db_lm_surv_cnt, &db_lm_surv_ids, &M, &nt_lm, &hi2_cap}; launch(o9_lm_hi2_scan, 656u, 128u, a2, m_blks); }
+                { void* a3[] = {&d_lm_hi4, &mid2_p, &d_lm_lo4, &d_lm_s, &db_mixed, &d_lm_rl2, &db_lm_hnorm, &db_lm_tau, &approx_p, &d_lm_hi2_slist, &db_lm_surv_cnt, &db_lm_bestkey, &M, &hi2_cap}; launch(o9_lm_hi2_ref, 164u, 256u, a3); }
+                { void* a4[] = {&d_lm_hi4, &d_lm_lo4, &d_lm_s, &db_mixed, &db_lm_surv_cnt, &db_lm_surv_ids, &db_lm_bestkey, &M, &nt_lm, &hi2_cap}; launch(o9_lm_hi2_fb, 656u, 128u, a4, m_blks); }
+            } else {
             CUfunction scr_fn = (M <= 8u && b_lm_screen_m8) ? b_lm_screen_m8
                               : ((M <= 16u && b_lm_screen_m16) ? b_lm_screen_m16 : b_lm_screen);
             bool use_list = (b_lm_prep_list && b_lm_scan_list && b_lm_refine_list && b_lm_refine_cond);
@@ -1515,15 +1833,23 @@ struct Qwen4SpecEngine {
                 { void* a4[] = {&db_lm_approx, &d_lm_rl2, &db_lm_hnorm, &db_lm_tau, &db_lm_surv_ids, &n_lm}; launch(b_lm_scan, 82u, 256u, a4, M); }
                 { void* a5[] = {&d_lm_lo4, &d_lm_s, &db_mixed, &db_lm_sumx, &db_lm_approx, &db_lm_surv_ids, &db_lm_bestkey, &M, &nt_lm}; launch(b_lm_exact, 656u, 128u, a5, m_blks); }
             }
+            }
         }
     }
 
     void run_target_batch(const int32_t* toks, uint32_t M, uint32_t pos0, bool run_lm_head, bool save_for_commit,
                           int32_t* out_toks = nullptr, bool capture_df_taps = false, bool need_mtp_x4 = true) {
-        CU_CHECK(cuMemcpyHtoDAsync(db_toks, toks, (uint64_t)M * 4ULL, stream));
-        CU_CHECK(cuMemcpyHtoDAsync(d_pos, &pos0, 4, stream));
+        if (h_stage && (opt9_mask & 0x800) && M <= (uint32_t)MAX_M) {
+            memcpy(h_stage->batch_toks, toks, (size_t)M * 4);
+            h_stage->pos0_verify = pos0;
+            CU_CHECK(cuMemcpyHtoDAsync(db_toks, h_stage->batch_toks, (uint64_t)M * 4ULL, stream));
+            CU_CHECK(cuMemcpyHtoDAsync(d_pos, &h_stage->pos0_verify, 4, stream));
+        } else {
+            CU_CHECK(cuMemcpyHtoDAsync(db_toks, toks, (uint64_t)M * 4ULL, stream));
+            CU_CHECK(cuMemcpyHtoDAsync(d_pos, &pos0, 4, stream));
+        }
 
-        bool run_idx = has_qsa_idx && fn_qsa_idx_prep != nullptr;
+        bool run_idx = has_qsa_idx && (fn_qsa_idx_prep != nullptr) && !skip_qsa_idx;
         bool sparse_live = run_idx && (use_sparse_qsa != 0) && fn_qsa_idx_topk && fn_pf_qsa_fa2 && (pos0 + M >= QSA_SPARSE_CUTOFF);
         if ((pos0 + M >= QSA_SPARSE_CUTOFF) && (use_sparse_qsa != 0) && !sparse_live && !warned_missing_sparse) {
             fprintf(stderr, "Warning: sequence length %u >= %u but sparse QSA indexer/FA2 kernels or weights unavailable; running dense attention\n",
@@ -1534,7 +1860,7 @@ struct Qwen4SpecEngine {
         bool is_bucket = (M <= 16u) || (M == 24u) || (M == 32u) || (M == 48u) || (M == 64u) || (M == 96u) || (M == 128u);
         bool use_graph = !sparse_live && is_bucket && ((save_for_commit && run_lm_head) || ((M == 64u || M == 128u) && !save_for_commit && !run_lm_head));
         if (use_graph) {
-            uint32_t key = (M << 7) | ((uint32_t)(prefill_fp32 != 0) << 6) | ((uint32_t)(use_fp32_gdn_state != 0) << 5) |
+            uint32_t key = ((uint32_t)skip_qsa_idx << 18) | (M << 7) | ((uint32_t)(prefill_fp32 != 0) << 6) | ((uint32_t)(use_fp32_gdn_state != 0) << 5) |
                            ((uint32_t)need_mtp_x4 << 4) | ((uint32_t)capture_df_taps << 3) |
                            ((uint32_t)run_lm_head << 2) | ((uint32_t)save_for_commit << 1) | (uint32_t)state_parity;
             auto it = batch_graphs.find(key);
@@ -1565,9 +1891,14 @@ struct Qwen4SpecEngine {
     }
 
     void run_target_tree(uint32_t M, uint32_t pos0, int32_t* out_toks) {
-        CU_CHECK(cuMemcpyHtoDAsync(d_pos, &pos0, 4, stream));
+        if (h_stage && (opt9_mask & 0x800)) {
+            h_stage->pos0_verify = pos0;
+            CU_CHECK(cuMemcpyHtoDAsync(d_pos, &h_stage->pos0_verify, 4, stream));
+        } else {
+            CU_CHECK(cuMemcpyHtoDAsync(d_pos, &pos0, 4, stream));
+        }
         uint32_t br2 = (tree_max_branches <= 2) ? 1u : 0u;
-        uint32_t key = (1u << 16) | (br2 << 17) | (M << 7) | ((uint32_t)(use_fp32_gdn_state != 0) << 5) |
+        uint32_t key = ((uint32_t)skip_qsa_idx << 18) | (br2 << 17) | (1u << 16) | (M << 7) | ((uint32_t)(use_fp32_gdn_state != 0) << 5) |
                        (1u << 3) | (1u << 2) | (1u << 1) | (uint32_t)state_parity;
         auto it = batch_graphs.find(key);
         if (it == batch_graphs.end()) {
@@ -1584,10 +1915,16 @@ struct Qwen4SpecEngine {
         }
         CU_CHECK(cuGraphLaunch(it->second, stream));
         idx_k_end_valid = false;
-        uint64_t bks[16];
-        CU_CHECK(cuMemcpyDtoHAsync(bks, db_lm_bestkey, (uint64_t)M * 8ULL, stream));
-        CU_CHECK(cuStreamSynchronize(stream));
-        for (uint32_t i = 0; i < M; ++i) out_toks[i] = decode_bestkey_tok(bks[i]);
+        if (h_stage && (opt9_mask & 0x800)) {
+            CU_CHECK(cuMemcpyDtoHAsync(h_stage->bks, db_lm_bestkey, (uint64_t)M * 8ULL, stream));
+            CU_CHECK(cuStreamSynchronize(stream));
+            for (uint32_t i = 0; i < M; ++i) out_toks[i] = decode_bestkey_tok(h_stage->bks[i]);
+        } else {
+            uint64_t bks[16];
+            CU_CHECK(cuMemcpyDtoHAsync(bks, db_lm_bestkey, (uint64_t)M * 8ULL, stream));
+            CU_CHECK(cuStreamSynchronize(stream));
+            for (uint32_t i = 0; i < M; ++i) out_toks[i] = decode_bestkey_tok(bks[i]);
+        }
     }
 
     // ================= HIGH-SPEED ALIASED PREFILL (M up to 2048/4096) =================
@@ -1953,7 +2290,7 @@ struct Qwen4SpecEngine {
                 for (int i = 0; i < 10; ++i) {
                     std::swap(d_idx_k_partial[i], d_idx_k_partial_end[i]);
                 }
-            } else if (has_qsa_idx && fn_qsa_idx_prep) {
+            } else if (has_qsa_idx && fn_qsa_idx_prep && !skip_qsa_idx) {
                 for (int l = 3; l < 40; l += 4) {
                     int qi = layers[l].qsa_idx;
                     run_qsa_idx_compress(l, d_sav_idx_raw[qi], db_idx_q, d_idx_k_partial[qi], M, pos0, 1u);
@@ -1962,7 +2299,8 @@ struct Qwen4SpecEngine {
             std::swap(d_ple_conv_st, d_ple_conv_end);
             state_parity ^= 1;
         } else if (n_acc <= 8u) {
-            bool graph_idx = has_qsa_idx && (df_fast != 0) && (fn_qsa_idx_prep_ptr != nullptr);
+            bool do_idx = has_qsa_idx && (fn_qsa_idx_prep != nullptr) && !skip_qsa_idx;
+            bool graph_idx = do_idx && (df_fast != 0) && (fn_qsa_idx_prep_ptr != nullptr);
             if (graph_idx) {
                 CU_CHECK(cuMemcpyHtoDAsync(df_pos_append, &pos0, 4, stream));
             }
@@ -1992,7 +2330,7 @@ struct Qwen4SpecEngine {
                 it = commit_graphs.find(ckey);
             }
             CU_CHECK(cuGraphLaunch(it->second, stream));
-            if (!graph_idx && has_qsa_idx && fn_qsa_idx_prep) {
+            if (!graph_idx && do_idx) {
                 for (int l = 3; l < 40; l += 4) {
                     int qi = layers[l].qsa_idx;
                     run_qsa_idx_compress(l, d_sav_idx_raw[qi], db_idx_q, d_idx_k_partial[qi], n_acc, pos0, 1u);
@@ -2007,7 +2345,7 @@ struct Qwen4SpecEngine {
             void* ap[] = {&d_ple_x4_snap, &d_ple_kv_sav, &d_ple_nk, &d_ple_nq, &d_ple_nc, &d_ple_conv1d, &d_ple_conv_st, &d_ple_conv_end, &n_acc};
             launch(b_ple_gate_conv, 4u, 256u, ap);
             CU_CHECK(cuMemcpyDtoDAsync(d_ple_conv_st, d_ple_conv_end, 8192ULL * 9ULL * 4ULL, stream));
-            if (has_qsa_idx && fn_qsa_idx_prep) {
+            if (has_qsa_idx && fn_qsa_idx_prep && !skip_qsa_idx) {
                 for (int l = 3; l < 40; l += 4) {
                     int qi = layers[l].qsa_idx;
                     run_qsa_idx_compress(l, d_sav_idx_raw[qi], db_idx_q, d_idx_k_partial[qi], n_acc, pos0, 1u);
@@ -2028,13 +2366,19 @@ struct Qwen4SpecEngine {
 
     void commit_tree_state(const uint32_t* h_tree_toks, const uint32_t* win_path, uint32_t n_acc, bool off_spine) {
         uint32_t pos0 = (uint32_t)cur_pos;
-        CU_CHECK(cuMemcpyHtoDAsync(d_tree_win_path, win_path, (uint64_t)n_acc * 4ULL, stream));
+        if (h_stage && (opt9_mask & 0x800) && n_acc <= 16u) {
+            memcpy(h_stage->win_path, win_path, (size_t)n_acc * 4);
+            CU_CHECK(cuMemcpyHtoDAsync(d_tree_win_path, h_stage->win_path, (uint64_t)n_acc * 4ULL, stream));
+        } else {
+            CU_CHECK(cuMemcpyHtoDAsync(d_tree_win_path, win_path, (uint64_t)n_acc * 4ULL, stream));
+        }
+        bool do_idx = has_qsa_idx && (fn_qsa_idx_prep != nullptr) && !skip_qsa_idx;
         if (off_spine) {
             for (int qi = 0; qi < 10; ++qi) {
                 void* ak[] = {&d_kv_k[qi], &d_kv_v[qi], &d_tree_win_path, &pos0, &n_acc};
                 launch(t_qsa_kv_compact, 2u, 256u, ak);
             }
-            if (has_qsa_idx && fn_qsa_idx_prep && u_compact_rows_16b) {
+            if (do_idx && u_compact_rows_16b) {
                 uint32_t rv_idx = 160u; // 640 f32 = 2560 B = 160 * 16 B
                 for (int qi = 0; qi < 10; ++qi) {
                     void* ac[] = {&d_sav_idx_raw[qi], &d_tree_win_path, &n_acc, &rv_idx};
@@ -2047,20 +2391,36 @@ struct Qwen4SpecEngine {
                 launch(u_compact_rows_16b, 5u, 256u, at);
             }
         }
-        bool graph_idx = has_qsa_idx && (df_fast != 0) && (fn_qsa_idx_prep_ptr != nullptr);
+        bool graph_idx = do_idx && (df_fast != 0) && (fn_qsa_idx_prep_ptr != nullptr);
         if (graph_idx) {
-            CU_CHECK(cuMemcpyHtoDAsync(df_pos_append, &pos0, 4, stream));
+            if (h_stage && (opt9_mask & 0x800)) {
+                h_stage->pos0_commit = pos0;
+                CU_CHECK(cuMemcpyHtoDAsync(df_pos_append, &h_stage->pos0_commit, 4, stream));
+            } else {
+                CU_CHECK(cuMemcpyHtoDAsync(df_pos_append, &pos0, 4, stream));
+            }
         }
         uint32_t ckey = (n_acc << 3) | ((uint32_t)graph_idx << 2) | ((uint32_t)(use_fp32_gdn_state != 0) << 1) | (uint32_t)state_parity;
         auto it = tree_commit_graphs.find(ckey);
         if (it == tree_commit_graphs.end()) {
             CUgraph g = nullptr; CUgraphExec ge = nullptr;
             CU_CHECK(cuStreamBeginCapture(stream, CU_STREAM_CAPTURE_MODE_GLOBAL));
-            for (int i = 0; i < 30; ++i) {
-                void* ac[] = {&d_sav_qkvz[i], &d_gdn_conv[i], &d_tree_win_path, &n_acc};
-                launch(t_gdn_conv_commit, 64u, 128u, ac);
-                run_gdn_recur_tree(d_gdn_state[i], d_gdn_state[i], d_sav_q[i], d_sav_k[i], d_sav_v[i],
-                                   d_sav_dec[i], d_sav_bet[i], 0ULL, 0ULL, 0ULL, d_tree_win_path, n_acc);
+            CUfunction cm_all = ((opt9_mask & 0x001) && d_gdn_state_tbl[state_parity] && d_const_u32 && n_acc <= 16u)
+                              ? (use_fp32_gdn_state ? o9_gdn_commit_f32 : o9_gdn_commit_bf16) : nullptr;
+            if (cm_all) {
+                CUdeviceptr nacc_ptr = d_const_u32 + (uint64_t)n_acc * 4ULL;
+                CUdeviceptr st_tbl = d_gdn_state_tbl[state_parity];
+                CUdeviceptr cv_tbl = d_gdn_conv_tbl[state_parity];
+                void* ac[] = {&st_tbl, &cv_tbl, &d_sav_qkvz_tbl, &d_sav_q_tbl, &d_sav_k_tbl, &d_sav_v_tbl,
+                              &d_sav_dec_tbl, &d_sav_bet_tbl, &d_tree_win_path, &nacc_ptr};
+                launch(cm_all, 960u, 512u, ac);
+            } else {
+                for (int i = 0; i < 30; ++i) {
+                    void* ac[] = {&d_sav_qkvz[i], &d_gdn_conv[i], &d_tree_win_path, &n_acc};
+                    launch(t_gdn_conv_commit, 64u, 128u, ac);
+                    run_gdn_recur_tree(d_gdn_state[i], d_gdn_state[i], d_sav_q[i], d_sav_k[i], d_sav_v[i],
+                                       d_sav_dec[i], d_sav_bet[i], 0ULL, 0ULL, 0ULL, d_tree_win_path, n_acc);
+                }
             }
             {
                 CUdeviceptr nullp = 0ULL;
@@ -2082,7 +2442,7 @@ struct Qwen4SpecEngine {
             it = tree_commit_graphs.find(ckey);
         }
         CU_CHECK(cuGraphLaunch(it->second, stream));
-        if (!graph_idx && has_qsa_idx && fn_qsa_idx_prep) {
+        if (!graph_idx && do_idx) {
             for (int l = 3; l < 40; l += 4) {
                 int qi = layers[l].qsa_idx;
                 run_qsa_idx_compress(l, d_sav_idx_raw[qi], db_idx_q, d_idx_k_partial[qi], n_acc, pos0, 1u);
@@ -2093,10 +2453,16 @@ struct Qwen4SpecEngine {
         size_t sz = token_hist.size();
         h2[0] = (sz >= 2) ? (uint32_t)token_hist[sz - 2] : eos_id;
         h2[1] = (sz >= 1) ? (uint32_t)token_hist[sz - 1] : eos_id;
-        CU_CHECK(cuMemcpyHtoDAsync(d_ple_hist, h2, 8, stream));
         cur_pos += (int)n_acc;
         uint32_t upos = (uint32_t)cur_pos;
-        CU_CHECK(cuMemcpyHtoDAsync(d_pos, &upos, 4, stream));
+        if (h_stage && (opt9_mask & 0x800)) {
+            h_stage->h2[0] = h2[0]; h_stage->h2[1] = h2[1]; h_stage->upos = upos;
+            CU_CHECK(cuMemcpyHtoDAsync(d_ple_hist, h_stage->h2, 8, stream));
+            CU_CHECK(cuMemcpyHtoDAsync(d_pos, &h_stage->upos, 4, stream));
+        } else {
+            CU_CHECK(cuMemcpyHtoDAsync(d_ple_hist, h2, 8, stream));
+            CU_CHECK(cuMemcpyHtoDAsync(d_pos, &upos, 4, stream));
+        }
     }
 
     // ================= BARE-METAL PTX DFLASH2 DRAFTER (MODE == 3) =================
@@ -2104,7 +2470,12 @@ struct Qwen4SpecEngine {
         if (M == 0u) return;
         if ((uint64_t)pos0 + (uint64_t)M > (uint64_t)max_seq) return;
         if (taps_ptr == db_df_taps && M <= 16u && df_fast && df_ctx_kv_nr_ptr) {
-            CU_CHECK(cuMemcpyHtoDAsync(df_pos_append, &pos0, 4, stream));
+            if (h_stage && (opt9_mask & 0x800)) {
+                h_stage->df_pos_append = pos0;
+                CU_CHECK(cuMemcpyHtoDAsync(df_pos_append, &h_stage->df_pos_append, 4, stream));
+            } else {
+                CU_CHECK(cuMemcpyHtoDAsync(df_pos_append, &pos0, 4, stream));
+            }
             auto it = df_append_graphs.find(M);
             if (it == df_append_graphs.end()) {
                 uint32_t m_blks = (M + 15u) / 16u;
@@ -2163,6 +2534,9 @@ struct Qwen4SpecEngine {
         bool use_w4_mlp = (df_w4 >= 1) && (d_df_w4_arena != 0);
         bool use_w4_attn = (df_w4 >= 2) && (d_df_w4_arena != 0);
         uint32_t gqa_ns = (uint32_t)std::max(1, std::min(32, df_gqa_splits));
+        bool df_cs = ((opt9_mask & 0x080) != 0);
+        CUfunction fn_df_w4 = (df_cs && o9_w4_cs) ? o9_w4_cs : b_gemm_w4;
+        CUfunction fn_df_w8 = (df_cs && o9_w8_cs) ? o9_w8_cs : b_gemm_w8;
 
         // Deterministic split-K overwrites outputs directly (all 20 cuMemsetD8Async calls removed!)
         for (int dl = 0; dl < 5; ++dl) {
@@ -2171,10 +2545,10 @@ struct Qwen4SpecEngine {
             { void* a[] = {&df_normed, &DL.attn_conv_base, &df_conv_coeff, &df_conv_in}; launch(use_cp_fast ? df_conv_prep_fast : df_conv_prep, use_cp_fast ? 4u : 8u, use_cp_fast ? 128u : 256u, a, 8u); }
             if (use_w4_attn) {
                 void* a[] = {&DL.qkv_w4, &DL.qkv_s4, &df_conv_in, &df_qkv, &M8, &nt320, &kt16};
-                launch(b_gemm_w4, 80u, 128u, a, m_blks);
+                launch(fn_df_w4, 80u, 128u, a, m_blks);
             } else {
                 void* a[] = {&DL.qkv_w, &DL.qkv_s, &df_conv_in, &df_qkv, &M8, &nt320, &kt16, &u0};
-                launch(b_gemm_w8, 80u, 128u, a, m_blks);
+                launch(fn_df_w8, 80u, 128u, a, m_blks);
             }
             { void* a[] = {&df_qkv, &DL.q_norm, &DL.k_norm, &df_cos, &df_sin, &df_pos, &df_q, &df_blk_k, &df_blk_v}; launch(df_qkv_nr_blk, 18u, 64u, a, 8u); }
             if (use_gqa_mma) {
@@ -2194,10 +2568,10 @@ struct Qwen4SpecEngine {
             { void* a[] = {&df_normed, &DL.mlp_conv_base, &df_conv_coeff, &df_conv_in}; launch(use_cp_fast ? df_conv_prep_fast : df_conv_prep, use_cp_fast ? 4u : 8u, use_cp_fast ? 128u : 256u, a, 8u); }
             if (use_w4_mlp) {
                 void* a[] = {&DL.gu_w4, &DL.gu_s4, &df_conv_in, &df_mlp_gu, &M8, &nt1536, &kt16};
-                launch(b_gemm_w4, 384u, 128u, a, m_blks);
+                launch(fn_df_w4, 384u, 128u, a, m_blks);
             } else {
                 void* a[] = {&DL.gu_w, &DL.gu_s, &df_conv_in, &df_mlp_gu, &M8, &nt1536, &kt16, &u0};
-                launch(b_gemm_w8, 384u, 128u, a, m_blks);
+                launch(fn_df_w8, 384u, 128u, a, m_blks);
             }
             { void* a[] = {&df_mlp_gu, &df_mlp_inter, &inter6144}; launch(b_silu_mul, 24u, 256u, a, 8u); }
             if (use_w4_mlp) {
@@ -2213,7 +2587,13 @@ struct Qwen4SpecEngine {
         CUdeviceptr hid_1_7 = df_hid + 8192ULL;
         { void* a[] = {&hid_1_7, &df.norm, &df_out_f16}; launch(df_rmsnorm, 7u, 256u, a); }
         { void* a[] = {&df_out_f16, &db_lm_sumx, &db_lm_hnorm, &db_lm_bestkey, &db_lm_surv_ids}; launch(b_lm_prep, 7u, 256u, a); }
-        if (df_lm_fused && df_lm_screen_topk && df_topk_merge_any && df_rescore_from_vals) {
+        if ((opt9_mask & 0x100) && has_df_short && df_use_short_step && df_topk_merge_any && df_rescore_from_vals) {
+            uint32_t G = (uint32_t)std::max(1, std::min(656, df_short_g));
+            uint32_t ks = lm_short_k_alloc, nts = lm_short_nt_alloc;
+            { void* a[] = {&d_lm_short_hi4, &d_lm_short_s, &d_lm_short_ids, &df_out_f16, &db_lm_sumx, &df_s1_vals, &df_s1_ids, &M7, &ks, &nts}; launch(o9_df_lm_short, G, 128u, a); }
+            { void* a[] = {&df_s1_vals, &df_s1_ids, &df_cand_vals, &df_cand_ids, &G}; launch(df_topk_merge_any, 7u, 256u, a); }
+            { void* a[] = {&d_lm_lo4, &d_lm_s, &df_out_f16, &db_lm_sumx, &df_cand_ids, &df_cand_vals, &M7}; launch(df_rescore_from_vals, M7, 256u, a); }
+        } else if (df_lm_fused && df_lm_screen_topk && df_topk_merge_any && df_rescore_from_vals) {
             uint32_t G = (uint32_t)std::max(1, std::min(656, df_lm_g));
             { void* a[] = {&d_lm_hi4, &d_lm_s, &df_out_f16, &db_lm_sumx, &df_s1_vals, &df_s1_ids, &M7, &nt_lm}; launch(df_lm_screen_topk, G, 128u, a); }
             { void* a[] = {&df_s1_vals, &df_s1_ids, &df_cand_vals, &df_cand_ids, &G}; launch(df_topk_merge_any, 7u, 256u, a); }
@@ -2230,13 +2610,26 @@ struct Qwen4SpecEngine {
         if (build_tree && has_tree_spec) {
             float tcb = tree_c_base, tct = tree_c_tok;
             { void* a[] = {&df_out_f16, &df.sel_proj, &d_df_hp}; launch(t_df_sel_proj, 32u, 256u, a); }
-            {
+            if ((opt9_mask & 0x2000) && o9_df_lattice_cal) {
+                float bl = tree_beta_log, bb = tree_beta_bilin, ctb = tree_c_tok_branch;
+                void* a[] = {
+                    &d_df_hp, &df.sel_pred, &df.sel_succ, &df_cand_vals, &df_cand_ids, &df_blk_toks,
+                    &d_tree_toks, &d_tree_parent, &d_tree_depth, &d_tree_ancmask, &d_tree_save_slot, &d_tree_load_slot,
+                    &d_tree_spine, &d_tree_out_m, &m_max, &max_br, &tcb, &tct,
+                    &bl, &bb, &ctb, &d_tree_ptail, &d_tree_egain
+                };
+                launch(o9_df_lattice_cal, 1u, 256u, a);
+            } else {
                 void* a[] = {
                     &d_df_hp, &df.sel_pred, &df.sel_succ, &df_cand_vals, &df_cand_ids, &df_blk_toks,
                     &d_tree_toks, &d_tree_parent, &d_tree_depth, &d_tree_ancmask, &d_tree_save_slot, &d_tree_load_slot,
                     &d_tree_spine, &d_tree_out_m, &m_max, &max_br, &tcb, &tct
                 };
                 launch(t_df_lattice, 1u, 256u, a);
+            }
+            if ((opt9_mask & 0x200) && has_lm_hi2 && u_tree_seed_toks && d_tree_seed_toks) {
+                void* as[] = {&d_tree_toks, &d_tree_parent, &d_tree_depth, &d_tree_out_m, &df_cand_ids, &d_tree_seed_toks};
+                launch(u_tree_seed_toks, 1u, 16u, as);
             }
         } else {
         { void* a[] = {&df_out_f16, &df.sel_proj, &df.sel_pred, &df.sel_succ, &df_cand_vals, &df_cand_ids, &df_blk_toks, &df_out_toks}; launch(df_cand_sel, 1u, 256u, a); }
@@ -2250,31 +2643,44 @@ struct Qwen4SpecEngine {
     }
 
     uint32_t run_df_draft_tree(int32_t anchor_tok, uint32_t ctx_len, uint32_t m_max, uint32_t max_br,
-                               uint32_t* h_toks, uint32_t* h_parent) {
-        int32_t toks8[8] = {
-            anchor_tok, (int32_t)DF_MASK_TOK, (int32_t)DF_MASK_TOK, (int32_t)DF_MASK_TOK,
-            (int32_t)DF_MASK_TOK, (int32_t)DF_MASK_TOK, (int32_t)DF_MASK_TOK, (int32_t)DF_MASK_TOK
-        };
-        CU_CHECK(cuMemcpyHtoDAsync(df_blk_toks, toks8, 32, stream));
-        CU_CHECK(cuMemcpyHtoDAsync(df_pos, &ctx_len, 4, stream));
-        uint32_t key = (m_max << 4) | (max_br & 0xFu);
+                               uint32_t* h_toks, uint32_t* h_parent, bool use_short = true) {
+        if (h_stage && (opt9_mask & 0x800)) {
+            h_stage->df_toks8[0] = anchor_tok;
+            for (int i = 1; i < 8; ++i) h_stage->df_toks8[i] = (int32_t)DF_MASK_TOK;
+            h_stage->df_pos = ctx_len;
+            CU_CHECK(cuMemcpyHtoDAsync(df_blk_toks, h_stage->df_toks8, 32, stream));
+            CU_CHECK(cuMemcpyHtoDAsync(df_pos, &h_stage->df_pos, 4, stream));
+        } else {
+            int32_t toks8[8] = {
+                anchor_tok, (int32_t)DF_MASK_TOK, (int32_t)DF_MASK_TOK, (int32_t)DF_MASK_TOK,
+                (int32_t)DF_MASK_TOK, (int32_t)DF_MASK_TOK, (int32_t)DF_MASK_TOK, (int32_t)DF_MASK_TOK
+            };
+            CU_CHECK(cuMemcpyHtoDAsync(df_blk_toks, toks8, 32, stream));
+            CU_CHECK(cuMemcpyHtoDAsync(df_pos, &ctx_len, 4, stream));
+        }
+        bool eff_short = use_short && has_df_short && ((opt9_mask & 0x100) != 0);
+        uint32_t key = ((uint32_t)eff_short << 12) | (m_max << 4) | (max_br & 0xFu);
         auto it = df_tree_draft_graphs.find(key);
         if (it == df_tree_draft_graphs.end()) {
+            df_use_short_step = eff_short;
             CUgraph g = nullptr; CUgraphExec ge = nullptr;
             CU_CHECK(cuStreamBeginCapture(stream, CU_STREAM_CAPTURE_MODE_GLOBAL));
             enqueue_df_draft_body(/*build_tree=*/true, m_max, max_br);
             CU_CHECK(cuStreamEndCapture(stream, &g));
             CU_CHECK(cuGraphInstantiate(&ge, g, 0));
             cuGraphDestroy(g);
+            df_use_short_step = false;
             df_tree_draft_graphs[key] = ge;
             it = df_tree_draft_graphs.find(key);
         }
         CU_CHECK(cuGraphLaunch(it->second, stream));
-        uint32_t meta[104];
-        CU_CHECK(cuMemcpyDtoHAsync(meta, d_tree_meta, sizeof(meta), stream));
+        uint32_t* meta_dst = (h_stage && (opt9_mask & 0x800)) ? h_stage->tree_meta : nullptr;
+        uint32_t meta_stack[104];
+        if (!meta_dst) meta_dst = meta_stack;
+        CU_CHECK(cuMemcpyDtoHAsync(meta_dst, d_tree_meta, 104 * sizeof(uint32_t), stream));
         CU_CHECK(cuStreamSynchronize(stream));
-        for (int i = 0; i < 16; ++i) { h_toks[i] = meta[i]; h_parent[i] = meta[16 + i]; }
-        uint32_t out_m = meta[103];
+        for (int i = 0; i < 16; ++i) { h_toks[i] = meta_dst[i]; h_parent[i] = meta_dst[16 + i]; }
+        uint32_t out_m = meta_dst[103];
         if (out_m < 1u) out_m = 1u;
         if (out_m > m_max) out_m = m_max;
         return out_m;
@@ -2847,6 +3253,12 @@ Qwen4SpecEngine* q4s_create(
 
     auto* E = new Qwen4SpecEngine();
     CU_CHECK(cuDeviceGet(&E->dev, dev_id));
+    if (read_env_int("AASM_CTX_SPIN", 1) != 0) {
+        unsigned int pflags = 0; int pactive = 0;
+        if (cuDevicePrimaryCtxGetState(E->dev, &pflags, &pactive) == CUDA_SUCCESS && !pactive) {
+            (void)cuDevicePrimaryCtxSetFlags(E->dev, (pflags & ~CU_CTX_SCHED_MASK) | CU_CTX_SCHED_SPIN);
+        }
+    }
     CU_CHECK(cuDevicePrimaryCtxRetain(&E->ctx, E->dev));
     CU_CHECK(cuCtxSetCurrent(E->ctx));
     CU_CHECK(cuStreamCreate(&E->stream, CU_STREAM_NON_BLOCKING));
@@ -2862,7 +3274,7 @@ Qwen4SpecEngine* q4s_create(
     E->use_sparse_qsa = read_env_int("AASM_SPARSE_QSA", 1) != 0 ? 1 : 0;
     E->profile_phases = read_env_int("AASM_PROFILE", 0) != 0 ? 1 : 0;
     E->verify_use_pf = read_env_int("AASM_VERIFY_PF", 1) != 0 ? 1 : 0;
-    E->verify_pf_min = read_env_int("AASM_VERIFY_PF_MIN", 64);
+    E->verify_pf_min = read_env_int("AASM_VERIFY_PF_MIN", 96);
     E->df_trim_enabled = read_env_int("AASM_DF_TRIM", 1) != 0 ? 1 : 0;
     E->batch_fast = read_env_int("AASM_BATCH_FAST", 1) != 0 ? 1 : 0;
     E->batch_fast_mask = read_env_int("AASM_BF_MASK", E->batch_fast ? 0x2FF5F : 0);
@@ -2877,6 +3289,17 @@ Qwen4SpecEngine* q4s_create(
     E->tree_m_max = std::max(2, std::min(16, read_env_int("AASM_TREE_M_MAX", 12)));
     E->tree_max_branches = std::max(0, std::min(4, read_env_int("AASM_TREE_MAX_BR", 2)));
     if (const char* s = getenv("AASM_TREE_C_TOK")) E->tree_c_tok = strtof(s, nullptr);
+    E->tree_c_tok_branch = E->tree_c_tok;
+    if (const char* s = getenv("AASM_TREE_C_BASE")) E->tree_c_base = strtof(s, nullptr);
+    if (const char* s = getenv("AASM_TREE_BETA_LOG")) E->tree_beta_log = strtof(s, nullptr);
+    if (const char* s = getenv("AASM_TREE_BETA_BILIN")) E->tree_beta_bilin = strtof(s, nullptr);
+    if (const char* s = getenv("AASM_TREE_C_TOK_BR")) E->tree_c_tok_branch = strtof(s, nullptr);
+    E->opt9_mask = read_env_int("AASM_OPT9_MASK", 0x7D25);
+    E->dense_w4 = std::max(0, std::min(2, read_env_int("AASM_DENSE_W4", 0)));
+    E->df_short_k = std::max(0, std::min((int)VOCAB_SIZE, read_env_int("AASM_DF_SHORT_K", 98304)));
+    E->df_short_g = std::max(1, std::min(656, read_env_int("AASM_DF_SHORT_G", 164)));
+    E->lm_hi2_noapprox = read_env_int("AASM_LM_HI2_NOAPPROX", 1) != 0 ? 1 : 0;
+    E->lm_hi2_cap = std::max(4096, std::min(262144, read_env_int("AASM_LM_HI2_CAP", 65536)));
 
     auto gf = [](CUmodule m, const char* n) -> CUfunction {
         CUfunction f = nullptr;
@@ -2898,6 +3321,7 @@ Qwen4SpecEngine* q4s_create(
         E->u_unpack_bk_tok = gf_opt(E->mod_util, "q4s_unpack_bk_tok");
         E->u_df_trim_k = gf_opt(E->mod_util, "q4s_df_trim_k");
         E->u_compact_rows_16b = gf_opt(E->mod_util, "q4s_compact_rows_16b");
+        E->u_tree_seed_toks = gf_opt(E->mod_util, "q4s_tree_seed_toks");
     } else {
         fprintf(stderr, "Warning: failed to load embedded utility PTX module\n");
     }
@@ -3003,6 +3427,42 @@ Qwen4SpecEngine* q4s_create(
     E->has_tree_spec = (E->t_df_sel_proj && E->t_df_lattice && E->t_ple_lookup && E->t_ple_gate_conv &&
                         E->t_gdn_pre && E->t_gdn_conv_commit && E->t_gdn_recur_bf16 && E->t_gdn_recur_f32 &&
                         E->t_qsa_pre && E->t_qsa_attn && E->t_qsa_kv_compact && E->u_compact_rows_16b);
+    E->o9_gdn_commit_bf16 = gf_opt(E->mod_batch, "gdn_tree_commit_all30_bf16");
+    E->o9_gdn_commit_f32 = gf_opt(E->mod_batch, "gdn_tree_commit_all30_f32");
+    E->o9_gdn_rg2_bf16 = gf_opt(E->mod_batch, "gdn_delta_recur_gnorm_tree2_bf16");
+    E->o9_gdn_rg2_f32 = gf_opt(E->mod_batch, "gdn_delta_recur_gnorm_tree2_f32");
+    E->o9_gdn_rg_bf16 = gf_opt(E->mod_batch, "gdn_delta_recur_gnorm_tree_bf16");
+    E->o9_gdn_rg_f32 = gf_opt(E->mod_batch, "gdn_delta_recur_gnorm_tree_f32");
+    E->o9_router_fused = gf_opt(E->mod_batch, "router_gemv_topk_group_m16");
+    E->o9_hc_cn_dn = gf_opt(E->mod_batch, "hc_cn_down_fused_m16");
+    E->o9_hc_all = gf_opt(E->mod_batch, "hc_cn_down_up_fused_m16");
+    E->o9_w4_sk_fused = gf_opt(E->mod_batch, "gemm_w4_mma_sk_det_fused");
+    E->o9_w4_cs = gf_opt(E->mod_batch, "gemm_w4_mma_cs_m16");
+    E->o9_w8_cs = gf_opt(E->mod_batch, "gemm_w8_mma_cs_m16");
+    E->o9_hc_up_wave_w4 = gf_opt(E->mod_batch, "hc_up_mix_mma_wave_w4");
+    E->o9_moe_w13_f16 = gf_opt(E->mod_batch, "moe_w13_dedup_mma_f16_cs");
+    E->o9_moe_w2_f16 = gf_opt(E->mod_batch, "moe_w2_dedup_mma_slots_f16_cs");
+    E->o9_pack_short = gf_opt(E->mod_batch, "pack_lm_shortlist_from_hi4");
+    E->o9_df_lm_short = gf_opt(E->mod_batch, "df_lm_screen_m7_shortlist_topk16");
+    E->o9_pack_hi2 = gf_opt(E->mod_batch, "pack_lm_hi2_mid2_from_hi4");
+    E->o9_lm_seed = gf_opt(E->mod_batch, "lm_head_seed_exact_m16");
+    E->o9_lm_hi2_scan = gf_opt(E->mod_batch, "lm_head_hi2_screen_scan_m16");
+    E->o9_lm_hi2_ref = gf_opt(E->mod_batch, "lm_head_hi2_refine_list");
+    E->o9_lm_hi2_fb = gf_opt(E->mod_batch, "lm_head_hi2_fallback_cond_m16");
+    E->o9_df_lattice_cal = gf_opt(E->mod_batch, "df_lattice_build_m16_cal");
+    {
+        int coop = 0, sms = 0;
+        if (cuDeviceGetAttribute(&coop, CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH, E->dev) == CUDA_SUCCESS && coop &&
+            cuDeviceGetAttribute(&sms, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, E->dev) == CUDA_SUCCESS && sms > 0) {
+            int bpm = 0;
+            if (E->o9_hc_all && cuOccupancyMaxActiveBlocksPerMultiprocessor(&bpm, E->o9_hc_all, 128, 0) == CUDA_SUCCESS) {
+                E->can_coop_hc_all = ((int64_t)bpm * sms >= 82);
+            }
+            if (E->o9_hc_cn_dn && cuOccupancyMaxActiveBlocksPerMultiprocessor(&bpm, E->o9_hc_cn_dn, 128, 0) == CUDA_SUCCESS) {
+                E->can_coop_hc_dn = ((int64_t)bpm * sms >= 72);
+            }
+        }
+    }
     E->b_mtp_pre_norm = gf(E->mod_batch, "mtp_pre_fc_norm_batch");
     E->b_mtp_combine = gf(E->mod_batch, "mtp_combine_x4_batch");
     auto apply_bf = [&](int mask) {
@@ -3530,6 +3990,11 @@ Qwen4SpecEngine* q4s_create(
     uint64_t o_dfcv = A(7 * 16 * 4), o_dfcid = A(7 * 16 * 4), o_dfbt = A(32), o_dfp = A(4), o_dfot = A(32);
     uint64_t o_dfpo = A(32ULL * 8ULL * 16ULL * 128ULL * 4ULL), o_dfpml = A(32ULL * 8ULL * 16ULL * 2ULL * 4ULL), o_dfpa = A(4ULL);
     uint64_t o_tmeta = A(104ULL * 4ULL), o_twp = A(16ULL * 4ULL), o_dfhp = A(7ULL * 256ULL * 4ULL), o_pgvn = A(16ULL * 4ULL * 2048ULL * 4ULL);
+    uint64_t o_gst0 = A(30ULL * 8ULL), o_gst1 = A(30ULL * 8ULL), o_gct0 = A(30ULL * 8ULL), o_gct1 = A(30ULL * 8ULL);
+    uint64_t o_sqt = A(30ULL * 8ULL), o_sqt_q = A(30ULL * 8ULL), o_skt = A(30ULL * 8ULL), o_svt = A(30ULL * 8ULL);
+    uint64_t o_sdt = A(30ULL * 8ULL), o_sbt = A(30ULL * 8ULL);
+    uint64_t o_cu32 = A(17ULL * 4ULL), o_hccn = A(4ULL), o_hcdn = A(4ULL), o_rcnt = A(4ULL);
+    uint64_t o_tseed = A(16ULL * 4ULL), o_tpt = A(4ULL), o_teg = A(4ULL);
 
     fprintf(stderr, "State + Verify Scratch Arena = %.1f MiB (gdn_fp32=%d, det_sk=%d, det_moe=%d, tree=%d, ple_scale=%.12f)\n",
             cur / (1024.0 * 1024.0), E->use_fp32_gdn_state, (int)E->has_det_sk, (int)E->has_det_moe, (int)E->has_tree_spec, (double)E->ple_scale);
@@ -3622,6 +4087,34 @@ Qwen4SpecEngine* q4s_create(
     E->d_tree_save_slot=B+o_tmeta+256ULL; E->d_tree_load_slot=B+o_tmeta+320ULL;
     E->d_tree_spine=B+o_tmeta+384ULL; E->d_tree_out_m=B+o_tmeta+412ULL;
     E->d_tree_win_path=B+o_twp; E->d_df_hp=B+o_dfhp; E->d_ple_gvn_scratch=B+o_pgvn;
+    E->d_gdn_state_tbl[0]=B+o_gst0; E->d_gdn_state_tbl[1]=B+o_gst1;
+    E->d_gdn_conv_tbl[0]=B+o_gct0; E->d_gdn_conv_tbl[1]=B+o_gct1;
+    E->d_sav_qkvz_tbl=B+o_sqt; E->d_sav_q_tbl=B+o_sqt_q; E->d_sav_k_tbl=B+o_skt;
+    E->d_sav_v_tbl=B+o_svt; E->d_sav_dec_tbl=B+o_sdt; E->d_sav_bet_tbl=B+o_sbt;
+    E->d_const_u32=B+o_cu32; E->d_hc_cnt_cn=B+o_hccn; E->d_hc_cnt_dn=B+o_hcdn; E->d_router_cnt=B+o_rcnt;
+    E->d_tree_seed_toks=B+o_tseed; E->d_tree_ptail=B+o_tpt; E->d_tree_egain=B+o_teg;
+    {
+        uint64_t t_st0[30], t_st1[30], t_cv0[30], t_cv1[30], t_qv[30], t_q[30], t_k[30], t_v[30], t_d[30], t_b[30];
+        for (int i = 0; i < 30; ++i) {
+            t_st0[i] = (uint64_t)E->d_gdn_state[i]; t_st1[i] = (uint64_t)E->d_gdn_state_end[i];
+            t_cv0[i] = (uint64_t)E->d_gdn_conv[i];  t_cv1[i] = (uint64_t)E->d_gdn_conv_end[i];
+            t_qv[i] = (uint64_t)E->d_sav_qkvz[i]; t_q[i] = (uint64_t)E->d_sav_q[i]; t_k[i] = (uint64_t)E->d_sav_k[i];
+            t_v[i] = (uint64_t)E->d_sav_v[i]; t_d[i] = (uint64_t)E->d_sav_dec[i]; t_b[i] = (uint64_t)E->d_sav_bet[i];
+        }
+        CU_CHECK(cuMemcpyHtoD(E->d_gdn_state_tbl[0], t_st0, sizeof(t_st0)));
+        CU_CHECK(cuMemcpyHtoD(E->d_gdn_state_tbl[1], t_st1, sizeof(t_st1)));
+        CU_CHECK(cuMemcpyHtoD(E->d_gdn_conv_tbl[0], t_cv0, sizeof(t_cv0)));
+        CU_CHECK(cuMemcpyHtoD(E->d_gdn_conv_tbl[1], t_cv1, sizeof(t_cv1)));
+        CU_CHECK(cuMemcpyHtoD(E->d_sav_qkvz_tbl, t_qv, sizeof(t_qv)));
+        CU_CHECK(cuMemcpyHtoD(E->d_sav_q_tbl, t_q, sizeof(t_q)));
+        CU_CHECK(cuMemcpyHtoD(E->d_sav_k_tbl, t_k, sizeof(t_k)));
+        CU_CHECK(cuMemcpyHtoD(E->d_sav_v_tbl, t_v, sizeof(t_v)));
+        CU_CHECK(cuMemcpyHtoD(E->d_sav_dec_tbl, t_d, sizeof(t_d)));
+        CU_CHECK(cuMemcpyHtoD(E->d_sav_bet_tbl, t_b, sizeof(t_b)));
+        uint32_t c17[17];
+        for (uint32_t i = 0; i <= 16u; ++i) c17[i] = i;
+        CU_CHECK(cuMemcpyHtoD(E->d_const_u32, c17, sizeof(c17)));
+    }
 
     // Allocate separate aliased prefill workspace after querying cuMemGetInfo
     if (E->prefill_ready) {
@@ -3742,6 +4235,120 @@ Qwen4SpecEngine* q4s_create(
     }
 
     // Pre-capture parity-0 B=1 CUDA graph
+    // OPT-9 optional buffers (allocated AFTER prefill arena so max_m_prefill=4096 is preserved)
+    {
+        void* hs = nullptr;
+        if (cuMemHostAlloc(&hs, sizeof(PinnedHostStage), CU_MEMHOSTALLOC_PORTABLE) == CUDA_SUCCESS) {
+            memset(hs, 0, sizeof(PinnedHostStage));
+            E->h_stage = (PinnedHostStage*)hs;
+        }
+        size_t fb = 0, tb = 0;
+        if (cuMemGetInfo(&fb, &tb) == CUDA_SUCCESS) {
+            // 1. Contiguous M<=16 hot-L2 scratch (~3.2 MiB, fits in RTX 3090 4.5 MiB persisting L2)
+            uint64_t hc = 0;
+            auto HA = [&](uint64_t n) { hc = align256(hc); uint64_t r = hc; hc += n; return r; };
+            uint64_t hx4 = HA(16ULL*32768), hxn = HA(16ULL*16384), hhcr = HA(16ULL*264*4), hinj = HA(16ULL*16);
+            uint64_t hmix = HA(16ULL*4096), hbo = HA(16ULL*8192), haf = HA(16ULL*4096*2);
+            uint64_t hrl = HA(16ULL*256*4), hsg = HA(16ULL*4), hti = HA(16ULL*32), htw = HA(16ULL*32);
+            uint64_t hce = HA(256ULL*4), hco = HA(256ULL*4), hcc = HA(256ULL*4), hsms = HA(16ULL*8*4), hnc = HA(4);
+            uint64_t hmi = HA(16ULL*8*512*2), hsi = HA(16ULL*512*2);
+            uint64_t hskp = HA(16ULL*264*32*4), hskc = HA(4096ULL*4), hms = HA(16ULL*9*2048*4);
+            hc = align256(hc);
+            if (fb > hc + 512ULL * 1024ULL * 1024ULL && cuMemAlloc(&E->d_l2_hot, hc) == CUDA_SUCCESS) {
+                CU_CHECK(cuMemsetD8(E->d_l2_hot, 0, hc));
+                E->l2_hot_bytes = hc;
+                CUdeviceptr HB = E->d_l2_hot;
+                E->hot_l2 = {HB+hx4, HB+hxn, HB+hhcr, HB+hinj, HB+hmix, HB+hbo, HB+haf,
+                             HB+hrl, HB+hsg, HB+hti, HB+htw, HB+hce, HB+hco, HB+hcc, HB+hsms, HB+hnc,
+                             HB+hmi, HB+hsi, HB+hskp, HB+hskc, HB+hms};
+                fb -= hc;
+            }
+            // 2. Hierarchical hi2+mid2+rl2_6 target LM head cache
+            if (E->o9_pack_hi2 && E->o9_lm_seed && E->o9_lm_hi2_scan && E->o9_lm_hi2_ref && E->o9_lm_hi2_fb &&
+                read_env_int("AASM_LM_HI2_PREALLOC", 0) != 0) {
+                uint64_t sz_split = (uint64_t)VOCAB_NT * 16ULL * 32ULL * 2ULL * 4ULL; // 127,139,840 B
+                uint64_t lc = 0;
+                auto LA = [&](uint64_t n) { lc = align256(lc); uint64_t r = lc; lc += n; return r; };
+                uint64_t o_h2 = LA(sz_split), o_m2 = LA(sz_split), o_r6 = LA((uint64_t)VOCAB_SIZE * 4ULL);
+                uint64_t o_sl = LA((uint64_t)E->lm_hi2_cap * 4ULL);
+                if (fb > lc + 512ULL * 1024ULL * 1024ULL && cuMemAlloc(&E->d_lm_hi2_arena, lc) == CUDA_SUCCESS) {
+                    CUdeviceptr LB = E->d_lm_hi2_arena;
+                    E->d_lm_hi2 = LB + o_h2; E->d_lm_mid2 = LB + o_m2; E->d_lm_rl2_6 = LB + o_r6; E->d_lm_hi2_slist = LB + o_sl;
+                    uint32_t nt_lm = VOCAB_NT;
+                    void* ap[] = {&E->d_lm_hi4, &E->d_lm_lo4, &E->d_lm_s, &E->d_lm_hi2, &E->d_lm_mid2, &E->d_lm_rl2_6, &nt_lm};
+                    E->launch(E->o9_pack_hi2, 656u, 128u, ap);
+                    CU_CHECK(cuStreamSynchronize(E->stream));
+                    E->has_lm_hi2 = true;
+                    fb -= lc;
+                }
+            }
+            // 3. DFlash2 BPE-rank frequency shortlist (0..K-33 + 32 special tokens 248044..248075)
+            if (E->df.loaded && E->df_short_k >= 1024 && E->o9_pack_short && E->o9_df_lm_short) {
+                uint32_t ks = (uint32_t)((E->df_short_k / 8) * 8);
+                uint32_t nts = (ks + 7u) / 8u;
+                uint64_t sc = 0;
+                auto SA = [&](uint64_t n) { sc = align256(sc); uint64_t r = sc; sc += n; return r; };
+                uint64_t o_sh4 = SA((uint64_t)nts * 16ULL * 32ULL * 4ULL * 4ULL); // 8 rows * 1024 B = 8192 B/tile
+                uint64_t o_ss = SA((uint64_t)nts * 16ULL * 8ULL * 2ULL);
+                uint64_t o_sid = SA((uint64_t)ks * 4ULL);
+                if (fb > sc + 512ULL * 1024ULL * 1024ULL && cuMemAlloc(&E->d_lm_short_arena, sc) == CUDA_SUCCESS) {
+                    CUdeviceptr SB = E->d_lm_short_arena;
+                    E->d_lm_short_hi4 = SB + o_sh4; E->d_lm_short_s = SB + o_ss; E->d_lm_short_ids = SB + o_sid;
+                    std::vector<uint32_t> hids(ks);
+                    uint32_t n_base = (ks > 32u) ? (ks - 32u) : ks;
+                    for (uint32_t i = 0; i < n_base; ++i) hids[i] = i;
+                    for (uint32_t i = 0; i < ks - n_base; ++i) hids[n_base + i] = EOS_TOK_0 + i;
+                    CU_CHECK(cuMemcpyHtoD(E->d_lm_short_ids, hids.data(), (size_t)ks * 4));
+                    void* ap[] = {&E->d_lm_hi4, &E->d_lm_s, &E->d_lm_short_ids, &E->d_lm_short_hi4, &E->d_lm_short_s, &ks, &nts};
+                    E->launch(E->o9_pack_short, (nts + 3u) / 4u, 128u, ap);
+                    CU_CHECK(cuStreamSynchronize(E->stream));
+                    E->lm_short_k_alloc = ks; E->lm_short_nt_alloc = nts; E->has_df_short = true;
+                    fb -= sc;
+                }
+            }
+            // 4. Optional opt-in dense W4_G32 requantization cache (v0.7b; default OFF = 100% lossless W8)
+            if (E->df_requant_w4 && (E->dense_w4 > 0 || read_env_int("AASM_DENSE_W4_PREALLOC", 0) != 0)) {
+                struct RqItem { CUdeviceptr w8, s8; CUdeviceptr* w4; CUdeviceptr* s4; uint32_t nt, kt; uint64_t ow, os; };
+                std::vector<RqItem> items;
+                items.reserve(200);
+                uint64_t dc = 0;
+                auto DA = [&](uint64_t n) { dc = align256(dc); uint64_t r = dc; dc += n; return r; };
+                auto add = [&](CUdeviceptr w8, CUdeviceptr s8, CUdeviceptr* w4, CUdeviceptr* s4, uint32_t nt, uint32_t kt) {
+                    uint64_t ow = DA((uint64_t)nt * kt * 512ULL);
+                    uint64_t os = DA((uint64_t)nt * kt * 64ULL);
+                    items.push_back({w8, s8, w4, s4, nt, kt, ow, os});
+                };
+                for (int l = 0; l < 40; ++l) {
+                    LayerPtrs& L = E->layers[l];
+                    add(L.ahc_dw, L.ahc_ds, &L.ahc_dw4, &L.ahc_ds4, 33u, 64u);
+                    add(L.ahc_uw, L.ahc_us, &L.ahc_uw4, &L.ahc_us4, 1024u, 2u);
+                    add(L.mhc_dw, L.mhc_ds, &L.mhc_dw4, &L.mhc_ds4, 33u, 64u);
+                    add(L.mhc_uw, L.mhc_us, &L.mhc_uw4, &L.mhc_us4, 1024u, 2u);
+                    if (!L.is_gdn) {
+                        add(L.qsa_qkv_w, L.qsa_qkv_s, &L.qsa_qkv_w4, &L.qsa_qkv_s4, 1152u, 16u);
+                        add(L.qsa_o_w, L.qsa_o_s, &L.qsa_o_w4, &L.qsa_o_s4, 256u, 32u);
+                    }
+                }
+                add(E->d_fhc_dw, E->d_fhc_ds, &E->d_fhc_dw4, &E->d_fhc_ds4, 32u, 64u);
+                add(E->d_fhc_uw, E->d_fhc_us, &E->d_fhc_uw4, &E->d_fhc_us4, 1024u, 2u);
+                add(E->d_ple_kv_w, E->d_ple_kv_s, &E->d_ple_kv_w4, &E->d_ple_kv_s4, 1280u, 16u);
+                if (fb > dc + 512ULL * 1024ULL * 1024ULL && cuMemAlloc(&E->d_dense_w4_arena, dc) == CUDA_SUCCESS) {
+                    CUdeviceptr DB = E->d_dense_w4_arena;
+                    for (auto& it : items) {
+                        *it.w4 = DB + it.ow; *it.s4 = DB + it.os;
+                        void* a[] = {&it.w8, &it.s8, it.w4, it.s4, &it.nt, &it.kt};
+                        E->launch(E->df_requant_w4, it.nt, 32u, a, it.kt);
+                    }
+                    CU_CHECK(cuStreamSynchronize(E->stream));
+                    fprintf(stderr, "Dense W4_G32 opt-in cache = %.1f MiB (%zu matrices, dense_w4=%d)\n",
+                            dc / (1024.0 * 1024.0), items.size(), E->dense_w4);
+                }
+            }
+        }
+        fprintf(stderr, "OPT-9 ready: mask=0x%X coop_hc=(%d,%d) l2_hot=%.2f MiB hi2=%d short=%u pinned=%d\n",
+                E->opt9_mask, (int)E->can_coop_hc_all, (int)E->can_coop_hc_dn,
+                E->l2_hot_bytes / (1024.0 * 1024.0), (int)E->has_lm_hi2, E->lm_short_k_alloc, (int)(E->h_stage != nullptr));
+    }
     E->ensure_b1_graph(0);
     CU_CHECK(cuStreamSynchronize(E->stream));
     return E;
@@ -3825,6 +4432,11 @@ void q4s_reset(Qwen4SpecEngine* E) {
     CU_CHECK(cuMemsetD8Async(E->d_ple_conv_st, 0, 8192ULL * 9ULL * 4ULL, E->stream));
     CU_CHECK(cuMemsetD8Async(E->d_hc_cnt, 0, 33ULL * 4ULL, E->stream));
     CU_CHECK(cuMemsetD8Async(E->d_block_out, 0, 2048ULL * 4ULL, E->stream));
+    if (E->d_hc_cnt_cn) CU_CHECK(cuMemsetD8Async(E->d_hc_cnt_cn, 0, 4ULL, E->stream));
+    if (E->d_hc_cnt_dn) CU_CHECK(cuMemsetD8Async(E->d_hc_cnt_dn, 0, 4ULL, E->stream));
+    if (E->d_router_cnt) CU_CHECK(cuMemsetD8Async(E->d_router_cnt, 0, 4ULL, E->stream));
+    if (E->db_sk_cnt) CU_CHECK(cuMemsetD8Async(E->db_sk_cnt, 0, 4096ULL * 4ULL, E->stream));
+    if (E->d_l2_hot && E->l2_hot_bytes) CU_CHECK(cuMemsetD8Async(E->d_l2_hot, 0, E->l2_hot_bytes, E->stream));
     if (E->pf_qsa_num_blocks) {
         CU_CHECK(cuMemsetD8Async(E->pf_qsa_num_blocks, 0, (uint64_t)E->max_m_prefill * 2ULL, E->stream));
     }
@@ -3852,6 +4464,7 @@ int32_t q4s_prefill_ex(Qwen4SpecEngine* E, const int32_t* prompt_ids, int prompt
         if (!is_valid_tok(prompt_ids[i])) return -1;
     }
     CU_CHECK(cuCtxSetCurrent(E->ctx));
+    E->set_l2_pin(false);
     q4s_reset(E);
     bool use_df = init_df && E->df.loaded;
     auto t0 = std::chrono::high_resolution_clock::now();
@@ -3958,6 +4571,7 @@ int q4s_prefill_eval_nll(Qwen4SpecEngine* E, const int32_t* toks, int len,
         return -1;
     }
     CU_CHECK(cuCtxSetCurrent(E->ctx));
+    E->set_l2_pin(false);
     q4s_reset(E);
 
     constexpr int ROW_CHUNK = 16;
@@ -4035,7 +4649,7 @@ int q4s_prefill_eval_nll(Qwen4SpecEngine* E, const int32_t* toks, int len,
     int p = 0;
     while (p < len) {
         int rem = len - p;
-        bool use_pf = E->prefill_ready && E->d_prefill_arena && (rem >= 64);
+        bool use_pf = E->prefill_ready && E->d_prefill_arena && (rem >= 64) && (E->dense_w4 == 0);
         if (use_pf) {
             int chunk = std::min(E->max_m_prefill, (rem / 64) * 64);
             E->run_target_prefill(toks + p, (uint32_t)chunk, (uint32_t)p, false, false, false, /*need_all_final_hc=*/true);
@@ -4043,7 +4657,7 @@ int q4s_prefill_eval_nll(Qwen4SpecEngine* E, const int32_t* toks, int len,
             E->commit_batch_state(toks + p, (uint32_t)chunk, (uint32_t)chunk);
             p += chunk;
         } else {
-            int chunk = std::min(MAX_M, rem);
+            int chunk = std::min(E->dense_w4 > 0 ? 16 : MAX_M, rem);
             E->run_target_batch(toks + p, (uint32_t)chunk, (uint32_t)p, false, false, nullptr, false, false);
             eval_hidden_block(E->db_mixed, p, chunk);
             E->commit_batch_state(toks + p, (uint32_t)chunk, (uint32_t)chunk);
@@ -4081,6 +4695,16 @@ int q4s_generate(
         if (stats) *stats = st;
         return n;
     }
+
+    struct ScopedGenState {
+        Qwen4SpecEngine* E;
+        ScopedGenState(Qwen4SpecEngine* e, bool skip_idx) : E(e) {
+            E->skip_qsa_idx = skip_idx;
+            E->stat_full7 = 0; E->stat_off_spine = 0; E->stat_short_steps = 0; E->stat_full_steps = 0;
+            E->set_l2_pin(true);
+        }
+        ~ScopedGenState() { E->skip_qsa_idx = false; }
+    } gen_guard(E, ((E->opt9_mask & 0x1000) != 0) && (prompt_len + max_new + reserve < (int)QSA_SPARSE_CUTOFF));
 
     auto t_dec0 = std::chrono::high_resolution_clock::now();
 
@@ -4154,8 +4778,18 @@ int q4s_generate(
                 uint32_t tm_cap = (uint32_t)std::max(2, std::min(16, E->tree_m_max));
                 if (E->tree_spec && E->has_tree_spec && max_k >= 7 && rem >= 2 &&
                     (uint32_t)E->cur_pos + tm_cap < QSA_SPARSE_CUTOFF && E->cur_pos + (int)tm_cap <= E->max_seq) {
+                    bool use_short = E->has_df_short && ((E->opt9_mask & 0x100) != 0);
+                    if (use_short && E->lm_short_k_alloc > 32u) {
+                        int32_t hi_lim = (int32_t)(E->lm_short_k_alloc - 32u);
+                        int scan0 = std::max(0, (int)full_seq.size() - 16);
+                        for (int si = scan0; si < (int)full_seq.size(); ++si) {
+                            int32_t tv = full_seq[(size_t)si];
+                            if (tv >= hi_lim && tv < (int32_t)EOS_TOK_0) { use_short = false; break; }
+                        }
+                    }
+                    if (use_short) E->stat_short_steps++; else E->stat_full_steps++;
                     tree_m = E->run_df_draft_tree(tok, (uint32_t)E->df_ctx_len, tm_cap, (uint32_t)E->tree_max_branches,
-                                                  h_tree_toks, h_tree_parent);
+                                                  h_tree_toks, h_tree_parent, use_short);
                     use_tree_step = (tree_m >= 2u);
                     if (use_tree_step && enable_lookup) {
                         // Check suffix lookup merge behind the tree's primary spine (DFS preorder: 1, 2, ..., spine_k)
@@ -4169,7 +4803,8 @@ int q4s_generate(
                         if (spine_k > 0 && !is_eos_tok(cand[spine_k])) {
                             int k_merge = E->merge_lookup_behind_draft(full_seq, cand.data(), spine_k, rem,
                                                                        &draft_prefix_k, &lk_src_next, &lk_from_followed);
-                            if (k_merge > 0) {
+                            bool guard_ok = ((E->opt9_mask & 0x4000) == 0) || lk_from_followed || (k_merge >= 4);
+                            if (k_merge > 0 && guard_ok) {
                                 k_draft = draft_prefix_k + k_merge;
                                 used_merged_lookup = true;
                                 use_tree_step = false;
@@ -4269,6 +4904,8 @@ int q4s_generate(
                 n_acc = wn;
                 acc_drafts = wn - 1;
                 k_draft = (int)M - 1;
+                if (off_spine) E->stat_off_spine++;
+                if (acc_drafts >= 7) E->stat_full7++;
                 E->commit_tree_state(h_tree_toks, win_path, (uint32_t)n_acc, off_spine);
             } else {
                 cand[0] = tok;
@@ -4589,6 +5226,7 @@ float q4s_bench_verify_ms(Qwen4SpecEngine* E, const int32_t* toks, int M, int it
     if (!E || !toks || M <= 0 || M > MAX_M || M >= E->max_seq || iters <= 0) return -1.0f;
     CU_CHECK(cuCtxSetCurrent(E->ctx));
     q4s_reset(E);
+    E->set_l2_pin(M <= 16);
     std::vector<int32_t> ot((size_t)M);
     E->run_target_batch(toks, (uint32_t)M, 0u, true, true, ot.data(), false, true);
     E->run_target_batch(toks, (uint32_t)M, 0u, true, true, ot.data(), false, true);
@@ -4726,10 +5364,222 @@ void q4s_set_tree_cost(Qwen4SpecEngine* E, float c_base, float c_tok) {
     E->df_tree_draft_graphs.clear();
 }
 
+void q4s_set_opt9(Qwen4SpecEngine* E, int opt9_mask, int df_short_g, int lm_hi2_noapprox) {
+    if (!E) return;
+    CU_CHECK(cuCtxSetCurrent(E->ctx));
+    CU_CHECK(cuStreamSynchronize(E->stream));
+    if (opt9_mask >= 0) E->opt9_mask = opt9_mask;
+    if (df_short_g > 0) E->df_short_g = std::max(1, std::min(656, df_short_g));
+    if (lm_hi2_noapprox >= 0) E->lm_hi2_noapprox = lm_hi2_noapprox ? 1 : 0;
+    E->set_l2_pin((E->opt9_mask & 0x400) != 0);
+    E->invalidate_graphs();
+    if (E->df_draft_graph) { cuGraphExecDestroy(E->df_draft_graph); E->df_draft_graph = nullptr; }
+}
+
+void q4s_set_tree_cal(Qwen4SpecEngine* E, float beta_log, float beta_bilin, float c_tok_branch) {
+    if (!E) return;
+    CU_CHECK(cuCtxSetCurrent(E->ctx));
+    CU_CHECK(cuStreamSynchronize(E->stream));
+    E->tree_beta_log = beta_log;
+    E->tree_beta_bilin = beta_bilin;
+    E->tree_c_tok_branch = c_tok_branch;
+    for (auto& kv : E->df_tree_draft_graphs) if (kv.second) cuGraphExecDestroy(kv.second);
+    E->df_tree_draft_graphs.clear();
+}
+
+void q4s_set_dense_w4(Qwen4SpecEngine* E, int mode) {
+    if (!E) return;
+    CU_CHECK(cuCtxSetCurrent(E->ctx));
+    CU_CHECK(cuStreamSynchronize(E->stream));
+    int v = std::max(0, std::min(2, mode));
+    if (v > 0 && !E->d_dense_w4_arena) {
+        fprintf(stderr, "Warning: q4s_set_dense_w4(%d) ignored; set AASM_DENSE_W4_PREALLOC=1 at create\n", v);
+        return;
+    }
+    if (v != E->dense_w4) { E->dense_w4 = v; E->invalidate_graphs(); }
+}
+
+void q4s_get_last_opt9_stats(Qwen4SpecEngine* E, int* full7, int* off_spine, int* short_st, int* full_st) {
+    if (!E) return;
+    if (full7) *full7 = E->stat_full7;
+    if (off_spine) *off_spine = E->stat_off_spine;
+    if (short_st) *short_st = E->stat_short_steps;
+    if (full_st) *full_st = E->stat_full_steps;
+}
+
+int q4s_reload_batch_cubin(Qwen4SpecEngine* E, const char* path) {
+    if (!E || !path) return -1;
+    CU_CHECK(cuCtxSetCurrent(E->ctx));
+    CU_CHECK(cuStreamSynchronize(E->stream));
+    E->invalidate_graphs();
+    if (E->df_draft_graph) { cuGraphExecDestroy(E->df_draft_graph); E->df_draft_graph = nullptr; }
+    if (E->mtp_b1_graph) { cuGraphExecDestroy(E->mtp_b1_graph); E->mtp_b1_graph = nullptr; }
+    CUmodule nm = nullptr;
+    if (cuModuleLoad(&nm, path) != CUDA_SUCCESS) return -2;
+    if (E->mod_batch) cuModuleUnload(E->mod_batch);
+    E->mod_batch = nm;
+    auto opt = [&](const char* n) -> CUfunction {
+        CUfunction f = nullptr;
+        return (cuModuleGetFunction(&f, E->mod_batch, n) == CUDA_SUCCESS) ? f : nullptr;
+    };
+    E->b_gemm_w8_sk = opt("gemm_w8_mma_sk"); E->b_gemm_w8_sk_scale = opt("gemm_w8_mma_sk_scale");
+    E->b_gemm_w4_sk = opt("gemm_w4_mma_sk"); E->b_reduce_sk_ord = opt("reduce_splitk_f32_ordered");
+    E->b_moe_red_slots9 = opt("moe_reduce_slots9_f32"); E->b_hc_up_mix_mma = opt("hc_up_mix_mma");
+    E->b_moe_group = opt("moe_group_experts"); E->b_moe_w2 = opt("moe_w2_dedup_mma");
+    E->b_lm_prep = opt("lm_head_prep_batch"); E->b_lm_screen = opt("lm_head_screen_mma");
+    E->b_lm_tau = opt("lm_head_rescore_tau_b"); E->b_lm_scan = opt("lm_head_rescore_scan_b");
+    E->b_lm_exact = opt("lm_head_refine_mma"); E->b_embed = opt("embed_nvfp4_batch");
+    E->b_ple_lookup = opt("ple_ngram_lookup_batch"); E->b_ple_gate_conv = opt("ple_gate_conv_batch");
+    E->b_hc_cn = opt("hc_combine_norm_batch"); E->b_hc_dn_act = opt("hc_down_act_batch");
+    E->b_hc_up_mix = opt("hc_up_mix_batch"); E->b_router_gemv = opt("router_gemv_bf16_batch");
+    E->b_router_topk = opt("router_topk8_batch"); E->b_silu_mul = opt("silu_mul_f32_to_f16");
+    E->b_scale_rows = opt("scale_rows_f32"); E->b_gdn_pre = opt("gdn_pre_batch");
+    E->b_gdn_conv_commit = opt("gdn_conv_commit"); E->b_gdn_gnorm = opt("gdn_gnorm_batch");
+    E->b_qsa_pre = opt("qsa_norm_rope_kv_batch"); E->b_qsa_attn = opt("qsa_flash_causal_batch");
+    E->t_df_sel_proj = opt("df_sel_proj_hp"); E->t_df_lattice = opt("df_lattice_build_m16");
+    E->t_ple_lookup = opt("ple_ngram_lookup_tree"); E->t_ple_gate_conv = opt("ple_gate_conv_tree");
+    E->t_gdn_pre = opt("gdn_pre_tree"); E->t_gdn_conv_commit = opt("gdn_conv_commit_path");
+    E->t_gdn_recur_bf16 = opt("gdn_delta_recur_tree_bf16"); E->t_gdn_recur_f32 = opt("gdn_delta_recur_tree_f32");
+    E->t_gdn_recur2_bf16 = opt("gdn_delta_recur_tree2_bf16"); E->t_gdn_recur2_f32 = opt("gdn_delta_recur_tree2_f32");
+    E->t_gdn_recur_cm_bf16 = opt("gdn_delta_recur_commit_bf16"); E->t_gdn_recur_cm_f32 = opt("gdn_delta_recur_commit_f32");
+    E->t_qsa_pre = opt("qsa_norm_rope_kv_tree"); E->t_qsa_attn = opt("qsa_flash_causal_tree");
+    E->t_qsa_kv_compact = opt("qsa_kv_compact_path");
+    E->o9_gdn_commit_bf16 = opt("gdn_tree_commit_all30_bf16"); E->o9_gdn_commit_f32 = opt("gdn_tree_commit_all30_f32");
+    E->o9_gdn_rg2_bf16 = opt("gdn_delta_recur_gnorm_tree2_bf16"); E->o9_gdn_rg2_f32 = opt("gdn_delta_recur_gnorm_tree2_f32");
+    E->o9_gdn_rg_bf16 = opt("gdn_delta_recur_gnorm_tree_bf16"); E->o9_gdn_rg_f32 = opt("gdn_delta_recur_gnorm_tree_f32");
+    E->o9_router_fused = opt("router_gemv_topk_group_m16");
+    E->o9_hc_cn_dn = opt("hc_cn_down_fused_m16"); E->o9_hc_all = opt("hc_cn_down_up_fused_m16");
+    E->o9_w4_sk_fused = opt("gemm_w4_mma_sk_det_fused"); E->o9_w4_cs = opt("gemm_w4_mma_cs_m16");
+    E->o9_w8_cs = opt("gemm_w8_mma_cs_m16"); E->o9_hc_up_wave_w4 = opt("hc_up_mix_mma_wave_w4");
+    E->o9_moe_w13_f16 = opt("moe_w13_dedup_mma_f16_cs"); E->o9_moe_w2_f16 = opt("moe_w2_dedup_mma_slots_f16_cs");
+    E->o9_pack_short = opt("pack_lm_shortlist_from_hi4"); E->o9_df_lm_short = opt("df_lm_screen_m7_shortlist_topk16");
+    E->o9_pack_hi2 = opt("pack_lm_hi2_mid2_from_hi4"); E->o9_lm_seed = opt("lm_head_seed_exact_m16");
+    E->o9_lm_hi2_scan = opt("lm_head_hi2_screen_scan_m16"); E->o9_lm_hi2_ref = opt("lm_head_hi2_refine_list");
+    E->o9_lm_hi2_fb = opt("lm_head_hi2_fallback_cond_m16"); E->o9_df_lattice_cal = opt("df_lattice_build_m16_cal");
+    E->b_mtp_pre_norm = opt("mtp_pre_fc_norm_batch"); E->b_mtp_combine = opt("mtp_combine_x4_batch");
+    q4s_set_bf_tune(E, E->batch_fast_mask, -1, -1, -1);
+    return 0;
+}
+
+void q4s_cold_prof(Qwen4SpecEngine* E, const int32_t* toks, int M) {
+    if (!E || !toks || M <= 0 || M > 16 || M >= E->max_seq) return;
+    CU_CHECK(cuCtxSetCurrent(E->ctx));
+    q4s_reset(E);
+    E->set_l2_pin(true);
+    uint32_t uM = (uint32_t)M;
+    CU_CHECK(cuMemcpyHtoDAsync(E->db_toks, toks, (uint64_t)uM * 4ULL, E->stream));
+    uint32_t z0 = 0u;
+    CU_CHECK(cuMemcpyHtoDAsync(E->d_pos, &z0, 4, E->stream));
+    // Warm one full forward pass
+    E->run_target_batch(toks, uM, 0u, true, true, nullptr, true, false);
+    CU_CHECK(cuStreamSynchronize(E->stream));
+    // Per-op cold-L2 breakdown across all 40 layers (no graph capture, measure GPU event deltas)
+    CUevent e0 = nullptr, e1 = nullptr; CU_CHECK(cuEventCreate(&e0, 0)); CU_CHECK(cuEventCreate(&e1, 0));
+    auto ms_of = [&](auto&& fn) {
+        CU_CHECK(cuEventRecord(e0, E->stream));
+        fn();
+        CU_CHECK(cuEventRecord(e1, E->stream));
+        CU_CHECK(cuEventSynchronize(e1));
+        float ms = 0; CU_CHECK(cuEventElapsedTime(&ms, e0, e1));
+        return (double)ms;
+    };
+    double t_hc = 0, t_gdn_q = 0, t_gdn_p = 0, t_gdn_r = 0, t_gdn_o = 0;
+    double t_qsa_q = 0, t_qsa_p = 0, t_qsa_o = 0, t_rt = 0, t_w13 = 0, t_w2 = 0, t_lm = 0;
+    uint32_t sum_u = 0, sum_u_gdn = 0;
+    uint32_t m_blks = 1u, u0 = 0u, u1 = 1u, kt16 = 16u, kt32 = 32u, ks8 = 8u, sk4 = 4u;
+    uint32_t nt_qkvz = 1536u, nt_out = 256u, nt_qsa = 1152u, nt_lm = VOCAB_NT, n_lm = VOCAB_SIZE;
+    bool use_cs = (E->opt9_mask & 0x080) != 0;
+    CUfunction fn_w4 = (use_cs && E->o9_w4_cs) ? E->o9_w4_cs : E->b_gemm_w4;
+    CUfunction fn_w8 = (use_cs && E->o9_w8_cs) ? E->o9_w8_cs : E->b_gemm_w8;
+    bool fuse_moe = E->has_det_moe && (E->b_hc_cn_fused != nullptr);
+    bool fuse_out = E->has_det_sk && (E->b_hc_cn_fused != nullptr);
+    bool moe_slots = false;
+    { void* a[] = {&E->d_embed_w, &E->d_embed_s, &E->d_embed_s2, &E->db_toks, &E->db_x4}; E->launch(E->b_embed, uM, 256u, a); }
+    for (int l = 0; l < 40; ++l) {
+        LayerPtrs& L = E->layers[l];
+        uint32_t dc = (l == 0) ? 0u : (moe_slots ? 3u : 1u);
+        CUdeviceptr abo = (dc == 3u) ? E->db_moe_slots : E->db_block_out;
+        t_hc += ms_of([&]() { E->run_hc_batch(uM, E->db_x4, abo, E->db_inj, L.ahc_norm, L.ahc_dw, L.ahc_ds, L.ahc_uw, L.ahc_us, E->db_mixed, dc, 33u); });
+        if (L.is_gdn) {
+            int gi = L.gdn_idx;
+            t_gdn_q += ms_of([&]() { void* a[] = {&L.gdn_qkvz_w, &L.gdn_qkvz_s, &E->db_mixed, &E->d_sav_qkvz[gi], &uM, &nt_qkvz, &kt16}; E->launch(fn_w4, 384u, 128u, a, m_blks); });
+            t_gdn_p += ms_of([&]() { void* a[] = {&E->db_mixed, &L.gdn_ab_w, &L.gdn_A_log, &L.gdn_dt_bias, &E->d_sav_qkvz[gi], &L.gdn_conv1d, &E->d_gdn_conv[gi], &E->d_gdn_conv_end[gi], &E->d_sav_q[gi], &E->d_sav_k[gi], &E->d_sav_v[gi], &E->d_sav_dec[gi], &E->d_sav_bet[gi], &uM}; E->launch(E->b_gdn_pre, 96u, 128u, a); });
+            t_gdn_r += ms_of([&]() {
+                E->run_gdn_recur(E->d_gdn_state[gi], E->d_gdn_state_end[gi], E->d_sav_q[gi], E->d_sav_k[gi], E->d_sav_v[gi], E->d_sav_dec[gi], E->d_sav_bet[gi], E->db_gdn_core_o, uM);
+                void* a[] = {&E->db_gdn_core_o, &E->d_sav_qkvz[gi], &L.gdn_norm, &E->db_attn_f16, &E->db_block_out}; E->launch(E->b_gdn_gnorm, 32u, 128u, a, uM);
+            });
+            t_gdn_o += ms_of([&]() {
+                if (fuse_out) { void* a[] = {&L.gdn_out_w, &L.gdn_out_s, &E->db_attn_f16, &E->db_sk_partials, &uM, &nt_out, &kt32, &ks8, &sk4}; E->launch(E->b_gemm_w4_sk_part, 64u, 128u, a, sk4, m_blks); }
+                else E->run_gemm_w4_sk_det(L.gdn_out_w, L.gdn_out_s, E->db_attn_f16, E->db_block_out, uM, nt_out, kt32, ks8, sk4, false);
+            });
+            sum_u_gdn++;
+        } else {
+            int qi = L.qsa_idx;
+            t_qsa_q += ms_of([&]() { void* a[] = {&L.qsa_qkv_w, &L.qsa_qkv_s, &E->db_mixed, &E->db_qkvz, &uM, &nt_qsa, &kt16, &u0}; E->launch(fn_w8, 288u, 128u, a, m_blks); });
+            t_qsa_p += ms_of([&]() {
+                void* a[] = {&E->db_qkvz, &L.qsa_qn, &L.qsa_kn, &E->d_cos, &E->d_sin, &E->d_pos, &E->db_qsa_q, &E->db_qsa_gate, &E->d_kv_k[qi], &E->d_kv_v[qi]}; E->launch(E->b_qsa_pre, 20u, 256u, a, uM);
+                void* af[] = {&E->db_qsa_q, &E->db_qsa_gate, &E->d_kv_k[qi], &E->d_kv_v[qi], &E->d_pos, &E->db_attn_f16, &E->db_block_out}; E->launch(E->b_qsa_attn, 16u, 256u, af, uM);
+            });
+            t_qsa_o += ms_of([&]() {
+                if (fuse_out) { void* a[] = {&L.qsa_o_w, &L.qsa_o_s, &E->db_attn_f16, &E->db_sk_partials, &uM, &nt_out, &kt32, &ks8, &sk4}; E->launch(E->b_gemm_w8_sk_part, 64u, 128u, a, sk4, m_blks); }
+                else E->run_gemm_w8_sk_det(L.qsa_o_w, L.qsa_o_s, E->db_attn_f16, E->db_block_out, uM, nt_out, kt32, ks8, sk4, false);
+            });
+        }
+        t_hc += ms_of([&]() { E->run_hc_batch(uM, E->db_x4, fuse_out ? E->db_sk_partials : E->db_block_out, E->db_inj, L.mhc_norm, L.mhc_dw, L.mhc_ds, L.mhc_uw, L.mhc_us, E->db_mixed, fuse_out ? 2u : 1u, 33u, fuse_out ? sk4 : 1u); });
+        uint32_t max_ch = std::min<uint32_t>(uM * 8u, 256u + uM);
+        t_rt += ms_of([&]() {
+            if ((E->opt9_mask & 0x004) && E->o9_router_fused) {
+                void* a[] = {&L.router_w, &L.sh_gate_w, &E->db_mixed, &E->db_router_log, &E->db_sh_gate, &E->db_topk_ids, &E->db_topk_w, &E->db_chunk_eid, &E->db_chunk_off, &E->db_chunk_cnt, &E->db_sorted_ms, &E->db_num_chunks, &E->d_router_cnt, &uM};
+                E->launch(E->o9_router_fused, 65u, 128u, a);
+            } else {
+                void* a1[] = {&L.router_w, &L.sh_gate_w, &E->db_mixed, &E->db_router_log, &E->db_sh_gate, &uM}; E->launch(E->b_router_m16, 65u, 128u, a1);
+                void* a2[] = {&E->db_router_log, &E->db_topk_ids, &E->db_topk_w, &E->db_chunk_eid, &E->db_chunk_off, &E->db_chunk_cnt, &E->db_sorted_ms, &E->db_num_chunks, &uM}; E->launch(E->b_router_tk_grp, 1u, 256u, a2);
+            }
+        });
+        uint32_t nc = 0u;
+        CU_CHECK(cuMemcpyDtoH(&nc, E->db_num_chunks, 4));
+        sum_u += nc;
+        CUfunction fw13 = ((E->opt9_mask & 0x040) && E->o9_moe_w13_f16) ? E->o9_moe_w13_f16 : E->b_moe_w13;
+        t_w13 += ms_of([&]() { void* a[] = {&L.w13_w, &L.w13_s, &L.w13_s2g, &L.w13_s2u, &E->db_mixed, &E->db_chunk_eid, &E->db_chunk_off, &E->db_chunk_cnt, &E->db_sorted_ms, &E->db_num_chunks, &E->db_moe_inter, &L.sh_gu_w, &L.sh_gu_s, &E->db_sh_inter, &uM, &max_ch}; E->launch(fw13, 16u, 128u, a, max_ch + m_blks); });
+        CUfunction fw2 = ((E->opt9_mask & 0x8000) && E->o9_moe_w2_f16) ? E->o9_moe_w2_f16 : E->b_moe_w2_slots;
+        t_w2 += ms_of([&]() { void* a[] = {&L.w2_w, &L.w2_s, &L.w2_s2, &L.sh_d_w, &L.sh_d_s, &E->db_moe_inter, &E->db_sh_inter, &E->db_chunk_eid, &E->db_chunk_off, &E->db_chunk_cnt, &E->db_sorted_ms, &E->db_num_chunks, &E->db_topk_w, &E->db_sh_gate, &E->db_moe_slots, &uM, &max_ch}; E->launch(fw2, 64u, 128u, a, max_ch + m_blks); });
+        moe_slots = fuse_moe;
+    }
+    uint32_t nt32 = 32u;
+    t_hc += ms_of([&]() { E->run_hc_batch(uM, E->db_x4, moe_slots ? E->db_moe_slots : E->db_block_out, E->db_inj, E->d_fhc_norm, E->d_fhc_dw, E->d_fhc_ds, E->d_fhc_uw, E->d_fhc_us, E->db_mixed, moe_slots ? 3u : 1u, nt32); });
+    t_lm += ms_of([&]() {
+        if (E->has_lm_hi2 && (E->opt9_mask & 0x200)) {
+            uint32_t hc = (uint32_t)E->lm_hi2_cap; CUdeviceptr sp = 0ULL;
+            CUdeviceptr ap = (E->lm_hi2_noapprox || !E->d_lm_mid2) ? 0ULL : E->db_lm_approx;
+            CUdeviceptr mp = ap ? E->d_lm_mid2 : 0ULL;
+            void* a1[] = {&E->d_lm_hi4, &E->d_lm_lo4, &E->d_lm_s, &E->db_mixed, &sp, &E->db_lm_sumx, &E->db_lm_hnorm, &E->db_lm_bestkey, &E->db_lm_tau, &E->db_lm_surv_cnt, &E->db_lm_surv_ids}; E->launch(E->o9_lm_seed, uM, 256u, a1);
+            void* a2[] = {&E->d_lm_hi2, &E->d_lm_s, &E->db_mixed, &E->db_lm_sumx, &E->d_lm_rl2_6, &E->db_lm_hnorm, &E->db_lm_tau, &ap, &E->d_lm_hi2_slist, &E->db_lm_surv_cnt, &E->db_lm_surv_ids, &uM, &nt_lm, &hc}; E->launch(E->o9_lm_hi2_scan, 656u, 128u, a2, m_blks);
+            void* a3[] = {&E->d_lm_hi4, &mp, &E->d_lm_lo4, &E->d_lm_s, &E->db_mixed, &E->d_lm_rl2, &E->db_lm_hnorm, &E->db_lm_tau, &ap, &E->d_lm_hi2_slist, &E->db_lm_surv_cnt, &E->db_lm_bestkey, &uM, &hc}; E->launch(E->o9_lm_hi2_ref, 164u, 256u, a3);
+            void* a4[] = {&E->d_lm_hi4, &E->d_lm_lo4, &E->d_lm_s, &E->db_mixed, &E->db_lm_surv_cnt, &E->db_lm_surv_ids, &E->db_lm_bestkey, &uM, &nt_lm, &hc}; E->launch(E->o9_lm_hi2_fb, 656u, 128u, a4, m_blks);
+        } else {
+            uint32_t lc = 16384u;
+            CUfunction sf = (uM <= 8u && E->b_lm_screen_m8) ? E->b_lm_screen_m8 : E->b_lm_screen_m16;
+            void* a1[] = {&E->db_mixed, &E->db_lm_sumx, &E->db_lm_hnorm, &E->db_lm_bestkey, &E->db_lm_surv_ids, &E->db_lm_surv_cnt}; E->launch(E->b_lm_prep_list, uM, 256u, a1);
+            void* a2[] = {&E->d_lm_hi4, &E->d_lm_s, &E->db_mixed, &E->db_lm_sumx, &E->db_lm_approx, &E->db_lm_bestkey, &uM, &nt_lm}; E->launch(sf, 656u, 128u, a2, m_blks);
+            void* a3[] = {&E->d_lm_hi4, &E->d_lm_lo4, &E->d_lm_s, &E->db_mixed, &E->db_lm_bestkey, &E->db_lm_tau}; E->launch(E->b_lm_tau, 1u, 32u, a3, uM);
+            void* a4[] = {&E->db_lm_approx, &E->d_lm_rl2, &E->db_lm_hnorm, &E->db_lm_tau, &E->db_lm_surv_ids, &E->db_lm_surv_list, &E->db_lm_surv_cnt, &lc, &n_lm}; E->launch(E->b_lm_scan_list, 82u, 256u, a4, uM);
+            void* a5[] = {&E->d_lm_lo4, &E->d_lm_s, &E->db_mixed, &E->db_lm_sumx, &E->db_lm_approx, &E->db_lm_surv_list, &E->db_lm_surv_cnt, &lc, &E->db_lm_bestkey, &uM}; E->launch(E->b_lm_refine_list, 164u, 256u, a5);
+            void* a6[] = {&E->d_lm_lo4, &E->d_lm_s, &E->db_mixed, &E->db_lm_sumx, &E->db_lm_approx, &E->db_lm_surv_ids, &E->db_lm_bestkey, &uM, &nt_lm, &E->db_lm_surv_cnt, &lc}; E->launch(E->b_lm_refine_cond, 656u, 128u, a6, m_blks);
+        }
+    });
+    uint32_t sc = 0; CU_CHECK(cuMemcpyDtoH(&sc, E->db_lm_surv_cnt, 4));
+    double tot = t_hc + t_gdn_q + t_gdn_p + t_gdn_r + t_gdn_o + t_qsa_q + t_qsa_p + t_qsa_o + t_rt + t_w13 + t_w2 + t_lm;
+    printf("[COLD M=%d mask=0x%X u=%.2f lm_surv=%u] sum=%.3f ms | hc=%.3f gdn=(q=%.3f p=%.3f r=%.3f o=%.3f) qsa=(q=%.3f p=%.3f o=%.3f) rt=%.3f w13=%.3f w2=%.3f lm=%.3f\n",
+           M, E->opt9_mask, (double)sum_u / 40.0, sc, tot, t_hc, t_gdn_q, t_gdn_p, t_gdn_r, t_gdn_o, t_qsa_q, t_qsa_p, t_qsa_o, t_rt, t_w13, t_w2, t_lm);
+    (void)sum_u_gdn; (void)u1;
+    cuEventDestroy(e0); cuEventDestroy(e1);
+}
+
 void q4s_bench_tree_parts(Qwen4SpecEngine* E, int iters) {
     if (!E || !E->has_tree_spec || iters <= 0) return;
     CU_CHECK(cuCtxSetCurrent(E->ctx));
     q4s_reset(E);
+    E->set_l2_pin(true);
     uint32_t ht[16], hp[16];
     E->run_df_draft_tree(100, 768u, 8u, 4u, ht, hp);
     uint32_t wp[8] = {0, 1, 2, 3, 4, 5, 6, 7};
@@ -4746,13 +5596,15 @@ void q4s_bench_tree_parts(Qwen4SpecEngine* E, int iters) {
         float ms = 0; CU_CHECK(cuEventElapsedTime(&ms, e0, e1));
         printf("  [T] %-24s: %6.3f ms\n", nm, ms / iters);
     };
-    uint32_t k_df = (8u << 4) | 4u;
+    uint32_t eff_s = (E->has_df_short && ((E->opt9_mask & 0x100) != 0)) ? 1u : 0u;
+    uint32_t k_df = (eff_s << 12) | (8u << 4) | 4u;
     T("df_tree_draft(ctx=768)", [&]() { CU_CHECK(cuGraphLaunch(E->df_tree_draft_graphs[k_df], E->stream)); });
-    uint32_t ckey = (3u << 3) | ((uint32_t)(E->has_qsa_idx && E->df_fast && E->fn_qsa_idx_prep_ptr) << 2) |
+    uint32_t ckey = (3u << 3) | ((uint32_t)(E->has_qsa_idx && E->df_fast && E->fn_qsa_idx_prep_ptr && !E->skip_qsa_idx) << 2) |
                     ((uint32_t)(E->use_fp32_gdn_state != 0) << 1) | (uint32_t)E->state_parity;
     T("tree_commit_graph(n=3)", [&]() { CU_CHECK(cuGraphLaunch(E->tree_commit_graphs[ckey], E->stream)); });
     T("df_append_graph(n=3)", [&]() { CU_CHECK(cuGraphLaunch(E->df_append_graphs[3u], E->stream)); });
-    uint32_t k_v8 = (1u << 16) | (8u << 7) | ((uint32_t)(E->use_fp32_gdn_state != 0) << 5) | 0xEu | (uint32_t)E->state_parity;
+    uint32_t br2 = (E->tree_max_branches <= 2) ? 1u : 0u;
+    uint32_t k_v8 = ((uint32_t)E->skip_qsa_idx << 18) | (br2 << 17) | (1u << 16) | (8u << 7) | ((uint32_t)(E->use_fp32_gdn_state != 0) << 5) | 0xEu | (uint32_t)E->state_parity;
     T("tree_verify_graph(M=8)", [&]() { CU_CHECK(cuGraphLaunch(E->batch_graphs[k_v8], E->stream)); });
     cuEventDestroy(e0); cuEventDestroy(e1);
 }
@@ -4869,6 +5721,15 @@ void q4s_destroy(Qwen4SpecEngine* E) {
     if (E->mtp_b1_graph) cuGraphExecDestroy(E->mtp_b1_graph);
     if (E->ev_pf_start) cuEventDestroy(E->ev_pf_start);
     if (E->ev_pf_end) cuEventDestroy(E->ev_pf_end);
+    if (E->stream) E->set_l2_pin(false);
+#if CUDA_VERSION >= 11000
+    if (E->ctx && E->l2_limit_saved) (void)cuCtxSetLimit(CU_LIMIT_PERSISTING_L2_CACHE_SIZE, E->l2_prev_limit);
+#endif
+    if (E->h_stage) cuMemFreeHost(E->h_stage);
+    if (E->d_dense_w4_arena) cuMemFree(E->d_dense_w4_arena);
+    if (E->d_lm_short_arena) cuMemFree(E->d_lm_short_arena);
+    if (E->d_lm_hi2_arena) cuMemFree(E->d_lm_hi2_arena);
+    if (E->d_l2_hot) cuMemFree(E->d_l2_hot);
     if (E->d_df_w4_arena) cuMemFree(E->d_df_w4_arena);
     if (E->d_prefill_arena) cuMemFree(E->d_prefill_arena);
     if (E->d_w13_s2_pair_buf) cuMemFree(E->d_w13_s2_pair_buf);

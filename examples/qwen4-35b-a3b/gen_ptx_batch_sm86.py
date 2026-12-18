@@ -2916,9 +2916,23 @@ from gen_ptx_batch_fast import BatchFastMixin as _BatchFastMixin
 from gen_ptx_tree_spec import TreeSpecMixin as _TreeSpecMixin
 from gen_ptx_batch_opt8 import BatchOpt8Mixin as _BatchOpt8Mixin
 from gen_ptx_moe_opt8 import MoeOpt8Mixin as _MoeOpt8Mixin
+from gen_ptx_batch_opt9 import BatchOpt9Mixin as _BatchOpt9Mixin
+from gen_ptx_batch_opt9b import BatchOpt9bMixin as _BatchOpt9bMixin
+from gen_ptx_lm_opt9 import LmOpt9Mixin as _LmOpt9Mixin
+from gen_ptx_tree_opt9 import TreeOpt9Mixin as _TreeOpt9Mixin
 
 
-class PTXBuilder(_MoeOpt8Mixin, _BatchOpt8Mixin, _TreeSpecMixin, _BatchFastMixin, _BasePTXBuilder):
+class PTXBuilder(
+    _TreeOpt9Mixin,
+    _LmOpt9Mixin,
+    _BatchOpt9bMixin,
+    _BatchOpt9Mixin,
+    _MoeOpt8Mixin,
+    _BatchOpt8Mixin,
+    _TreeSpecMixin,
+    _BatchFastMixin,
+    _BasePTXBuilder,
+):
     pass
 
 if __name__ == "__main__":
@@ -2943,6 +2957,10 @@ if __name__ == "__main__":
     b.emit_all_tree_spec()
     b.emit_all_batch_opt8()
     b.emit_all_moe_opt8()
+    b.emit_all_batch_opt9()
+    b.emit_all_batch_opt9b()
+    b.emit_all_lm_opt9()
+    b.emit_all_tree_opt9()
     ptx = b.build()
     import os as _os
     _here = _os.path.dirname(_os.path.abspath(__file__))
