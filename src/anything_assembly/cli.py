@@ -599,7 +599,17 @@ def emit(data: dict[str, Any], as_json: bool, *, cmd: str = "") -> None:
     elif cmd == "ingest":
         print(_format_human_ingest(data))
     elif cmd == "sass-profile":
-        print(_format_human_sass_profile(data))
+        if "policies" in data and "sections" not in data:
+            print(_format_human_generic(cmd, data))
+        elif "n_words_modified" in data and "sections" not in data:
+            print(_format_human_generic(cmd, data))
+        else:
+            print(_format_human_sass_profile(data))
+    elif cmd == "hw roofline":
+        if data.get("ok") and data.get("table"):
+            print(data["table"])
+        else:
+            print(_format_human_generic(cmd, data))
     elif cmd == "primitives":
         print(_format_human_primitives(data))
     elif cmd == "guidance":
@@ -728,9 +738,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sp = sub.add_parser(
         "sass-profile",
         parents=[json_parent],
-        help="Profile a local ELF64 .cubin (.text.* control words + nvdisasm HMMA breakdown)",
+        help="Profile a local ELF64 .cubin (.text.* control words + nvdisasm HMMA breakdown) or apply a scheduling policy",
     )
-    p_sp.add_argument("cubin_file", help="Path to compiled .cubin file")
+    p_sp.add_argument("cubin_file", nargs="?", default=None, help="Path to compiled .cubin file")
+    p_sp.add_argument("--list-policies", action="store_true", default=False, help="List available Ampere/Ada SASS scheduling policies")
+    p_sp.add_argument("--tune-policy", default=None, help="Apply a single scheduling-only control-word policy (stall/yield/reuse only)")
+    p_sp.add_argument("--kernel", default=None, help="Target kernel or .text.<name> section for --tune-policy (default: all)")
+    p_sp.add_argument("--out", default=None, help="Output path for patched .cubin when using --tune-policy")
     p_sp.add_argument("--save", action="store_true", default=False, help="Persist profile into .aasm/runs/")
     p_sp.add_argument("--root", default=None, help="Project root for --save")
 
@@ -800,10 +814,16 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("doctor", parents=[json_parent], help="Check GPU worker, toolchains, profiling perms, and GPU health")
 
     p_hw = sub.add_parser("hw", parents=[json_parent], help="Hardware probes and speed-of-light ceilings")
-    p_hw.add_argument("action", choices=["probe"])
+    p_hw.add_argument("action", choices=["probe", "roofline"])
+    p_hw.add_argument("ops_file", nargs="?", default=None, help="JSON file of per-op measurements for `hw roofline`")
     p_hw.add_argument("--devices", default="auto", help="Comma-separated GPU indices or 'auto' (default: auto)")
     p_hw.add_argument("--soak-ms", type=int, default=0, metavar="MS",
                       help="Load the GPU this long before each compute probe, for sustained rates at the power limit (default: 0)")
+    p_hw.add_argument("--dram-bw", type=float, default=None, help="Measured DRAM bandwidth in GB/s for `hw roofline`")
+    p_hw.add_argument("--tensor-f32", type=float, default=None, help="Measured FP32-accum tensor peak in TFLOP/s for `hw roofline`")
+    p_hw.add_argument("--tensor-f16", type=float, default=None, help="Measured FP16-accum tensor peak in TFLOP/s for `hw roofline`")
+    p_hw.add_argument("--launch-us", type=float, default=None, help="Per-launch overhead in microseconds for `hw roofline` (default: 0.65)")
+    p_hw.add_argument("--top-k", type=int, default=None, help="Limit rows printed in `hw roofline` table")
     p_hw.add_argument("--no-save", action="store_true", default=False, help="Do not persist output to .aasm/runs/")
     p_hw.add_argument("--root", default=None, help="Project root for Evidence Store")
 
@@ -945,10 +965,87 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res.get("ok", True) else 1
 
     if args.cmd == "sass-profile":
+        if args.list_policies:
+            from anything_assembly.primitives.sass_tune import LIVE_CHECK_POLICIES, POLICIES
+
+            res = {"ok": True, "policies": list(POLICIES), "live_check_policies": sorted(LIVE_CHECK_POLICIES)}
+            emit(res, as_json, cmd="sass-profile")
+            return 0
+        if not args.cubin_file:
+            emit({"ok": False, "error": "Provide cubin_file or pass --list-policies"}, as_json, cmd="sass-profile")
+            return 2
+        if args.tune_policy:
+            from anything_assembly.primitives.sass_hmma import disassemble_cubin_kernels, parse_cubin_text_sections
+            from anything_assembly.primitives.sass_tune import patch_kernel_ctrl_words, verify_sched_only_diff
+
+            try:
+                src_path = Path(args.cubin_file)
+                orig = src_path.read_bytes()
+                secs = parse_cubin_text_sections(orig)
+                dis = disassemble_cubin_kernels(src_path)
+                if args.kernel:
+                    cand = args.kernel if args.kernel in secs else f".text.{args.kernel}"
+                    if cand not in secs:
+                        raise ValueError(f"kernel {args.kernel!r} not found in cubin")
+                    targets = [cand]
+                else:
+                    targets = sorted(secs)
+                cur = orig
+                per_kernel: dict[str, int] = {}
+                for sec in targets:
+                    insns = dis.get(sec)
+                    if insns is None:
+                        continue
+                    cur, n_mod = patch_kernel_ctrl_words(cur, sec, insns, policy=args.tune_policy)
+                    if n_mod:
+                        per_kernel[sec] = n_mod
+                total_mod = verify_sched_only_diff(orig, cur)
+                if args.out:
+                    Path(args.out).write_bytes(cur)
+                res = {
+                    "ok": True,
+                    "cubin_path": str(src_path),
+                    "out_path": str(args.out) if args.out else None,
+                    "policy": args.tune_policy,
+                    "n_words_modified": total_mod,
+                    "kernels_modified": per_kernel,
+                }
+            except Exception as exc:
+                res = {"ok": False, "error": str(exc), "policy": args.tune_policy}
+            emit(res, as_json, cmd="sass-profile")
+            return 0 if res.get("ok") else 1
         res = profile_cubin_local(args.cubin_file)
         if res.get("ok"):
             res = _maybe_save_run("sass_profile", res, args.root, enabled=bool(args.save))
         emit(res, as_json, cmd="sass-profile")
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "hw" and args.action == "roofline":
+        from anything_assembly.roofline import analyze_step_roofline, format_roofline_table
+
+        if not args.ops_file:
+            emit({"ok": False, "error": "Provide ops_file JSON path for `aasm hw roofline <ops.json>`"}, as_json, cmd="hw roofline")
+            return 2
+        try:
+            raw = json.loads(Path(args.ops_file).read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                ops, meta = raw, {}
+            elif isinstance(raw, dict) and isinstance(raw.get("ops"), list):
+                ops, meta = raw["ops"], raw
+            else:
+                raise ValueError("ops_file must be a JSON list of ops or an object containing an 'ops' list")
+            bw = args.dram_bw if args.dram_bw is not None else meta.get("dram_bw_gb_s")
+            tf32 = args.tensor_f32 if args.tensor_f32 is not None else meta.get("tensor_tf_f32")
+            tf16 = args.tensor_f16 if args.tensor_f16 is not None else meta.get("tensor_tf_f16")
+            lus = args.launch_us if args.launch_us is not None else meta.get("launch_overhead_us", 0.65)
+            report = analyze_step_roofline(ops, dram_bw_gb_s=bw, tensor_tf_f32=tf32, tensor_tf_f16=tf16, launch_overhead_us=lus)
+            table = format_roofline_table(report, top_k=args.top_k)
+            res = {"ok": True, **report, "table": table}
+            if as_json:
+                res.pop("table", None)
+        except Exception as exc:
+            res = {"ok": False, "error": str(exc)}
+        emit(res, as_json, cmd="hw roofline")
         return 0 if res.get("ok") else 1
 
     if args.cmd == "primitives":
